@@ -666,6 +666,139 @@ class FormulaTest(unittest.TestCase):
         finally:
             self.post('phone', {'action': 'close', 'session': sid})
 
+    def test_sidecar_region_selection_and_partial_consume(self):
+        origin, token, sid = self.phone_pair(purpose='unified', activePurpose='whiteboard', activeTarget='sidecar')
+        try:
+            self.post('phone', {
+                'action': 'sidecar_sync', 'session': sid, 'active': True,
+                'page': 1, 'totalPages': 3, 'width': 1000, 'height': 1400,
+                'bgImage': 'data:image/png;base64,BG1',
+            })
+            stroke_a = {'k': 'pen', 'c': '#dc2626', 'w': 4, 'p': [[100.0, 180.0], [320.0, 180.0]]}
+            stroke_b = {'k': 'pen', 'c': '#2563eb', 'w': 4, 'p': [[400.0, 620.0], [680.0, 640.0]]}
+            stroke_c = {'k': 'pen', 'c': '#16a34a', 'w': 4, 'p': [[550.0, 1100.0], [820.0, 1120.0]]}
+            self.request(origin + '/api/update?t=' + token, {
+                'doc': {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [stroke_a, stroke_b, stroke_c]},
+                'pageId': 'sidecar:1', 'client': 'phone-1', 'updateId': 1, 'clearedSeq': 0,
+            })
+
+            # 1. PC enables region-selection mode -> synced to phone; phone can cancel it -> synced back to PC
+            _, st_sel = self.post('phone', {'action': 'sidecar_select_mode', 'session': sid, 'active': True, 'page': 1})
+            self.assertTrue(st_sel['sidecarSelectMode'])
+            self.assertEqual(st_sel['sidecarSelectPage'], 1)
+            _, phone_st = self.request(origin + '/api/state?t=' + token)
+            self.assertTrue(phone_st['sidecarSelectMode'])
+
+            _, cancel_res = self.request(origin + '/api/sidecar_select_mode?t=' + token, {'active': False, 'page': 1})
+            self.assertTrue(cancel_res['ok'])
+            _, st_after_cancel = self.post('phone', {'action': 'state', 'session': sid})
+            self.assertFalse(st_after_cancel['sidecarSelectMode'])
+
+            # 2. PC region recognition: sends ONLY stroke_a, auto-exits select mode, keeps all 3 strokes until consume
+            self.post('phone', {'action': 'sidecar_select_mode', 'session': sid, 'active': True, 'page': 1})
+            captured_docs = []
+            orig_recognize_doc = core.recognize_doc
+
+            def spy_recognize_doc(cfg, doc_arg, mode=core.MODE_PHONE):
+                captured_docs.append(deepcopy(doc_arg))
+                return orig_recognize_doc(cfg, doc_arg, mode)
+
+            with patch.object(core, 'recognize_doc', side_effect=spy_recognize_doc), \
+                    patch.object(Upstream, 'reply', '局部公式 $A=1$'):
+                region_a = {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [stroke_a]}
+                self.post('phone', {
+                    'action': 'recognize', 'session': sid,
+                    'purpose': 'whiteboard', 'target': 'sidecar',
+                    'regionDoc': region_a,
+                })
+                for _ in range(60):
+                    _, st = self.post('phone', {'action': 'state', 'session': sid})
+                    if not st['recognizing']:
+                        break
+                    time.sleep(0.05)
+
+            self.assertFalse(st['sidecarSelectMode'], 'starting recognition exits region-select mode')
+            self.assertEqual(len(captured_docs), 1)
+            self.assertEqual(len(captured_docs[0]['strokes']), 1, 'OCR only receives the selected stroke')
+            self.assertEqual(captured_docs[0]['strokes'][0]['c'], '#dc2626')
+            self.assertEqual(len(st['doc']['strokes']), 3, 'full page ink stays untouched before stamping')
+            self.assertEqual(st['result']['scope'], 'selection')
+            self.assertEqual(st['result']['strokeCount'], 1)
+            self.assertTrue(st['result']['recogId'])
+            self.assertAlmostEqual(st['result']['bounds']['left'], 98.0, places=1)
+            self.assertAlmostEqual(st['result']['bounds']['top'], 178.0, places=1)
+
+            # User draws a new stroke D before clicking stamp -> consume must remove ONLY stroke_a and preserve B, C, D
+            stroke_d = {'k': 'pen', 'c': '#9333ea', 'w': 4, 'p': [[120.0, 900.0], [260.0, 920.0]]}
+            self.request(origin + '/api/update?t=' + token, {
+                'doc': {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [stroke_a, stroke_b, stroke_c, stroke_d]},
+                'pageId': 'sidecar:1', 'client': 'phone-1', 'updateId': 2, 'clearedSeq': st['clearedSeq'],
+            })
+            old_cleared = st['clearedSeq']
+            _, st_after_a = self.post('phone', {
+                'action': 'sidecar_consume_recognized', 'session': sid,
+                'page': 1, 'recogId': st['result']['recogId'], 'scope': 'selection',
+            })
+            self.assertGreater(st_after_a['clearedSeq'], old_cleared)
+            remaining_colors = [s['c'] for s in st_after_a['doc']['strokes']]
+            self.assertEqual(remaining_colors, ['#2563eb', '#16a34a', '#9333ea'])
+
+            # Stale phone upload with old clearedSeq is rejected AND receives authoritative remaining strokes
+            _, rej = self.request(origin + '/api/update?t=' + token, {
+                'doc': {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [stroke_a, stroke_b, stroke_c, stroke_d]},
+                'pageId': 'sidecar:1', 'client': 'phone-1', 'updateId': 3, 'clearedSeq': old_cleared,
+            })
+            self.assertFalse(rej['accepted'])
+            self.assertEqual([s['c'] for s in rej['doc']['strokes']], ['#2563eb', '#16a34a', '#9333ea'])
+
+            # 3. Phone-initiated region recognition (/api/recognize with regionDoc containing ONLY stroke_c)
+            with patch.object(core, 'recognize_doc', side_effect=spy_recognize_doc), \
+                    patch.object(Upstream, 'reply', '手机圈选 $C=3$'):
+                self.request(origin + '/api/recognize?t=' + token, {
+                    'pageId': 'sidecar:1',
+                    'regionDoc': {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [stroke_c]},
+                })
+                for _ in range(60):
+                    _, st_c = self.post('phone', {'action': 'state', 'session': sid})
+                    if not st_c['recognizing']:
+                        break
+                    time.sleep(0.05)
+
+            self.assertEqual(st_c['result']['target'], 'sidecar')
+            self.assertEqual(st_c['result']['scope'], 'selection')
+            self.assertEqual(st_c['result']['strokeCount'], 1)
+            self.assertAlmostEqual(st_c['result']['bounds']['top'], 1098.0, places=1)
+            self.assertEqual(len(captured_docs[-1]['strokes']), 1)
+            self.assertEqual(captured_docs[-1]['strokes'][0]['c'], '#16a34a')
+
+            _, st_after_c = self.post('phone', {
+                'action': 'sidecar_consume_recognized', 'session': sid,
+                'page': 1, 'recogId': st_c['result']['recogId'], 'scope': 'selection',
+            })
+            self.assertEqual([s['c'] for s in st_after_c['doc']['strokes']], ['#2563eb', '#9333ea'])
+
+            # 4. Full-page recognition followed by a new stroke E: consuming removes B & D while preserving new E
+            with patch.object(Upstream, 'reply', '整页内容'):
+                self.post('phone', {'action': 'recognize', 'session': sid, 'purpose': 'whiteboard', 'target': 'sidecar'})
+                for _ in range(60):
+                    _, st_full = self.post('phone', {'action': 'state', 'session': sid})
+                    if not st_full['recognizing']:
+                        break
+                    time.sleep(0.05)
+            self.assertEqual(st_full['result']['scope'], 'full')
+            stroke_e = {'k': 'pen', 'c': '#ea580c', 'w': 4, 'p': [[300.0, 400.0], [420.0, 410.0]]}
+            self.request(origin + '/api/update?t=' + token, {
+                'doc': {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [stroke_b, stroke_d, stroke_e]},
+                'pageId': 'sidecar:1', 'client': 'phone-1', 'updateId': 4, 'clearedSeq': st_full['clearedSeq'],
+            })
+            _, st_after_full = self.post('phone', {
+                'action': 'sidecar_consume_recognized', 'session': sid,
+                'page': 1, 'recogId': st_full['result']['recogId'], 'scope': 'full',
+            })
+            self.assertEqual([s['c'] for s in st_after_full['doc']['strokes']], ['#ea580c'])
+        finally:
+            self.post('phone', {'action': 'close', 'session': sid})
+
     def test_validation_and_private_configs(self):
         self.assertEqual(self.post('recognize', {'kind': 'image', 'image': 'bad'})[0], 400)
         self.assertEqual(self.post('recognize', {'kind': 'other'})[0], 400)

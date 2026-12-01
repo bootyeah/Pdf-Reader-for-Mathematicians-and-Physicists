@@ -58,6 +58,27 @@
   #selectionModes button{flex:none;min-height:40px;padding:8px 12px;font-size:13px}
   #app.writing-fullscreen #selectionModes{left:calc(6px + var(--safe-l));top:calc(58px + var(--safe-t))}
   #app.writing-fullscreen.tools-collapsed #selectionModes{display:none}
+  #stage.region-recog-active{border-color:#6366f1;box-shadow:inset 0 0 0 2px rgba(99,102,241,.55)}
+  #regionRecogBar{position:absolute;left:50%;top:10px;transform:translateX(-50%);z-index:12;
+    display:flex;align-items:center;gap:6px;padding:4px 8px 4px 10px;max-width:calc(100% - 16px);
+    border:1px solid rgba(129,140,248,.65);border-radius:999px;
+    background:rgba(24,28,42,.94);color:#eef2ff;font-size:12.5px;
+    box-shadow:0 6px 20px rgba(15,23,42,.35);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+  #regionRecogBar[hidden]{display:none}
+  #app.writing-fullscreen #regionRecogBar{top:calc(58px + var(--safe-t))}
+  .region-recog-dot{width:8px;height:8px;border-radius:50%;background:#818cf8;flex:none;
+    box-shadow:0 0 0 3px rgba(129,140,248,.28)}
+  #regionRecogText{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
+  .region-shape-group{display:flex;gap:3px;flex:none}
+  #regionRecogBar button{flex:none;min-height:32px;padding:5px 10px;border-radius:999px;
+    font-size:12px;font-weight:600;border:1px solid rgba(148,163,184,.3);
+    background:rgba(255,255,255,.08);color:#e2e8f0}
+  #regionRecogBar button.on{background:#4f46e5;border-color:#6366f1;color:#fff}
+  #regionRecogBar button.region-cancel-btn{background:rgba(239,68,68,.18);border-color:rgba(248,113,113,.45);color:#fecaca}
+  @media (max-width:440px){
+    #regionRecogText{display:none}
+    #regionRecogBar{gap:5px;padding:4px 6px 4px 9px}
+  }
   @media (max-width:380px){
     .tools{gap:4px}.tools button.ghost{min-width:44px;padding:10px 6px;font-size:13px}
     #app.writing-fullscreen header{gap:4px}
@@ -399,6 +420,15 @@
       <button id="lassoSelectBtn" type="button" aria-pressed="true">自由套索</button>
       <button id="rectSelectBtn" type="button" aria-pressed="false">矩形</button>
     </div>
+    <div id="regionRecogBar" role="region" aria-label="框选识别模式" hidden>
+      <span class="region-recog-dot" aria-hidden="true"></span>
+      <span id="regionRecogText">自由圈选识别区域</span>
+      <div class="region-shape-group" role="group" aria-label="框选方式">
+        <button id="regionLassoBtn" type="button" class="on" aria-pressed="true">自由圈选</button>
+        <button id="regionRectBtn" type="button" aria-pressed="false">矩形</button>
+      </div>
+      <button id="regionCancelBtn" type="button" class="region-cancel-btn">取消</button>
+    </div>
     <div id="canvasView"><button id="resetViewBtn" type="button" title="让全部笔迹回到视野内">查看全部</button><span id="zoomLevel">100%</span></div>
     <div id="hint">用手指在白色区域手写公式<br>电脑浮窗会实时显示，写好后点「识别公式」</div>
     <div id="lock">
@@ -730,6 +760,8 @@
   var selecting = false, selection = null, selectionDrag = null;
   var selectionMode = "lasso";
   try { if (localStorage.getItem("airtex_selection_mode") === "rect") selectionMode = "rect"; } catch (e) {}
+  var regionRecogMode = false, regionShape = "lasso", regionDrag = null;
+  var regionSelectPending = 0, pendingRegionDoc = null;
   var eraseUndo = [], inputDown = false;
   var drawing = null;       // 当前正在画的笔迹
   var erased = false;       // 本次擦除动作是否删掉过东西
@@ -751,6 +783,7 @@
       penColor = button.dataset.color;
       eraser = false;
       selecting = false; selection = null;
+      if (regionRecogMode) setRegionRecogMode(false, true);
       updateEraserButtons();
       updateSelectionButtons(); redraw();
       updateColorButtons();
@@ -859,13 +892,25 @@
   }
 
   // ---------- 绘制 ----------
-  function strokePath(s) {
+  function strokePath(s, alpha, glow) {
     var p = s.p;
     if (p.length === 0) return;
     ctx.save();
+    if (typeof alpha === "number" && alpha < 1) ctx.globalAlpha = alpha;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    ctx.lineWidth = Math.max(1, s.w * scale);
+    var lw = Math.max(1, s.w * scale);
+    if (glow && s.k !== "eraser") {
+      ctx.strokeStyle = "rgba(79,70,229,0.28)";
+      ctx.lineWidth = lw + 4 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(offX + p[0][0] * scale, offY + p[0][1] * scale);
+      for (var gi = 1; gi < p.length; gi++) {
+        ctx.lineTo(offX + p[gi][0] * scale, offY + p[gi][1] * scale);
+      }
+      ctx.stroke();
+    }
+    ctx.lineWidth = lw;
     ctx.strokeStyle = ctx.fillStyle = s.k === "eraser" ? "#ffffff" : (s.c || "#111111");
     if (p.length === 1) {
       var r = ctx.lineWidth / 2;
@@ -903,30 +948,58 @@
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
     ctx.restore();
-    for (var i = 0; i < doc.strokes.length; i++) strokePath(doc.strokes[i]);
+    var previewHit = null;
+    if (regionDrag && doc.strokes.length <= 600) {
+      previewHit = computeRegionMatches(regionDrag);
+    }
+    for (var i = 0; i < doc.strokes.length; i++) {
+      if (previewHit) {
+        var matched = !!previewHit[i];
+        strokePath(doc.strokes[i], matched ? 1 : 0.28, matched);
+      } else {
+        strokePath(doc.strokes[i]);
+      }
+    }
     if (drawing) strokePath(drawing);
     drawSelection();
+    drawRegionRecog();
     $("hint").className = (doc.strokes.length || locked() || isSidecar()) ? "hide" : "";
     updateButtons();
+  }
+
+  function updateRecognizeButtonLabels() {
+    var hasSel = isSidecar() && selection && selection.indices && selection.indices.length > 0;
+    var recogLabel = regionRecogMode ? "取消框选"
+      : (hasSel ? "识别选区" : (isParagraphMode() ? "识别段落" : "识别公式"));
+    $("recognizeBtn").textContent = busy ? "识别中…" : recogLabel;
+    if ($("fullscreenRecognizeBtn")) {
+      $("fullscreenRecognizeBtn").classList.toggle("busy", busy);
+      $("fullscreenRecognizeBtn").setAttribute("aria-label", recogLabel);
+      $("fullscreenRecognizeBtn").title = recogLabel;
+      var fsTxt = $("fullscreenRecognizeBtn").querySelector(".fullscreen-recog-text");
+      if (fsTxt) fsTxt.textContent = busy ? "识别中…" : recogLabel;
+    }
   }
 
   // 电脑端鼠标手写时，本页所有书写/识别入口都停用
   function updateButtons() {
     var lock = locked();
-    $("recognizeBtn").disabled = lock || busy || !!pendingRecognition || doc.strokes.length === 0;
+    var recogDisabled = lock || busy || !!pendingRecognition || (!regionRecogMode && doc.strokes.length === 0);
+    $("recognizeBtn").disabled = recogDisabled;
     $("undoBtn").disabled = lock;
     $("clearBtn").disabled = lock;
     $("eraserBtn").disabled = lock;
     $("fullscreenClearBtn").disabled = lock;
     $("fullscreenEraserBtn").disabled = lock;
     if ($("fullscreenUndoBtn")) $("fullscreenUndoBtn").disabled = lock || (!doc.strokes.length && !undo.length);
-    if ($("fullscreenRecognizeBtn")) $("fullscreenRecognizeBtn").disabled = lock || busy || !!pendingRecognition || doc.strokes.length === 0;
+    if ($("fullscreenRecognizeBtn")) $("fullscreenRecognizeBtn").disabled = recogDisabled;
     $("selectBtn").disabled = lock;
     $("fullscreenSelectBtn").disabled = lock;
     $("lassoSelectBtn").disabled = lock || busy;
     $("rectSelectBtn").disabled = lock || busy;
     $("width").disabled = lock;
     colorButtons.forEach(function (button) { button.disabled = lock; });
+    updateRecognizeButtonLabels();
     updatePages();
   }
 
@@ -938,6 +1011,7 @@
       cancelPreview(); navigation = null; navigating = false;
       pageTouchBlocked = touchActive;
       selection = null; selecting = false; updateSelectionButtons();
+      regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
     }
     mode = next;
     if (locked()) {
@@ -1131,6 +1205,7 @@
   $("selectBtn").onclick = $("fullscreenSelectBtn").onclick = function () {
     if (locked() || busy) return;
     onUp({ type: "touchcancel", cancelable: false });
+    if (regionRecogMode) setRegionRecogMode(false, true);
     selecting = !selecting; eraser = false; selection = null;
     updateEraserButtons(); updateSelectionButtons(); redraw();
     toast(selecting ? selectionMode === "lasso" ? "沿任意轨迹圈选，松手自动闭合；拖动圈内移动" : "拖出虚线框选择笔迹，再拖动框内移动" : "回到书写模式");
@@ -1145,6 +1220,166 @@
     };
   });
   updateSelectionButtons();
+
+  // ---------- 无界草稿本：手动框选识别模式（默认自由套索，不限于矩形） ----------
+  function computeRegionMatches(drag) {
+    if (!drag) return null;
+    var path = drag.kind === "lasso" ? drag.path : null;
+    var b = path ? boundsOf([{ p: path, w: 0 }], 0) : rectBetween(drag.start, drag.end);
+    if (!b) return null;
+    var valid = path
+      ? validLasso(path)
+      : ((b.right - b.left) * scale > 4 * dpr || (b.bottom - b.top) * scale > 4 * dpr);
+    if (!valid) return null;
+    var hitMap = Object.create(null);
+    doc.strokes.forEach(function (s, i) {
+      if (path ? intersectsPolygon(s, path, b) : intersectsRect(s, b)) hitMap[i] = true;
+    });
+    return hitMap;
+  }
+
+  function drawRegionRecog() {
+    if (!regionDrag) return;
+    ctx.save();
+    ctx.strokeStyle = "#4f46e5";
+    ctx.fillStyle = "rgba(79,70,229,.10)";
+    ctx.lineWidth = 2 * dpr;
+    ctx.setLineDash([6 * dpr, 4 * dpr]);
+    if (regionDrag.kind === "lasso") {
+      var path = regionDrag.path;
+      if (path && path.length > 1) {
+        ctx.beginPath();
+        path.forEach(function (p, i) {
+          if (i) ctx.lineTo(offX + p[0] * scale, offY + p[1] * scale);
+          else ctx.moveTo(offX + p[0] * scale, offY + p[1] * scale);
+        });
+        ctx.closePath();
+        ctx.fill("evenodd");
+        ctx.stroke();
+      }
+    } else {
+      var b = rectBetween(regionDrag.start, regionDrag.end);
+      var x = offX + b.left * scale, y = offY + b.top * scale;
+      var w = (b.right - b.left) * scale, h = (b.bottom - b.top) * scale;
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+    }
+    ctx.restore();
+  }
+
+  function buildRegionDoc(indices) {
+    var full = compactDoc();
+    var selected = [];
+    for (var i = 0; i < indices.length; i++) {
+      var st = full.strokes[indices[i]];
+      if (st) selected.push(st);
+    }
+    return { w: full.w, h: full.h, infinite: true, strokes: selected };
+  }
+
+  function beginRegionRecog(xy) {
+    regionDrag = regionShape === "rect"
+      ? { kind: "box", start: xy, end: xy }
+      : { kind: "lasso", path: [xy] };
+    redraw();
+  }
+
+  function moveRegionRecog(xy) {
+    if (!regionDrag) return;
+    if (regionDrag.kind === "box") {
+      regionDrag.end = xy;
+    } else {
+      var last = regionDrag.path[regionDrag.path.length - 1];
+      if (Math.hypot(xy[0] - last[0], xy[1] - last[1]) * scale < 2 * dpr) return;
+      regionDrag.path.push(xy);
+    }
+    redraw();
+  }
+
+  function finishRegionRecog() {
+    if (!regionDrag) return;
+    var drag = regionDrag;
+    regionDrag = null;
+    var path = drag.kind === "lasso" ? drag.path : null;
+    var b = path ? boundsOf([{ p: path, w: 0 }], 0) : rectBetween(drag.start, drag.end);
+    var valid = path
+      ? validLasso(path)
+      : (b && ((b.right - b.left) * scale > 6 * dpr && (b.bottom - b.top) * scale > 6 * dpr));
+    if (!valid) {
+      redraw();
+      return;
+    }
+    var indices = [];
+    doc.strokes.forEach(function (s, i) {
+      if (path ? intersectsPolygon(s, path, b) : intersectsRect(s, b)) indices.push(i);
+    });
+    if (!indices.length) {
+      redraw();
+      toast(path ? "圈内没有笔迹，请重新圈选" : "框内没有笔迹，请重新框选");
+      return;
+    }
+    var regDoc = buildRegionDoc(indices);
+    regionRecogMode = false;
+    updateRegionRecogUI();
+    redraw();
+    triggerRecognition(regDoc);
+  }
+
+  function updateRegionRecogUI() {
+    var active = regionRecogMode && isSidecar() && !locked();
+    if ($("regionRecogBar")) $("regionRecogBar").hidden = !active;
+    if ($("stage")) $("stage").classList.toggle("region-recog-active", active);
+    if ($("regionLassoBtn")) {
+      $("regionLassoBtn").classList.toggle("on", regionShape === "lasso");
+      $("regionLassoBtn").setAttribute("aria-pressed", String(regionShape === "lasso"));
+    }
+    if ($("regionRectBtn")) {
+      $("regionRectBtn").classList.toggle("on", regionShape === "rect");
+      $("regionRectBtn").setAttribute("aria-pressed", String(regionShape === "rect"));
+    }
+    if ($("regionRecogText")) {
+      $("regionRecogText").textContent = regionShape === "lasso" ? "自由圈选识别区域" : "矩形框选识别区域";
+    }
+    canvas.style.cursor = active ? "crosshair" : (selecting ? "default" : "crosshair");
+  }
+
+  function setRegionRecogMode(on, syncServer) {
+    var next = !!on && isSidecar() && !locked() && !busy;
+    var changed = (next !== regionRecogMode);
+    if (next) {
+      onUp({ type: "touchcancel", cancelable: false });
+      eraser = false; selecting = false; selection = null; selectionDrag = null;
+      updateEraserButtons(); updateSelectionButtons();
+    }
+    regionRecogMode = next;
+    if (!next) regionDrag = null;
+    updateRegionRecogUI();
+    redraw();
+    if (changed) {
+      toast(next
+        ? (regionShape === "lasso" ? "框选识别：自由圈选要识别的笔迹，松手即识别" : "框选识别：拖出矩形框选要识别的笔迹")
+        : "已退出框选识别");
+    }
+    if (syncServer) {
+      regionSelectPending++;
+      api("/api/sidecar_select_mode", { active: next, page: sidecarPage }, function () {
+        regionSelectPending = Math.max(0, regionSelectPending - 1);
+      });
+    }
+  }
+
+  $("regionLassoBtn").onclick = function () {
+    regionShape = "lasso"; regionDrag = null;
+    updateRegionRecogUI(); redraw();
+  };
+  $("regionRectBtn").onclick = function () {
+    regionShape = "rect"; regionDrag = null;
+    updateRegionRecogUI(); redraw();
+  };
+  $("regionCancelBtn").onclick = function () {
+    setRegionRecogMode(false, true);
+  };
+  updateRegionRecogUI();
   $("resetViewBtn").onclick = function () {
     onUp({ type: "touchcancel", cancelable: false });
     if (isSidecar()) {
@@ -1402,6 +1637,7 @@
       selection.bounds = boundsOf(selection.indices.map(function (i) { return doc.strokes[i]; }), 8 * dpr / scale);
     }
     selectionDrag = null;
+    regionDrag = null;
     for (var i = eraseUndo.length - 1; i >= 0; i--) doc.strokes.splice(eraseUndo[i].index, 0, eraseUndo[i].stroke);
     erased = false; eraseUndo = []; inputDown = false;
     guardMouseDown = false; activeTouchId = null; activeTouchIsStylus = false;
@@ -1510,6 +1746,7 @@
     if (palmGuard && e.type === "mousedown") guardMouseDown = true;
     inputDown = true; eraseUndo = [];
     var xy = toDoc(t.clientX, t.clientY);
+    if (regionRecogMode) { beginRegionRecog(xy); if (e.cancelable) e.preventDefault(); return; }
     if (selecting) { beginSelection(xy); if (e.cancelable) e.preventDefault(); return; }
     if (eraser) {
       // 笔画橡皮：整笔删除，不产生新笔迹
@@ -1565,6 +1802,7 @@
       if (e.cancelable) e.preventDefault();
       return;
     }
+    if (regionRecogMode) { moveRegionRecog(toDoc(t.clientX, t.clientY)); if (e.cancelable) e.preventDefault(); return; }
     if (selecting) { moveSelection(toDoc(t.clientX, t.clientY)); if (e.cancelable) e.preventDefault(); return; }
     if (eraser) {
       var exy = toDoc(t.clientX, t.clientY);
@@ -1621,6 +1859,7 @@
     guardMouseDown = false;
     inputDown = false;
     if (locked()) { drawing = null; lastPt = null; return; }
+    if (regionRecogMode) { finishRegionRecog(); return; }
     if (selecting) { finishSelection(); return; }
     if (eraser) {
       // 擦完一笔再同步一次，避免频繁上传
@@ -1806,6 +2045,7 @@
         };
         undo = penHistory(); redo = []; dirty = false;
         selection = null; selectionDrag = null; navigation = null; navigating = false;
+        regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
         pageTouchBlocked = touchActive;
         pendingRecognition = ""; lastLatex = ""; $("err").className = "";
         if (sidecarViews[sidecarPage] && sidecarViews[sidecarPage].scale > 0) {
@@ -1854,6 +2094,7 @@
       }
       dirty = false;
       selection = null; selectionDrag = null; navigation = null; navigating = false;
+      regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
       pageTouchBlocked = touchActive;
       pendingRecognition = ""; lastLatex = ""; $("err").className = "";
       if (!busy) setBusy(false);
@@ -1870,13 +2111,28 @@
     var adopted = false;
     var paged = pagesEnabled || isSidecar();
     if (paged && msg.pageId && msg.pageId !== currentPageId()) return false;
-    // 1) 电脑端主动清空：手机上也要清掉
+    // 1) 电脑端主动清空或置入后局部移除已识别笔迹：手机端同步采纳服务端剩余笔迹
     if (typeof msg.clearedSeq === "number" && msg.clearedSeq > serverCleared) {
+      var hasDoc = !!(msg.doc && Array.isArray(msg.doc.strokes));
+      var isExplicitClear = msg.cleared === true || msg.strokes === 0;
+      if (!hasDoc && !isExplicitClear) {
+        poll();
+        return adopted;
+      }
       serverCleared = msg.clearedSeq;
-      if (doc.strokes.length || dirty || drawing || inputDown) {
+      var curPid = currentPageId();
+      for (var qi = syncQueue.length - 1; qi >= 0; qi--) {
+        if ((!curPid || syncQueue[qi].pageId === curPid) && (syncQueue[qi].clearedSeq || 0) < serverCleared) {
+          syncQueue.splice(qi, 1);
+        }
+      }
+      var nextDoc = hasDoc
+        ? { w: msg.doc.w || doc.w, h: msg.doc.h || doc.h, infinite: true, strokes: msg.doc.strokes.slice() }
+        : { w: doc.w, h: doc.h, infinite: true, strokes: [] };
+      if (doc.strokes.length || nextDoc.strokes.length || dirty || drawing || inputDown) {
         drawing = null; lastPt = null; editVersion++;
-        pendingRecognition = "";
-        adopt({ w: doc.w, h: doc.h, infinite: true, strokes: [] });
+        pendingRecognition = ""; pendingRegionDoc = null;
+        adopt(nextDoc);
         adopted = true;
       }
     }
@@ -1946,8 +2202,15 @@
     if (!switchedScene) maybeAdoptServerDoc(msg);
     if (msg.session) serverSession = msg.session;
     if (typeof msg.rev === "number" && msg.rev > serverRev) serverRev = msg.rev;
-    if (typeof msg.clearedSeq === "number") serverCleared = msg.clearedSeq;
+    if (typeof msg.clearedSeq === "number" && (switchedScene || msg.clearedSeq <= serverCleared)) {
+      serverCleared = msg.clearedSeq;
+    }
     if (msg.recognizing !== undefined) setBusy(!!msg.recognizing && !locked());
+    if (typeof msg.sidecarSelectMode === "boolean" && regionSelectPending === 0 && !pendingRecognition) {
+      var wantRegion = msg.sidecarSelectMode && isSidecar() && !locked() && !busy &&
+        (!msg.sidecarSelectPage || msg.sidecarSelectPage === sidecarPage);
+      if (wantRegion !== regionRecogMode) setRegionRecogMode(wantRegion, false);
+    }
     if (locked()) {
       setStatus("电脑鼠标手写中", true);
     } else {
@@ -2060,7 +2323,9 @@
         if (data.accepted !== false && sentVersion === editVersion) dirty = false;
         if (data.accepted === false) handleMessage(Object.assign({ type: 'state' }, data));
         if (!dirty && pendingRecognition === currentPageId() && pendingRecognition) {
-          pendingRecognition = ""; requestRecognition();
+          var queuedRegion = pendingRegionDoc;
+          pendingRecognition = ""; pendingRegionDoc = null;
+          requestRecognition(queuedRegion);
         }
         setStatus(locked() ? "电脑鼠标手写中" : (dirty || syncQueue.length) ? "正在同步…" : "已同步", true);
       } else {
@@ -2097,14 +2362,11 @@
   function setBusy(on) {
     busy = on;
     $("busy").className = on ? "show" : "";
-    var recogLabel = isParagraphMode() ? "识别段落" : "识别公式";
-    $("recognizeBtn").textContent = on ? "识别中…" : recogLabel;
-    if ($("fullscreenRecognizeBtn")) {
-      $("fullscreenRecognizeBtn").classList.toggle("busy", on);
-      $("fullscreenRecognizeBtn").setAttribute("aria-label", recogLabel);
-      $("fullscreenRecognizeBtn").title = recogLabel;
-      var fsTxt = $("fullscreenRecognizeBtn").querySelector(".fullscreen-recog-text");
-      if (fsTxt) fsTxt.textContent = on ? "识别中…" : recogLabel;
+    if (on && regionRecogMode) {
+      regionRecogMode = false;
+      regionDrag = null;
+      updateRegionRecogUI();
+      redraw();
     }
     updateButtons();
   }
@@ -2138,12 +2400,13 @@
   }
 
   // ---------- 按钮 ----------
-  function requestRecognition() {
+  function requestRecognition(regionDoc) {
     setBusy(true);
     setStatus("识别中…", true);
     $("err").className = "";
     var body = { doc: compactDoc() };
     if (pagesEnabled || isSidecar()) body.pageId = currentPageId();
+    if (regionDoc) body.regionDoc = regionDoc;
     api("/api/recognize", body, function (status, data) {
         if (status !== 200 || (data && data.started === false && !data.recognizing)) {
           setBusy(false);
@@ -2151,13 +2414,66 @@
         }
     });
   }
-  $("recognizeBtn").onclick = $("fullscreenRecognizeBtn").onclick = function () {
+  function triggerRecognition(regionDoc) {
+    if (busy || locked()) return;
+    if (!doc.strokes.length) return;
+    if (regionDoc && (!regionDoc.strokes || !regionDoc.strokes.length)) return;
+    if ((pagesEnabled || isSidecar()) && dirty) {
+      pendingRecognition = currentPageId();
+      pendingRegionDoc = regionDoc || null;
+      updateButtons();
+      syncNow();
+      return;
+    }
+    requestRecognition(regionDoc || null);
+  }
+  var suppressRecogClickUntil = 0;
+  function handleRecognizeClick() {
+    if (Date.now() < suppressRecogClickUntil) return;
     if (busy || locked()) return;
     onUp({ type: "touchcancel", cancelable: false });
+    if (regionRecogMode) {
+      setRegionRecogMode(false, true);
+      return;
+    }
     if (!doc.strokes.length) return;
-    if ((pagesEnabled || isSidecar()) && dirty) { pendingRecognition = currentPageId(); updateButtons(); syncNow(); return; }
-    requestRecognition();
-  };
+    if (isSidecar() && selection && selection.indices && selection.indices.length > 0) {
+      var selDoc = buildRegionDoc(selection.indices);
+      selection = null;
+      selecting = false;
+      updateSelectionButtons();
+      redraw();
+      triggerRecognition(selDoc);
+      return;
+    }
+    triggerRecognition(null);
+  }
+  function bindRegionToggleOnRecognizeBtn(btn) {
+    if (!btn) return;
+    btn.onclick = handleRecognizeClick;
+    btn.addEventListener("contextmenu", function (e) {
+      if (!isSidecar()) return;
+      e.preventDefault();
+      if (busy || locked() || (!regionRecogMode && !doc.strokes.length)) return;
+      setRegionRecogMode(!regionRecogMode, true);
+    });
+    var holdTimer = 0;
+    btn.addEventListener("touchstart", function () {
+      if (!isSidecar() || busy || locked() || (!regionRecogMode && !doc.strokes.length)) return;
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(function () {
+        holdTimer = 0;
+        suppressRecogClickUntil = Date.now() + 600;
+        setRegionRecogMode(!regionRecogMode, true);
+      }, 450);
+    }, { passive: true });
+    var cancelHold = function () { if (holdTimer) { clearTimeout(holdTimer); holdTimer = 0; } };
+    btn.addEventListener("touchend", cancelHold, { passive: true });
+    btn.addEventListener("touchcancel", cancelHold, { passive: true });
+    btn.addEventListener("touchmove", cancelHold, { passive: true });
+  }
+  bindRegionToggleOnRecognizeBtn($("recognizeBtn"));
+  bindRegionToggleOnRecognizeBtn($("fullscreenRecognizeBtn"));
 
   $("undoBtn").onclick = $("fullscreenUndoBtn").onclick = function () {
     if (busy || locked() || (!doc.strokes.length && !undo.length)) return;
@@ -2183,7 +2499,8 @@
     if (!doc.strokes.length) return;
     if (!confirm("清空整幅手写内容？")) return;
     cancelPreview(); selection = null;
-    pendingRecognition = "";
+    if (regionRecogMode) setRegionRecogMode(false, true);
+    pendingRecognition = ""; pendingRegionDoc = null;
     doc.strokes = [];
     redo = [];
     undo = [];
@@ -2208,6 +2525,7 @@
     if (locked()) return;
     onUp({ type: "touchcancel", cancelable: false });
     eraser = typeof forceState === "boolean" ? forceState : !eraser;
+    if (regionRecogMode) setRegionRecogMode(false, true);
     selecting = false; selection = null; updateSelectionButtons(); redraw();
     updateEraserButtons();
     $("hint").textContent = eraser
@@ -2241,6 +2559,11 @@
     if (e.key === "b" || e.key === "B" || e.key === "p" || e.key === "P") {
       e.preventDefault();
       toggleEraser(false);
+      return;
+    }
+    if (e.key === "Escape" && regionRecogMode) {
+      e.preventDefault();
+      setRegionRecogMode(false, true);
       return;
     }
     if (e.key === "Enter") {
@@ -2281,6 +2604,8 @@
     get selecting() { return selecting; },
     get selectionMode() { return selectionMode; },
     get selection() { return selection ? selection.indices.length : 0; },
+    get regionRecogMode() { return regionRecogMode; },
+    get regionShape() { return regionShape; },
     get view() { return { x: view.x, y: view.y, scale: view.scale }; },
     get palmGuard() { return palmGuard; },
     get page() { return isSidecar() ? sidecarPage : (pagesEnabled ? pageIndex + 1 : 1); },
@@ -2372,6 +2697,10 @@
           if (data.state.session) serverSession = data.state.session;
           if (data.state.mode !== undefined) applyMode(data.state.mode);
           if (data.state.recognizing) setBusy(!locked());
+          if (data.state.sidecarSelectMode && isSidecar() && !locked() && !busy &&
+              (!data.state.sidecarSelectPage || data.state.sidecarSelectPage === sidecarPage)) {
+            setRegionRecogMode(true, false);
+          }
           var r0 = data.state.result;
           if (r0 && r0.mode && r0.mode !== "phone") r0 = null;
           if (!(pagesEnabled || isSidecar()) || !data.state.pageId || data.state.pageId === currentPageId()) applyResult(r0, data.state.error, null);

@@ -477,7 +477,7 @@
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
         return { ok: true, width: canvas.width, height: canvas.height };
     }
-    function drawMapped(canvas, board) {
+    function drawMapped(canvas, board, options = null) {
         if (!canvas) return;
         const r = canvas.getBoundingClientRect();
         if (!r.width || !r.height) return;
@@ -492,16 +492,30 @@
         const bw = board.w || 1000, bh = board.h || 1414;
         const sx = r.width / bw, sy = r.height / bh;
         ctx.scale(dpr, dpr);
-        for (const st of board.strokes) {
+        const highlightSet = options?.highlightIndices instanceof Set ? options.highlightIndices : null;
+        for (let idx = 0; idx < board.strokes.length; idx++) {
+            const st = board.strokes[idx];
             if (!st.p?.length) continue;
             const isEraser = st.k === 'eraser';
+            const isHighlighted = highlightSet ? highlightSet.has(idx) : false;
             ctx.save();
             if (isEraser) ctx.globalCompositeOperation = 'destination-out';
+            else if (highlightSet && !isHighlighted) ctx.globalAlpha = 0.28;
             const color = isEraser ? '#000000' : (st.c || '#172033');
-            ctx.strokeStyle = ctx.fillStyle = color;
             const lw = Math.max(0.75, (st.w || 3) * sx);
-            ctx.lineWidth = lw;
             ctx.lineCap = ctx.lineJoin = 'round';
+            if (highlightSet && isHighlighted && !isEraser) {
+                ctx.strokeStyle = 'rgba(79, 70, 229, 0.28)';
+                ctx.lineWidth = lw + 4;
+                ctx.beginPath();
+                ctx.moveTo(st.p[0][0] * sx, st.p[0][1] * sy);
+                for (let i = 1; i < st.p.length; i++) {
+                    ctx.lineTo(st.p[i][0] * sx, st.p[i][1] * sy);
+                }
+                ctx.stroke();
+            }
+            ctx.strokeStyle = ctx.fillStyle = color;
+            ctx.lineWidth = lw;
             ctx.beginPath();
             ctx.moveTo(st.p[0][0] * sx, st.p[0][1] * sy);
             for (let i = 1; i < st.p.length; i++) {
@@ -511,6 +525,22 @@
             ctx.beginPath();
             ctx.arc(st.p[0][0] * sx, st.p[0][1] * sy, lw / 2, 0, Math.PI * 2);
             ctx.fill();
+            ctx.restore();
+        }
+        if (options?.highlightBounds) {
+            const b = options.highlightBounds;
+            const pad = 4;
+            const x = b.left * sx - pad;
+            const y = b.top * sy - pad;
+            const w = Math.max(8, (b.right - b.left) * sx + pad * 2);
+            const h = Math.max(8, (b.bottom - b.top) * sy + pad * 2);
+            ctx.save();
+            ctx.strokeStyle = 'rgba(79, 70, 229, 0.72)';
+            ctx.fillStyle = 'rgba(79, 70, 229, 0.05)';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([5, 4]);
+            ctx.fillRect(x, y, w, h);
+            ctx.strokeRect(x, y, w, h);
             ctx.restore();
         }
     }

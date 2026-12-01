@@ -362,7 +362,9 @@ def phone(body, deepseek=None):
             entry.get('active_purpose') or entry.get('purpose') or 'formula')
         req_target = str(body.get('target') or req_purpose)
         cfg_override = _phone_config(entry, req_purpose=req_purpose, req_engine=engine)
-        app.start_recognize(cfg_override=cfg_override, purpose=req_purpose, target=req_target)
+        region_doc = body.get('regionDoc') if isinstance(body.get('regionDoc'), dict) else None
+        app.start_recognize(cfg_override=cfg_override, purpose=req_purpose,
+                            target=req_target, region_doc=region_doc)
     elif action == 'clear':
         app.clear(from_pc=True)
     elif action == 'sidecar_sync':
@@ -377,6 +379,15 @@ def phone(body, deepseek=None):
         )
     elif action == 'sidecar_clear':
         app.clear_sidecar_page(body.get('page'))
+    elif action == 'sidecar_select_mode':
+        app.set_sidecar_select_mode(bool(body.get('active')), page=body.get('page'))
+    elif action == 'sidecar_consume_recognized':
+        app.consume_sidecar_recognized(
+            page=body.get('page'),
+            recog_id=str(body.get('recogId') or ''),
+            scope=str(body.get('scope') or 'full'),
+            fallback_strokes=body.get('strokes') if isinstance(body.get('strokes'), list) else None,
+        )
     elif action == 'sidecar_reset':
         app.reset_sidecar()
     elif action != 'state':

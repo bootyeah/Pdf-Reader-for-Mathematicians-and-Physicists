@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 import select
 import socket
 import struct
@@ -19,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -44,6 +46,66 @@ OP_PONG = 0xA
 
 MAX_BODY = 24 * 1024 * 1024       # 长篇草稿；容量超限明确报错，不能静默截断
 PROTOCOL_VERSION = 7              # 无限画布；旧版有限画板仍兼容
+
+
+# --------------------------------------------------------------------------
+# 笔迹指纹与包围盒辅助（用于选区识别定位与精准清除已识别笔迹）
+# --------------------------------------------------------------------------
+
+def _stroke_key(st):
+    if not isinstance(st, dict):
+        return None
+    pts = st.get("p")
+    if not isinstance(pts, list) or not pts:
+        return None
+    kind = str(st.get("k", "pen") or "pen")
+    color = str(st.get("c") or "").lower()
+    try:
+        width = round(float(st.get("w", 3)), 2)
+    except (TypeError, ValueError):
+        width = 3.0
+    norm_pts = tuple(
+        (round(core._to_float(p[0]), 2), round(core._to_float(p[1]), 2))
+        for p in pts if isinstance(p, (list, tuple)) and len(p) >= 2
+    )
+    if not norm_pts:
+        return None
+    return (kind, color, width, norm_pts)
+
+
+def _strokes_bounds(strokes):
+    left = top = float("inf")
+    right = bottom = float("-inf")
+    found = False
+    for st in strokes or []:
+        if not isinstance(st, dict) or st.get("k") == "eraser":
+            continue
+        pts = st.get("p") or []
+        if not pts:
+            continue
+        try:
+            radius = max(0.0, float(st.get("w", 3))) / 2.0
+        except (TypeError, ValueError):
+            radius = 1.5
+        for p in pts:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                x = core._to_float(p[0])
+                y = core._to_float(p[1])
+                left = min(left, x - radius)
+                top = min(top, y - radius)
+                right = max(right, x + radius)
+                bottom = max(bottom, y + radius)
+                found = True
+    if not found:
+        return None
+    return {
+        "left": round(left, 2),
+        "top": round(top, 2),
+        "right": round(right, 2),
+        "bottom": round(bottom, 2),
+        "width": round(right - left, 2),
+        "height": round(bottom - top, 2),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -91,6 +153,9 @@ class AppCore:
         self.sidecar_doc_seqs = {}         # page_num(int) -> seq
         self.sidecar_page_request = 0
         self.sidecar_page_req_seq = 0
+        self.sidecar_select_mode = False
+        self.sidecar_select_page = 0
+        self.recognized_batches = {}       # recog_id -> {"page_id": str, "scope": str, "strokes": list}
         self.active_purpose = "whiteboard" if cfg.get("output_kind") == "paragraph" else "formula"
         self.active_target = self.active_purpose
         self.recognizing_target = ""
@@ -163,6 +228,12 @@ class AppCore:
                 "sidecarDocPage": self.sidecar_doc_page,
                 "sidecarPageRequest": self.sidecar_page_request,
                 "sidecarPageReqSeq": self.sidecar_page_req_seq,
+                "sidecarSelectMode": bool(
+                    self.sidecar_select_mode and self.scene == "sidecar" and self.sidecar_select_page == self.sidecar_page
+                ),
+                "sidecarSelectPage": (
+                    self.sidecar_select_page if (self.sidecar_select_mode and self.scene == "sidecar") else 0
+                ),
             }
             if since_rev is None or since_rev != self.rev:
                 data["doc"] = self.doc
@@ -298,6 +369,9 @@ class AppCore:
             self.result = None          # 换模式后旧结果/报错都不再适用
             self.error = ""
             self.auto_recognize_at = 0.0
+            if mode == core.MODE_PC:
+                self.sidecar_select_mode = False
+                self.sidecar_select_page = 0
         self.cfg["input_mode"] = mode
         if save:
             core.save_config(self.cfg)
@@ -350,6 +424,8 @@ class AppCore:
                 self.rev += 1
                 self.result = None
                 self.error = ""
+                self.sidecar_select_mode = False
+                self.sidecar_select_page = 0
             self._notify()
             self.push_state({"sidecarChanged": True})
             return
@@ -399,6 +475,8 @@ class AppCore:
                 self.rev += 1
                 self.result = None
                 self.error = ""
+                self.sidecar_select_mode = False
+                self.sidecar_select_page = 0
             else:
                 self.doc["w"] = w
                 self.doc["h"] = h
@@ -444,6 +522,9 @@ class AppCore:
             self.sidecar_doc_page = 0
             self.sidecar_page_request = 0
             self.sidecar_bg = ""
+            self.sidecar_select_mode = False
+            self.sidecar_select_page = 0
+            self.recognized_batches.clear()
             if self.scene == "sidecar":
                 was_sidecar = True
                 self.scene = "board"
@@ -475,6 +556,100 @@ class AppCore:
         self._notify()
         self.push_state({"sidecarPageRequested": target})
         return True
+
+    def set_sidecar_select_mode(self, active, page=None):
+        """同步开启/关闭无界草稿本的手动框选识别模式（PC 端与手机端联动）。"""
+        active = bool(active)
+        changed = False
+        with self.lock:
+            if active:
+                if self.scene != "sidecar" or self.sidecar_page <= 0 or self.recognizing or self.mode == core.MODE_PC:
+                    return False
+                target_page = self.sidecar_page
+                if page is not None:
+                    try:
+                        req_page = int(page)
+                    except (TypeError, ValueError):
+                        req_page = target_page
+                    if req_page != self.sidecar_page:
+                        return False
+                if not self.sidecar_select_mode or self.sidecar_select_page != target_page:
+                    self.sidecar_select_mode = True
+                    self.sidecar_select_page = target_page
+                    changed = True
+            else:
+                if self.sidecar_select_mode or self.sidecar_select_page != 0:
+                    self.sidecar_select_mode = False
+                    self.sidecar_select_page = 0
+                    changed = True
+        if changed:
+            self._notify()
+            self.push_state({"sidecarSelectChanged": True})
+        return True
+
+    def consume_sidecar_recognized(self, page=None, recog_id="", scope="full", fallback_strokes=None):
+        """置入草稿后精准清除本次已识别的笔迹，保留未选中的其余笔迹及新书写的笔迹。"""
+        with self.lock:
+            try:
+                p = int(page if page is not None else self.sidecar_page)
+            except (TypeError, ValueError):
+                p = self.sidecar_page
+            if p <= 0:
+                return False
+            is_current = (self.scene == "sidecar" and p == self.sidecar_page)
+            cur_doc = self.doc if is_current else self.sidecar_docs.get(p)
+            if cur_doc is None:
+                cur_doc = {"w": self.sidecar_size[0], "h": self.sidecar_size[1], "infinite": True, "strokes": []}
+            cur_strokes = list(cur_doc.get("strokes") or [])
+            batch = self.recognized_batches.pop(recog_id, None) if recog_id else None
+            eff_scope = (batch.get("scope") if isinstance(batch, dict) and batch.get("scope") else scope) or "full"
+            to_remove = None
+            if isinstance(batch, dict) and isinstance(batch.get("strokes"), list) and batch["strokes"]:
+                to_remove = batch["strokes"]
+            elif isinstance(fallback_strokes, list) and fallback_strokes:
+                to_remove = core.sanitize_strokes(fallback_strokes)
+
+            if to_remove is not None:
+                counts = Counter(k for k in (_stroke_key(st) for st in to_remove) if k is not None)
+                remaining = []
+                for st in cur_strokes:
+                    key = _stroke_key(st)
+                    if key is not None and counts.get(key, 0) > 0:
+                        counts[key] -= 1
+                        continue
+                    remaining.append(st)
+            elif eff_scope == "full":
+                remaining = []
+            else:
+                # 局部选区识别缺少对应批次记录时绝不误删整页笔迹
+                remaining = cur_strokes
+
+            changed = (len(remaining) != len(cur_strokes))
+            if is_current:
+                if changed:
+                    self.doc = dict(self.doc, strokes=remaining)
+                    self.sidecar_docs[p] = deepcopy(self.doc)
+                    self.sidecar_doc_seq += 1
+                    self.sidecar_doc_page = p
+                    self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
+                    self.rev += 1
+                    self.cleared_seq += 1
+                self.result = None
+                self.error = ""
+                self.auto_recognize_at = 0.0
+                self.sidecar_select_mode = False
+                self.sidecar_select_page = 0
+            elif changed:
+                self.sidecar_docs[p] = dict(cur_doc, strokes=remaining)
+                self.sidecar_doc_seq += 1
+                self.sidecar_doc_page = p
+                self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
+                self.seq += 1
+
+        if is_current:
+            self._notify()
+            self.push_state({"cleared": len(remaining) == 0, "strokesReplaced": changed})
+        return changed
 
     def set_doc(self, doc, rev=None, client_id="", wid=None, cleared_seq=None, update_id=None, page_id=None):
         """客户端写入文档。
@@ -576,6 +751,8 @@ class AppCore:
             self.result = None
             self.error = ""
             self.auto_recognize_at = 0.0
+            self.sidecar_select_mode = False
+            self.sidecar_select_page = 0
             if from_pc:
                 # 电脑端主动清空要让手机也清空；手机自己清空则无需回推
                 self.cleared_seq += 1
@@ -613,11 +790,12 @@ class AppCore:
 
     def start_recognize(self, payload_doc=None, client_id="", wid=None,
                         remote=False, page_id=None, cfg_override=None,
-                        purpose=None, target=None):
-        """发起识别：识别**当前模式**正在写的那块画布。
+                        purpose=None, target=None, region_doc=None):
+        """发起识别：识别**当前模式**正在写的那块画布（或手动框选的子区域笔迹）。
 
         手机端点识别时会顺手把当前笔迹一起带上来（保证识别的是它自己
-        画的那一版），这里先落盘再走识别流程。
+        画的那一版），这里先落盘再走识别流程；如果传入 region_doc，则仅识别
+        region_doc 里的框选笔迹，不覆盖当前完整画布。
         remote=True 表示请求来自手机端（HTTP/WebSocket）：
         鼠标手写模式下手机端已暂停，它既不能送笔迹、也不能代替电脑发起识别。
         """
@@ -630,9 +808,11 @@ class AppCore:
             payload_doc = None
         if mode == core.MODE_PC:
             payload_doc = None          # 鼠标手写：只认电脑画板上的笔迹
-        elif payload_doc is not None:
+            region_doc = None
+        elif payload_doc is not None and region_doc is None:
             self.set_doc(payload_doc, rev=payload_doc.get("rev"),
                          client_id=client_id, wid=wid)
+        sanitized_region = core.sanitize_doc(region_doc) if isinstance(region_doc, dict) else None
         with self.lock:
             if remote and page_id is not None and page_id != self.page_id:
                 return False
@@ -644,22 +824,46 @@ class AppCore:
                 eff_purpose = "whiteboard"
                 eff_target = "sidecar"
             src = self.pc_doc if mode == core.MODE_PC else self.doc
-            # 无限画布必须保留 infinite，否则栅格化会把远处笔迹夹回初始画板边界。
-            doc = deepcopy(src)
+            if sanitized_region is not None:
+                doc = sanitized_region
+                scope = "selection"
+            else:
+                # 无限画布必须保留 infinite，否则栅格化会把远处笔迹夹回初始画板边界。
+                doc = deepcopy(src)
+                scope = "full"
             page_generation = self.page_generation
             recognized_page = self.page_id
         if core.ink_pixels(doc) <= 0:
             with self.lock:
-                self.error = ("画板是空的，先用鼠标写点内容吧"
-                              if mode == core.MODE_PC
-                              else "画布是空的，先写点内容吧")
+                self.error = ("框选区域内没有笔迹，请重新框选"
+                              if scope == "selection"
+                              else ("画板是空的，先用鼠标写点内容吧"
+                                    if mode == core.MODE_PC
+                                    else "画布是空的，先写点内容吧"))
                 self.error_mode = mode
                 self.error_target = eff_target or ""
             self.push_state()
             return False
+        recognized_strokes = [
+            st for st in doc.get("strokes", [])
+            if isinstance(st, dict) and st.get("k") != "eraser" and st.get("p")
+        ]
+        bounds = _strokes_bounds(recognized_strokes)
+        stroke_count = len(recognized_strokes)
+        doc_size = [doc.get("w", 1000), doc.get("h", 1414)]
+        recog_id = secrets.token_hex(8)
         with self.lock:
+            self.recognized_batches[recog_id] = {
+                "page_id": recognized_page,
+                "scope": scope,
+                "strokes": deepcopy(recognized_strokes),
+            }
+            while len(self.recognized_batches) > 24:
+                del self.recognized_batches[next(iter(self.recognized_batches))]
             self.recognizing = True
             self.recognizing_target = eff_target or ""
+            self.sidecar_select_mode = False
+            self.sidecar_select_page = 0
             self.error = ""
             self.error_target = ""
             self.auto_recognize_at = 0.0
@@ -667,15 +871,17 @@ class AppCore:
         self.push_state()
         self._recog_thread = threading.Thread(
             target=self._recognize_worker,
-            args=(doc, mode, page_generation, recognized_page, cfg_override, eff_purpose, eff_target),
+            args=(doc, mode, page_generation, recognized_page, cfg_override, eff_purpose, eff_target,
+                  scope, bounds, recog_id, stroke_count, doc_size),
             daemon=True)
         self._recog_thread.start()
         return True
 
     def _recognize_worker(self, doc, mode=core.MODE_PHONE, page_generation=None,
-                          page_id="", cfg_override=None, purpose=None, target=None):
-        log("开始识别（%s，笔迹 %d 条）"
-            % (core.mode_label(mode), len(doc.get("strokes", []))))
+                          page_id="", cfg_override=None, purpose=None, target=None,
+                          scope="full", bounds=None, recog_id="", stroke_count=0, doc_size=None):
+        log("开始识别（%s，%s，笔迹 %d 条）"
+            % (core.mode_label(mode), "框选区域" if scope == "selection" else "整页", len(doc.get("strokes", []))))
         t0 = time.monotonic()
         try:
             if cfg_override is not None:
@@ -705,6 +911,16 @@ class AppCore:
             out["purpose"] = purpose
         if target:
             out["target"] = target
+        if scope:
+            out["scope"] = scope
+        if recog_id:
+            out["recogId"] = recog_id
+        if stroke_count:
+            out["strokeCount"] = stroke_count
+        if bounds:
+            out["bounds"] = bounds
+        if doc_size:
+            out["docSize"] = doc_size
         with self.lock:
             self.recognizing = False
             self.recognizing_target = ""
@@ -1034,13 +1250,23 @@ class Handler(BaseHTTPRequestHandler):
             with self.app.lock:
                 cur = self.app.rev
                 mode = self.app.mode
-            return self._json(200, {"ok": True, "rev": cur, "mode": mode,
-                                    "accepted": accepted, 'clearedSeq': self.app.cleared_seq,
-                                    'pageId': self.app.page_id})
+                cur_doc = deepcopy(self.app.doc) if (not accepted and mode != core.MODE_PC) else None
+                cur_cleared = self.app.cleared_seq
+                cur_page_id = self.app.page_id
+            resp = {"ok": True, "rev": cur, "mode": mode,
+                    "accepted": accepted, 'clearedSeq': cur_cleared,
+                    'pageId': cur_page_id}
+            if cur_doc is not None:
+                resp["doc"] = cur_doc
+            return self._json(200, resp)
         if path == "/api/recognize":
             doc = body.get("doc")
+            region_doc = body.get("regionDoc")
             try:
-                started = self.app.start_recognize(doc, client_id=cid, remote=True, page_id=body.get('pageId'))
+                started = self.app.start_recognize(
+                    doc, client_id=cid, remote=True, page_id=body.get('pageId'),
+                    region_doc=region_doc if isinstance(region_doc, dict) else None,
+                )
             except ValueError as exc:
                 return self._json(400, {'ok': False, 'error': str(exc)})
             return self._json(200, {"ok": True, "started": started,
@@ -1061,6 +1287,10 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._json(400, {"ok": False, "error": str(exc)})
             return self._json(200, {"ok": True, "accepted": accepted, "sidecarPage": self.app.sidecar_page})
+        if path == "/api/sidecar_select_mode":
+            accepted = self.app.set_sidecar_select_mode(bool(body.get("active")), page=body.get("page"))
+            return self._json(200, {"ok": True, "accepted": accepted,
+                                    "sidecarSelectMode": self.app.sidecar_select_mode})
         return self._json(404, {"error": "未知路径"})
 
     # ---------- 静态页面 ----------
@@ -1186,8 +1416,12 @@ class Handler(BaseHTTPRequestHandler):
                 app.send_to(wid, {"type": "ack", "rev": rev, "n": 0,
                                   "accepted": False})
         elif kind == "recognize":
-            app.start_recognize(msg.get("doc"), client_id=client_id, wid=wid,
-                                remote=True, page_id=msg.get('pageId'))
+            region_doc = msg.get("regionDoc")
+            app.start_recognize(
+                msg.get("doc"), client_id=client_id, wid=wid,
+                remote=True, page_id=msg.get('pageId'),
+                region_doc=region_doc if isinstance(region_doc, dict) else None,
+            )
         elif kind == "clear":
             app.clear(client_id=client_id, wid=wid)
         elif kind == "undo":
@@ -1197,6 +1431,8 @@ class Handler(BaseHTTPRequestHandler):
                 app.request_sidecar_page(msg.get("page"))
             except ValueError:
                 pass
+        elif kind == "sidecar_select_mode":
+            app.set_sidecar_select_mode(bool(msg.get("active")), page=msg.get("page"))
         elif kind == "hello":
             # 手机页连上后自报身份；回一份最新状态给它
             if client_id != "__pc_monitor__":

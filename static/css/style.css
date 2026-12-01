@@ -6544,6 +6544,49 @@ body.show-sidecars .sidecar-hw-layer {
     border-top-right-radius: 4px;
     border-bottom-right-radius: 4px;
 }
+.sidecar-hw-layer.is-region-selecting {
+    box-shadow: inset 0 0 0 2px rgba(79, 70, 229, 0.52);
+}
+.sidecar-region-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    pointer-events: auto;
+    cursor: crosshair;
+    touch-action: none;
+    user-select: none;
+    background: rgba(79, 70, 229, 0.025);
+}
+.sidecar-region-box {
+    position: absolute;
+    border: 1.5px dashed #4f46e5;
+    background: rgba(79, 70, 229, 0.09);
+    border-radius: 4px;
+    pointer-events: none;
+    box-sizing: border-box;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
+}
+.sidecar-region-box[hidden] {
+    display: none !important;
+}
+.sidecar-region-badge {
+    position: absolute;
+    left: 0;
+    top: -22px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 16px;
+    white-space: nowrap;
+    color: #ffffff;
+    background: #4f46e5;
+    box-shadow: 0 2px 6px rgba(79, 70, 229, 0.28);
+}
+.sidecar-region-badge[data-empty="true"] {
+    background: #64748b;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+}
 .sidecar-ink-canvas {
     position: absolute;
     inset: 0;
@@ -6557,6 +6600,7 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
 .sidecar-hw-anchor {
     position: sticky;
     top: 10px;
+    z-index: 3;
     display: flex;
     justify-content: flex-end;
     padding: 8px 10px 0 10px;
@@ -6664,8 +6708,21 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
     color: #ffffff;
     padding: 0 10px;
 }
+.sidecar-hw-primary-btn.sidecar-hw-icon-btn {
+    width: 24px;
+    padding: 0;
+}
 .sidecar-hw-primary-btn:hover:not(:disabled) {
     background: #1d4ed8;
+    color: #ffffff;
+}
+.sidecar-hw-primary-btn.is-selecting {
+    background: #4f46e5;
+    color: #ffffff;
+    box-shadow: 0 0 0 2.5px rgba(79, 70, 229, 0.28);
+}
+.sidecar-hw-primary-btn.is-selecting:hover:not(:disabled) {
+    background: #4338ca;
     color: #ffffff;
 }
 .sidecar-hw-exit-btn:hover:not(:disabled) {
@@ -6680,6 +6737,11 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
     border: 1px solid #e2e8f0;
     color: #475569;
     box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+.sidecar-hw-status[data-kind="select"] {
+    color: #4338ca;
+    border-color: #c7d2fe;
+    background: rgba(238, 242, 255, 0.96);
 }
 .sidecar-hw-status[data-kind="error"] {
     color: #dc2626;
@@ -6765,6 +6827,18 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
 .sidecar-hw-sub-btn:hover {
     background: #f1f5f9;
     color: #0f172a;
+}
+.sidecar-hw-result-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-bottom: 6px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    color: #4338ca;
+    background: #eef2ff;
+    border: 1px solid #c7d2fe;
 }
 .sidecar-hw-preview {
     max-height: 190px;

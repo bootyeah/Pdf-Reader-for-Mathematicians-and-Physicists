@@ -1,7 +1,7 @@
 /* 右侧无界草稿本手机映射手写：真实草稿纸界面映射至手机、实时笔迹回显（纯显示不入 PDF 批注）、跨页切换与手写转 LaTeX 段落。 */
 (() => {
     const pageDocs = new Map();      // pageNum -> { w, h, infinite: true, strokes: [] }
-    const pageResults = new Map();   // pageNum -> { key, latex, dismissed }
+    const pageResults = new Map();   // pageNum -> { key, latex, dismissed, scope, recogId, bounds, docSize, strokeCount, recognizedStrokes }
     const drawFrames = new Map();    // pageNum -> rAF id
     const inkResizeObserver = typeof ResizeObserver === 'function'
         ? new ResizeObserver(entries => {
@@ -29,6 +29,11 @@
     let katexCssPromise = null;
     let syncedSessionId = '';
     const syncedPages = new Set();
+    let regionSelectMode = false;
+    let selectModeSyncPending = 0;
+    let dragHighlightIndices = null;
+    let pendingLocalSelection = null;
+    let regionOverlay = null;
 
     const $ = id => document.getElementById('sidecar-hw-' + id);
 
@@ -50,6 +55,81 @@
     function hasStrokes(pageNum) {
         const doc = pageDocs.get(pageNum);
         return !!(doc?.strokes?.some(s => s.k !== 'eraser' && s.p?.length));
+    }
+
+    function strokeKey(st) {
+        if (!st || !Array.isArray(st.p) || !st.p.length) return '';
+        const kind = String(st.k || 'pen');
+        const color = String(st.c || '').toLowerCase();
+        const w = Number.isFinite(Number(st.w)) ? Math.round(Number(st.w) * 100) / 100 : 3;
+        const pts = st.p
+            .filter(p => Array.isArray(p) && p.length >= 2)
+            .map(p => `${Math.round(Number(p[0]) * 100) / 100},${Math.round(Number(p[1]) * 100) / 100}`)
+            .join(';');
+        return pts ? `${kind}|${color}|${w}|${pts}` : '';
+    }
+
+    function removeMatchingStrokes(allStrokes, targetStrokes) {
+        if (!Array.isArray(allStrokes) || !allStrokes.length) return [];
+        if (!Array.isArray(targetStrokes) || !targetStrokes.length) return allStrokes.slice();
+        const counts = new Map();
+        for (const st of targetStrokes) {
+            const k = strokeKey(st);
+            if (k) counts.set(k, (counts.get(k) || 0) + 1);
+        }
+        const remaining = [];
+        for (const st of allStrokes) {
+            const k = strokeKey(st);
+            const c = k ? (counts.get(k) || 0) : 0;
+            if (c > 0) {
+                counts.set(k, c - 1);
+                continue;
+            }
+            remaining.push(st);
+        }
+        return remaining;
+    }
+
+    function strokeIntersectsRect(st, rect) {
+        if (!st || st.k === 'eraser' || !st.p?.length) return false;
+        const r = (st.w || 3) / 2;
+        const left = rect.left - r, top = rect.top - r;
+        const right = rect.right + r, bottom = rect.bottom + r;
+        for (const p of st.p) {
+            if (p[0] >= left && p[0] <= right && p[1] >= top && p[1] <= bottom) return true;
+        }
+        for (let i = 1; i < st.p.length; i++) {
+            const a = st.p[i - 1], z = st.p[i];
+            const dx = z[0] - a[0], dy = z[1] - a[1];
+            const ps = [-dx, dx, -dy, dy];
+            const qs = [a[0] - left, right - a[0], a[1] - top, bottom - a[1]];
+            let low = 0, high = 1, hit = true;
+            for (let j = 0; j < 4; j++) {
+                if (ps[j] === 0) {
+                    if (qs[j] < 0) { hit = false; break; }
+                } else {
+                    const t = qs[j] / ps[j];
+                    if (ps[j] < 0) low = Math.max(low, t);
+                    else high = Math.min(high, t);
+                    if (low > high) { hit = false; break; }
+                }
+            }
+            if (hit) return true;
+        }
+        return false;
+    }
+
+    function selectStrokesInWorldRect(doc, worldRect) {
+        const indices = [];
+        const strokes = [];
+        const all = doc?.strokes || [];
+        for (let i = 0; i < all.length; i++) {
+            if (strokeIntersectsRect(all[i], worldRect)) {
+                indices.push(i);
+                strokes.push(all[i]);
+            }
+        }
+        return { indices, strokes };
     }
 
     // ---------- 嵌入本地 KaTeX 字体 CSS（仅首次需要截取含公式批注的草稿纸时懒加载并永久缓存） ----------
@@ -273,7 +353,20 @@
             }
             return;
         }
-        PhoneHandwriting.drawMapped(canvas, board);
+        let options = null;
+        if (sidecarActive && pageNum === activePage) {
+            if (regionSelectMode && dragHighlightIndices) {
+                options = { highlightIndices: dragHighlightIndices };
+            } else if (pendingLocalSelection && pendingLocalSelection.page === pageNum && phone?.state?.recognizing) {
+                options = { highlightBounds: pendingLocalSelection.bounds };
+            } else {
+                const entry = pageResults.get(pageNum);
+                if (entry && !entry.dismissed && entry.scope === 'selection' && entry.bounds) {
+                    options = { highlightBounds: entry.bounds };
+                }
+            }
+        }
+        PhoneHandwriting.drawMapped(canvas, board, options);
     }
 
     function scheduleDrawPageInk(pageNum) {
@@ -320,11 +413,14 @@
         const hasRes = !!entry?.latex?.trim();
         const toggleBtn = $('result-toggle');
         const resCard = $('result');
+        const metaEl = $('result-meta');
+        const stampBtn = $('stamp');
         const codeEl = $('code');
         const previewEl = $('preview');
         if (toggleBtn) toggleBtn.hidden = !hasRes;
         if (!hasRes) {
             if (resCard) resCard.hidden = true;
+            if (metaEl) metaEl.hidden = true;
             if (codeEl) codeEl.value = '';
             if (previewEl) previewEl.replaceChildren();
             setCodeVisibleState(false);
@@ -339,11 +435,208 @@
             }
             setCodeVisibleState(false);
         }
+        if (metaEl) {
+            const isSel = entry.scope === 'selection';
+            metaEl.hidden = !isSel;
+            if (isSel) {
+                const countTxt = entry.strokeCount > 0 ? `（${entry.strokeCount} 笔）` : '';
+                metaEl.innerHTML = `<i class="ph ph-selection"></i><span>框选识别${countTxt} · 置入仅替换所选笔迹</span>`;
+            }
+        }
+        if (stampBtn) {
+            stampBtn.title = entry.scope === 'selection'
+                ? '作为文本块置入框选对应位置，仅清除本次框选笔迹（其余笔迹保留）'
+                : '作为文本块置入本页无界草稿纸对应位置';
+        }
         const visible = !entry.dismissed;
         if (resCard) resCard.hidden = !visible;
         if (toggleBtn) {
             toggleBtn.classList.toggle('is-active', visible);
             toggleBtn.title = visible ? '收起 LaTeX 识别结果' : '查看本页 LaTeX 识别结果';
+        }
+    }
+
+    function ensureRegionOverlay() {
+        if (regionOverlay) return regionOverlay;
+        const overlay = document.createElement('div');
+        overlay.id = 'sidecar-region-overlay';
+        overlay.className = 'sidecar-region-overlay';
+        overlay.innerHTML = `<div class="sidecar-region-box" hidden><span class="sidecar-region-badge"></span></div>`;
+        const box = overlay.querySelector('.sidecar-region-box');
+        const badge = overlay.querySelector('.sidecar-region-badge');
+        let drag = null;
+
+        for (const evt of ['mousedown', 'mouseup', 'click', 'dblclick']) {
+            overlay.addEventListener(evt, e => e.stopPropagation());
+        }
+        overlay.addEventListener('contextmenu', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            setRegionSelectMode(false, { syncServer: true });
+        });
+
+        const getRect = (clientX, clientY, bounds) => {
+            const cx = Math.max(0, Math.min(bounds.width, clientX - bounds.left));
+            const cy = Math.max(0, Math.min(bounds.height, clientY - bounds.top));
+            const left = Math.min(drag.startX, cx);
+            const top = Math.min(drag.startY, cy);
+            const width = Math.abs(cx - drag.startX);
+            const height = Math.abs(cy - drag.startY);
+            return { left, top, right: left + width, bottom: top + height, width, height };
+        };
+
+        const toWorldRect = (cssRect, bounds, doc) => {
+            const bw = doc?.w || 1000;
+            const bh = doc?.h || 1414;
+            const sx = bw / Math.max(1, bounds.width);
+            const sy = bh / Math.max(1, bounds.height);
+            return {
+                left: cssRect.left * sx,
+                top: cssRect.top * sy,
+                right: cssRect.right * sx,
+                bottom: cssRect.bottom * sy
+            };
+        };
+
+        const resetDrag = () => {
+            drag = null;
+            box.hidden = true;
+            dragHighlightIndices = null;
+            if (activePage > 0) scheduleDrawPageInk(activePage);
+        };
+
+        overlay.addEventListener('pointerdown', e => {
+            e.stopPropagation();
+            if (e.button !== 0 || !regionSelectMode || !activePage) return;
+            const bounds = overlay.getBoundingClientRect();
+            if (!bounds.width || !bounds.height) return;
+            e.preventDefault();
+            drag = {
+                pointerId: e.pointerId,
+                bounds,
+                startX: Math.max(0, Math.min(bounds.width, e.clientX - bounds.left)),
+                startY: Math.max(0, Math.min(bounds.height, e.clientY - bounds.top))
+            };
+            box.hidden = true;
+            if ($('status')?.dataset.kind === 'error') {
+                statusToast('拖动框选要识别的笔迹，或在手机上自由圈选（Esc 取消）', 'select');
+            }
+            try { overlay.setPointerCapture(e.pointerId); } catch (_) {}
+        });
+
+        overlay.addEventListener('pointermove', e => {
+            if (!drag || e.pointerId !== drag.pointerId) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const cssRect = getRect(e.clientX, e.clientY, drag.bounds);
+            box.hidden = false;
+            box.style.left = cssRect.left + 'px';
+            box.style.top = cssRect.top + 'px';
+            box.style.width = cssRect.width + 'px';
+            box.style.height = cssRect.height + 'px';
+
+            const doc = pageDocs.get(activePage);
+            const worldRect = toWorldRect(cssRect, drag.bounds, doc);
+            const matched = selectStrokesInWorldRect(doc, worldRect);
+            dragHighlightIndices = new Set(matched.indices);
+            badge.textContent = matched.indices.length > 0 ? `已选 ${matched.indices.length} 笔` : '无笔迹';
+            badge.dataset.empty = String(matched.indices.length === 0);
+            scheduleDrawPageInk(activePage);
+        });
+
+        overlay.addEventListener('pointerup', e => {
+            if (!drag || e.pointerId !== drag.pointerId) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const bounds = drag.bounds;
+            const cssRect = getRect(e.clientX, e.clientY, bounds);
+            try { overlay.releasePointerCapture(e.pointerId); } catch (_) {}
+            resetDrag();
+            if (cssRect.width < 6 && cssRect.height < 6) return;
+
+            const doc = pageDocs.get(activePage);
+            if (!doc?.strokes?.length) return;
+            const worldRect = toWorldRect(cssRect, bounds, doc);
+            const matched = selectStrokesInWorldRect(doc, worldRect);
+            if (!matched.strokes.length) {
+                statusToast('框选区域内没有手写笔迹，请重新框选', 'error');
+                return;
+            }
+
+            const regionDoc = {
+                w: doc.w || 1000,
+                h: doc.h || 1414,
+                infinite: true,
+                strokes: matched.strokes
+            };
+            pendingLocalSelection = {
+                page: activePage,
+                strokes: matched.strokes,
+                bounds: PhoneHandwriting.getContentBounds(regionDoc)
+            };
+            setRegionSelectMode(false, { syncServer: false });
+            statusToast('正在识别框选笔迹…', 'info');
+            scheduleDrawPageInk(activePage);
+            ensurePhone().action('recognize', { regionDoc });
+        });
+
+        overlay.addEventListener('pointercancel', () => {
+            if (!drag) return;
+            resetDrag();
+        });
+
+        regionOverlay = overlay;
+        return regionOverlay;
+    }
+
+    function syncRegionOverlayDOM() {
+        const shouldShow = sidecarActive && activePage > 0 && regionSelectMode;
+        if (!shouldShow) {
+            if (regionOverlay) {
+                const box = regionOverlay.querySelector('.sidecar-region-box');
+                if (box) box.hidden = true;
+                regionOverlay.remove();
+            }
+            return;
+        }
+        const activeLayer = document.querySelector(`.sidecar-hw-layer[data-page-num="${activePage}"]`);
+        if (!activeLayer) return;
+        const overlay = ensureRegionOverlay();
+        const anchor = activeLayer.querySelector('.sidecar-hw-anchor');
+        if (overlay.parentElement !== activeLayer) {
+            if (anchor) activeLayer.insertBefore(overlay, anchor);
+            else activeLayer.appendChild(overlay);
+        }
+    }
+
+    function setRegionSelectMode(active, { syncServer = false } = {}) {
+        const next = !!active && sidecarActive && activePage > 0 && hasStrokes(activePage) && !phone?.state?.recognizing;
+        const prev = regionSelectMode;
+        regionSelectMode = next;
+        if (!next) {
+            dragHighlightIndices = null;
+        } else {
+            showPairingPopover(false);
+            const entry = pageResults.get(activePage);
+            if (entry && !entry.dismissed) {
+                entry.dismissed = true;
+            }
+        }
+        syncRegionOverlayDOM();
+        if (next) {
+            statusToast('拖动框选要识别的笔迹，或在手机上自由圈选（Esc 取消）', 'select');
+        } else if ($('status')?.dataset.kind === 'select') {
+            statusToast('');
+        }
+        if (activePage > 0) scheduleDrawPageInk(activePage);
+        updateTriggersAndDock();
+
+        if (syncServer && (next !== prev || !next) && phone?.id) {
+            selectModeSyncPending++;
+            Promise.resolve(phone.action('sidecar_select_mode', { active: next, page: activePage }))
+                .finally(() => {
+                    selectModeSyncPending = Math.max(0, selectModeSyncPending - 1);
+                });
         }
     }
 
@@ -353,6 +646,7 @@
             const trigger = layer.querySelector('.sidecar-hw-trigger');
             const isCurrent = sidecarActive && p === activePage;
             layer.classList.toggle('is-active-page', isCurrent);
+            layer.classList.toggle('is-region-selecting', isCurrent && regionSelectMode);
             if (!trigger) return;
             trigger.hidden = isCurrent;
             if (!isCurrent) {
@@ -370,6 +664,8 @@
                 if (dot) dot.dataset.online = String(phoneOnline);
             }
         });
+
+        syncRegionOverlayDOM();
 
         if (!dock) return;
         if (!sidecarActive || !activePage) {
@@ -407,13 +703,24 @@
         const recogBtn = $('recognize');
         if (recogBtn) {
             recogBtn.disabled = !strokesExist || recognizing;
+            recogBtn.classList.toggle('is-selecting', regionSelectMode && !recognizing);
+            recogBtn.setAttribute('aria-pressed', String(regionSelectMode && !recognizing));
             const modelName = window.ReaderModelLabels?.name('whiteboard', false);
-            recogBtn.title = modelName
-                ? `将本页手写识别为 LaTeX 段落（模型：${modelName}）`
-                : '将本页手写识别为 LaTeX 段落';
-            recogBtn.innerHTML = myRecognizing
-                ? `<i class="ph ph-spinner ph-spin"></i><span>识别中…</span>`
-                : `<i class="ph ph-sparkle"></i><span>转 LaTeX</span>`;
+            if (myRecognizing) {
+                recogBtn.title = '正在识别手写草稿…';
+                recogBtn.setAttribute('aria-label', '正在识别手写草稿');
+                recogBtn.innerHTML = `<i class="ph ph-spinner ph-spin"></i>`;
+            } else if (regionSelectMode) {
+                recogBtn.title = '手动框选识别中：拖动矩形框选范围，或在手机上自由圈选（点击或按 Esc 退出）';
+                recogBtn.setAttribute('aria-label', '退出手动框选识别模式');
+                recogBtn.innerHTML = `<i class="ph ph-selection"></i>`;
+            } else {
+                recogBtn.title = modelName
+                    ? `左键识别整页手写为 LaTeX 段落，右键进入手动框选识别（模型：${modelName}）`
+                    : '左键识别整页手写为 LaTeX 段落，右键进入手动框选识别';
+                recogBtn.setAttribute('aria-label', '手写转 LaTeX（右键框选识别）');
+                recogBtn.innerHTML = `<i class="ph ph-sparkle"></i>`;
+            }
         }
         updateResultUI();
     }
@@ -491,11 +798,42 @@
 
                 const myRecognizing = !!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'sidecar');
                 const myError = data.error && (!data.errorTarget || data.errorTarget === 'sidecar') ? data.error : '';
+
+                // 3b. 同步手动框选识别模式（来自手机端开启/取消，或识别开始时自动关闭）
+                if (data.recognizing) {
+                    if (regionSelectMode) {
+                        regionSelectMode = false;
+                        dragHighlightIndices = null;
+                        syncRegionOverlayDOM();
+                    }
+                } else if (selectModeSyncPending === 0 && typeof data.sidecarSelectMode === 'boolean') {
+                    const serverSelect = data.sidecarSelectMode && sidecarActive && data.scene === 'sidecar' &&
+                        data.sidecarPage === activePage && hasStrokes(activePage);
+                    if (serverSelect !== regionSelectMode) {
+                        regionSelectMode = serverSelect;
+                        if (!regionSelectMode) dragHighlightIndices = null;
+                        syncRegionOverlayDOM();
+                        if (activePage > 0) scheduleDrawPageInk(activePage);
+                    }
+                } else if (regionSelectMode && (!sidecarActive || !hasStrokes(activePage))) {
+                    regionSelectMode = false;
+                    dragHighlightIndices = null;
+                    syncRegionOverlayDOM();
+                }
+
                 if (myRecognizing) {
-                    statusToast('正在识别手写草稿…', 'info');
+                    statusToast(pendingLocalSelection?.page === activePage ? '正在识别框选笔迹…' : '正在识别手写草稿…', 'info');
                 } else if (myError && sidecarActive) {
+                    if (pendingLocalSelection) {
+                        pendingLocalSelection = null;
+                        if (activePage > 0) scheduleDrawPageInk(activePage);
+                    }
                     statusToast(myError, 'error');
-                } else if ($('status')?.dataset.kind === 'info' || ($('status')?.dataset.kind === 'error' && !myError)) {
+                } else if (regionSelectMode && sidecarActive) {
+                    if ($('status')?.dataset.kind !== 'error') {
+                        statusToast('拖动框选要识别的笔迹，或在手机上自由圈选（Esc 取消）', 'select');
+                    }
+                } else if ($('status')?.dataset.kind === 'info' || $('status')?.dataset.kind === 'select' || ($('status')?.dataset.kind === 'error' && !myError)) {
                     statusToast('');
                 }
 
@@ -511,8 +849,23 @@
                         const key = JSON.stringify(myResult);
                         const prev = pageResults.get(targetPage);
                         if (!prev || prev.key !== key) {
-                            pageResults.set(targetPage, { key, latex: myResult.latex, dismissed: false });
+                            const localMatched = pendingLocalSelection && pendingLocalSelection.page === targetPage
+                                ? pendingLocalSelection
+                                : null;
+                            pageResults.set(targetPage, {
+                                key,
+                                latex: myResult.latex,
+                                dismissed: false,
+                                scope: myResult.scope === 'selection' ? 'selection' : 'full',
+                                recogId: myResult.recogId || '',
+                                bounds: myResult.bounds || localMatched?.bounds || null,
+                                docSize: Array.isArray(myResult.docSize) ? myResult.docSize : null,
+                                strokeCount: Number(myResult.strokeCount) || localMatched?.strokes?.length || 0,
+                                recognizedStrokes: localMatched?.strokes || null
+                            });
+                            if (localMatched) pendingLocalSelection = null;
                             statusToast('');
+                            scheduleDrawPageInk(targetPage);
                         }
                     }
                 }
@@ -544,8 +897,8 @@
                 <button type="button" id="sidecar-hw-result-toggle" class="sidecar-hw-btn sidecar-hw-icon-btn" hidden title="查看/收起识别结果">
                     <i class="ph ph-file-text"></i>
                 </button>
-                <button type="button" id="sidecar-hw-recognize" class="sidecar-hw-btn sidecar-hw-primary-btn" title="将本页手写识别为 LaTeX 段落" disabled>
-                    <i class="ph ph-sparkle"></i><span>转 LaTeX</span>
+                <button type="button" id="sidecar-hw-recognize" class="sidecar-hw-btn sidecar-hw-icon-btn sidecar-hw-primary-btn" aria-label="手写转 LaTeX（右键框选识别）" aria-pressed="false" title="左键识别整页手写为 LaTeX 段落，右键进入手动框选识别" disabled>
+                    <i class="ph ph-sparkle"></i>
                 </button>
                 <button type="button" id="sidecar-hw-exit" class="sidecar-hw-btn sidecar-hw-icon-btn sidecar-hw-exit-btn" title="退出草稿纸映射（保留已写笔迹与手机连接）">
                     <i class="ph ph-x"></i>
@@ -569,6 +922,7 @@
                 </div>
             </div>
             <div id="sidecar-hw-result" class="sidecar-hw-popover sidecar-hw-result" hidden>
+                <div id="sidecar-hw-result-meta" class="sidecar-hw-result-meta" hidden></div>
                 <div id="sidecar-hw-preview" class="sidecar-hw-preview compact-prose"></div>
                 <textarea id="sidecar-hw-code" class="sidecar-hw-code" rows="3" spellcheck="false" hidden aria-label="识别出的 LaTeX 段落代码"></textarea>
                 <div class="sidecar-hw-result-actions">
@@ -586,6 +940,7 @@
         }
         dock.addEventListener('keydown', e => {
             if (e.key === 'Escape') {
+                if (regionSelectMode) { setRegionSelectMode(false, { syncServer: true }); e.stopPropagation(); return; }
                 if (!$('pairing').hidden) { showPairingPopover(false); e.stopPropagation(); return; }
                 if (!$('result').hidden) { dismissResult(); e.stopPropagation(); }
             }
@@ -599,11 +954,23 @@
             updateTriggersAndDock();
         };
         q('#sidecar-hw-clear').onclick = () => clearPageStrokes(activePage);
-        q('#sidecar-hw-recognize').onclick = () => {
+        const recogBtn = q('#sidecar-hw-recognize');
+        recogBtn.onclick = () => {
+            if (regionSelectMode) {
+                setRegionSelectMode(false, { syncServer: true });
+                return;
+            }
             if (!activePage || !hasStrokes(activePage)) return;
+            pendingLocalSelection = null;
             statusToast('');
             ensurePhone().action('recognize');
         };
+        recogBtn.addEventListener('contextmenu', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!activePage || !hasStrokes(activePage) || phone?.state?.recognizing) return;
+            setRegionSelectMode(!regionSelectMode, { syncServer: true });
+        });
         q('#sidecar-hw-exit').onclick = () => deactivate();
         q('#sidecar-hw-modes').querySelectorAll('[data-connection]').forEach(btn => {
             btn.onclick = () => ensurePhone().setConnection(btn.dataset.connection);
@@ -626,11 +993,13 @@
             if (!entry) return;
             entry.dismissed = !entry.dismissed;
             updateResultUI();
+            if (activePage > 0) scheduleDrawPageInk(activePage);
         };
         const dismissResult = () => {
             const entry = pageResults.get(activePage);
             if (entry) entry.dismissed = true;
             updateResultUI();
+            if (activePage > 0) scheduleDrawPageInk(activePage);
         };
         q('#sidecar-hw-result-close').onclick = dismissResult;
         q('#sidecar-hw-code-toggle').onclick = () => setCodeVisibleState(!codeVisible);
@@ -670,17 +1039,52 @@
         return dock;
     }
 
+    function consumeRecognizedStrokes(pageNum, entry) {
+        if (!pageNum) return;
+        const cur = pageDocs.get(pageNum);
+        const scope = entry?.scope === 'selection' ? 'selection' : 'full';
+        const recogId = entry?.recogId || '';
+        const localStrokes = Array.isArray(entry?.recognizedStrokes) && entry.recognizedStrokes.length
+            ? entry.recognizedStrokes
+            : null;
+
+        if (cur && Array.isArray(cur.strokes)) {
+            if (localStrokes) {
+                pageDocs.set(pageNum, { ...cur, strokes: removeMatchingStrokes(cur.strokes, localStrokes) });
+                drawPageInkNow(pageNum);
+            } else if (scope === 'full' && (!entry?.strokeCount || cur.strokes.length <= entry.strokeCount)) {
+                pageDocs.set(pageNum, { ...cur, strokes: [] });
+                drawPageInkNow(pageNum);
+            } else {
+                drawPageInkNow(pageNum);
+            }
+        }
+
+        if (phone?.id) {
+            if (recogId || scope === 'selection' || localStrokes) {
+                const payload = { page: pageNum, recogId, scope };
+                if (localStrokes) payload.strokes = localStrokes;
+                phone.action('sidecar_consume_recognized', payload);
+            } else {
+                phone.action('sidecar_clear', { page: pageNum });
+            }
+        }
+    }
+
     function stampToSidecarPage(pageNum) {
         if (!currentDocLoaded() || !pageNum) return;
-        const code = ($('code')?.value || pageResults.get(pageNum)?.latex || '').trim();
+        const entry = pageResults.get(pageNum);
+        const code = ($('code')?.value || entry?.latex || '').trim();
         if (!code) return;
 
         const doc = pageDocs.get(pageNum);
-        const bounds = doc ? PhoneHandwriting.getContentBounds(doc) : null;
+        const bounds = entry?.bounds || (doc ? PhoneHandwriting.getContentBounds(doc) : null);
+        const dw = (entry?.docSize?.[0] > 0 ? entry.docSize[0] : doc?.w) || 1000;
+        const dh = (entry?.docSize?.[1] > 0 ? entry.docSize[1] : doc?.h) || 1414;
         let relX = 1.06, relY = 0.10;
-        if (bounds && doc?.w > 0 && doc?.h > 0) {
-            relX = 1 + Math.max(0.03, Math.min(0.82, bounds.left / doc.w));
-            relY = Math.max(0.03, Math.min(0.88, bounds.top / doc.h));
+        if (bounds && dw > 0 && dh > 0) {
+            relX = 1 + Math.max(0.03, Math.min(0.82, bounds.left / dw));
+            relY = Math.max(0.03, Math.min(0.88, bounds.top / dh));
         }
 
         const makeId = typeof nextAnnotationId === 'function' ? nextAnnotationId : () => Date.now().toString();
@@ -710,13 +1114,20 @@
         }
 
         pageResults.delete(pageNum);
-        clearPageStrokes(pageNum);
+        if (pendingLocalSelection?.page === pageNum) pendingLocalSelection = null;
+        consumeRecognizedStrokes(pageNum, entry);
         updateTriggersAndDock();
         notifyAnnotationsChanged(pageNum);
     }
 
     function clearPageStrokes(pageNum) {
         if (!pageNum) return;
+        if (pageNum === activePage && regionSelectMode) {
+            regionSelectMode = false;
+            dragHighlightIndices = null;
+            syncRegionOverlayDOM();
+        }
+        if (pendingLocalSelection?.page === pageNum) pendingLocalSelection = null;
         const cur = pageDocs.get(pageNum);
         if (cur) {
             pageDocs.set(pageNum, { ...cur, strokes: [] });
@@ -777,6 +1188,13 @@
 
         const wasActive = sidecarActive;
         const prevPage = activePage;
+        if (prevPage !== pageNum || !wasActive) {
+            regionSelectMode = false;
+            dragHighlightIndices = null;
+            pendingLocalSelection = null;
+            syncRegionOverlayDOM();
+            if (prevPage > 0) scheduleDrawPageInk(prevPage);
+        }
         sidecarActive = true;
         pausedByFold = false;
         activePage = pageNum;
@@ -801,9 +1219,15 @@
         clearTimeout(scrollFollowTimer);
         syncGeneration++;
         const wasActive = sidecarActive;
+        const prevPage = activePage;
         sidecarActive = false;
         if (!keepPausedFlag) pausedByFold = false;
         activePage = 0;
+        regionSelectMode = false;
+        dragHighlightIndices = null;
+        pendingLocalSelection = null;
+        syncRegionOverlayDOM();
+        if (prevPage > 0) scheduleDrawPageInk(prevPage);
         if (dock) {
             showPairingPopover(false);
             statusToast('');
@@ -871,6 +1295,9 @@
         if (dock && wrapper?.contains(dock)) {
             dock.remove();
         }
+        if (regionOverlay && wrapper?.contains(regionOverlay)) {
+            regionOverlay.remove();
+        }
     }
 
     function notifyAnnotationsChanged(pageNum) {
@@ -891,7 +1318,7 @@
         scrollFollowTimer = setTimeout(() => {
             scrollFollowTimer = 0;
             if (!sidecarActive || !autoFollow || !isSidecarShown()) return;
-            if (phone?.state?.recognizing) return;
+            if (phone?.state?.recognizing || regionSelectMode) return;
             const latest = state.currentPhysicalPage;
             if (Number.isInteger(latest) && latest >= 1 && latest !== activePage) {
                 activatePage(latest, { fromScroll: true });
@@ -937,6 +1364,10 @@
         const wasActive = sidecarActive;
         sidecarActive = false;
         activePage = 0;
+        regionSelectMode = false;
+        dragHighlightIndices = null;
+        pendingLocalSelection = null;
+        syncRegionOverlayDOM();
         if (dock) dock.remove();
         if (phone?.id) {
             phone.action('sidecar_reset');
@@ -951,6 +1382,13 @@
     window.addEventListener('reader-model-labels-changed', () => {
         if (dock && !dock.hidden) updateTriggersAndDock();
     });
+    document.addEventListener('keydown', e => {
+        if (regionSelectMode && e.key === 'Escape') {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            setRegionSelectMode(false, { syncServer: true });
+        }
+    }, true);
 
     // 预注册到统一会话中枢，使得在白板或公式框已扫码后，草稿纸按钮能立即感知手机在线状态
     if (window.PhoneHandwriting?.connect) {
@@ -970,6 +1408,8 @@
         deactivate,
         isActive: () => sidecarActive,
         getActivePage: () => activePage,
+        isRegionSelecting: () => regionSelectMode,
+        setRegionSelecting: active => setRegionSelectMode(active, { syncServer: true }),
         getPageDoc: p => pageDocs.get(Number(p)) || null,
         captureSnapshot: captureSidecarSnapshot
     };
