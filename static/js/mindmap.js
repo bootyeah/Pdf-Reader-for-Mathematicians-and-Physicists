@@ -19,6 +19,10 @@
     let selectedNodeId = null;
     let selectedNodeIds = new Set();
     let editingNodeId = null;
+    let activeNodeEditorSession = null;
+    let activeTabRenameSession = null;
+    let _ephemeralMindmapData = null;
+    let _ephemeralMindmapFileName = '';
     let draggingNodeId = null;
     let draggingNodeObj = null;
     let activeDockTray = null; // null | 'tag' | 'page' | 'connect' | 'move' | 'sheet'
@@ -199,9 +203,11 @@
         };
     }
 
-    function getMindMapData() {
-        if (!state.annotations) state.annotations = {};
-        let data = state.annotations['mindmap'];
+    function getMindMapData(options = {}) {
+        const allowCreate = options?.forceCreate === true ||
+            (options?.createIfMissing !== false && !state.annotationsLoading);
+        if (!state.annotations && allowCreate) state.annotations = {};
+        let data = state.annotations ? state.annotations['mindmap'] : undefined;
 
         if (data && data === _lastNormalizedMindmapData &&
             Array.isArray(data.pages) && data.pages.length === _lastNormalizedPageCount &&
@@ -223,7 +229,16 @@
         const hasNodes = data && (data.root || (Array.isArray(data.nodes) && data.nodes.length > 0));
 
         if (!data || (!hasPages && !hasNodes)) {
-            data = createDefaultMindMapData();
+            const curFile = state.fileName || '';
+            if (!_ephemeralMindmapData || _ephemeralMindmapFileName !== curFile) {
+                _ephemeralMindmapData = createDefaultMindMapData();
+                _ephemeralMindmapFileName = curFile;
+            }
+            if (!allowCreate) {
+                return _ephemeralMindmapData;
+            }
+            data = _ephemeralMindmapData;
+            _ephemeralMindmapData = null;
             state.annotations['mindmap'] = data;
             _lastNormalizedMindmapData = data;
             _lastNormalizedPageCount = data.pages.length;
@@ -232,6 +247,7 @@
             _lastNormalizedNodeCount = data.nodes.length;
             return data;
         }
+        _ephemeralMindmapData = null;
 
         if (!hasPages) {
             normalizeChainNodes(data);
@@ -323,29 +339,35 @@
         return data;
     }
 
+    function peekMindMapData() {
+        return getMindMapData({ createIfMissing: false });
+    }
+
     function getMindMapPages(data = null) {
-        const d = data || getMindMapData();
+        const d = data || peekMindMapData();
         return Array.isArray(d.pages) ? d.pages : [];
     }
 
     function getActiveMindMapPage(data = null) {
-        const d = data || getMindMapData();
+        const d = data || peekMindMapData();
         const pages = getMindMapPages(d);
         return pages.find(p => p && p.id === d.activePageId) || pages[0] || null;
     }
 
     function getAllMainChains(data = null) {
-        const d = data || getMindMapData();
+        const d = data || peekMindMapData();
         if (Array.isArray(d.nodes) && d.nodes.length > 0) return d.nodes;
         return d.root ? [d.root] : [];
     }
 
     // options.render === false：只写数据、不整树重建
     function commitMindMapChange(mutatorFn, options = {}) {
-        getMindMapData();
+        if (!state.annotationsLoading) {
+            getMindMapData({ forceCreate: true });
+        }
         const runMutator = () => {
             _lastNormalizedMindmapData = null;
-            const data = getMindMapData();
+            const data = getMindMapData({ forceCreate: true });
             mutatorFn(data);
             if (!Array.isArray(data.nodes) || data.nodes.length === 0) {
                 if (data.root) data.nodes = [data.root];
@@ -1061,6 +1083,43 @@
         }
     }
 
+    // 检测新增 sourceId -> targetId 实线合流是否会在树结构 + 已有 convergeTo 中构成有向环
+    function wouldCreateConvergeCycle(data, sourceId, targetId) {
+        if (!sourceId || !targetId) return false;
+        if (sourceId === targetId) return true;
+        const adj = new Map();
+        const addEdge = (u, v) => {
+            if (!u || !v) return;
+            let set = adj.get(u);
+            if (!set) { set = new Set(); adj.set(u, set); }
+            set.add(v);
+        };
+        walkAllNodes(data, (n) => {
+            (n.children || []).forEach(ch => addEdge(n.id, ch?.id));
+            (n.branches || []).forEach(track => {
+                if (Array.isArray(track)) track.forEach(bn => addEdge(n.id, bn?.id));
+            });
+            (n.convergeChildren || []).forEach(cn => addEdge(n.id, cn?.id));
+            (n.convergeTo || []).forEach(cid => addEdge(n.id, cid));
+        });
+        const visited = new Set([targetId]);
+        const queue = [targetId];
+        while (queue.length > 0) {
+            const cur = queue.shift();
+            if (cur === sourceId) return true;
+            const nexts = adj.get(cur);
+            if (!nexts) continue;
+            for (const nxt of nexts) {
+                if (nxt === sourceId) return true;
+                if (!visited.has(nxt)) {
+                    visited.add(nxt);
+                    queue.push(nxt);
+                }
+            }
+        }
+        return false;
+    }
+
     // 自由合流与连接下游子节点：
     // 支持：将多个子节点（或选中的任意节点）合流连接到已有的下一个子节点，或者一键创建进一步的新子节点并完成汇合连线
     function convergeNodesToNext(sourceNodeIds, existingTargetId = null) {
@@ -1074,9 +1133,11 @@
         // 情况 A：连入已有的目标节点（实线合流至下一个子节点）
         if (existingTargetId) {
             if (findNodeInTree(data.root, existingTargetId)) {
+                const safeSrcIds = validIds.filter(srcId => srcId !== existingTargetId && !wouldCreateConvergeCycle(data, srcId, existingTargetId));
+                if (safeSrcIds.length === 0) return;
                 commitMindMapChange((d) => {
-                    validIds.forEach(srcId => {
-                        if (srcId === existingTargetId) return;
+                    safeSrcIds.forEach(srcId => {
+                        if (srcId === existingTargetId || wouldCreateConvergeCycle(d, srcId, existingTargetId)) return;
                         const src = findNodeInTree(d.root, srcId);
                         if (!src) return;
                         if (!Array.isArray(src.convergeTo)) src.convergeTo = [];
@@ -1161,7 +1222,15 @@
     // 自由实线合流连线（切换 sourceId -> targetId 的实线合流）
     function toggleConvergeLink(sourceId, targetId) {
         if (!sourceId || !targetId || sourceId === targetId) return false;
-        let actionType = 'added';
+        const curData = peekMindMapData();
+        const curSrc = findNodeInTree(curData.root, sourceId);
+        const curTgt = findNodeInTree(curData.root, targetId);
+        if (!curSrc || !curTgt) return false;
+        const alreadyLinked = Array.isArray(curSrc.convergeTo) && curSrc.convergeTo.includes(targetId);
+        if (!alreadyLinked && wouldCreateConvergeCycle(curData, sourceId, targetId)) {
+            return false;
+        }
+        let actionType = 'noop';
 
         commitMindMapChange((d) => {
             const src = findNodeInTree(d.root, sourceId);
@@ -1173,7 +1242,7 @@
             if (existingIdx !== -1) {
                 src.convergeTo.splice(existingIdx, 1);
                 actionType = 'removed';
-            } else {
+            } else if (!wouldCreateConvergeCycle(d, sourceId, targetId)) {
                 src.convergeTo.push(targetId);
                 actionType = 'added';
                 // 清理旧版虚线连线避免重叠
@@ -1357,7 +1426,9 @@
             if (Array.isArray(srcNode.convergeTo) && srcNode.convergeTo.length > 0) {
                 if (!Array.isArray(tgt.convergeTo)) tgt.convergeTo = [];
                 srcNode.convergeTo.forEach(cId => {
-                    if (cId !== targetId && !tgt.convergeTo.includes(cId)) tgt.convergeTo.push(cId);
+                    if (cId !== targetId && !tgt.convergeTo.includes(cId) && !wouldCreateConvergeCycle(d, targetId, cId)) {
+                        tgt.convergeTo.push(cId);
+                    }
                 });
             }
             if (Array.isArray(srcNode.mergeTo) && srcNode.mergeTo.length > 0) {
@@ -2021,7 +2092,7 @@
 
     // 页签行内重命名输入框
     function startInlineRenamePageTab(pageId, tabEl = null) {
-        const data = getMindMapData();
+        const data = peekMindMapData();
         const pageObj = getMindMapPages(data).find(p => p && p.id === pageId);
         if (!pageObj) return;
         const targetTab = tabEl || document.querySelector(`.mm-page-tab[data-page-id="${pageId}"]`);
@@ -2035,6 +2106,7 @@
             return;
         }
 
+        const renameLoadToken = state.loadToken;
         const originalTitle = pageObj.title || '第 1 页';
         const input = document.createElement('input');
         input.type = 'text';
@@ -2050,13 +2122,18 @@
         const finishRename = (save) => {
             if (done) return;
             done = true;
+            if (activeTabRenameSession?.finishRename === finishRename) {
+                activeTabRenameSession = null;
+            }
+            if (state.loadToken !== renameLoadToken) return;
             const nextTitle = input.value.trim();
             if (save && nextTitle && nextTitle !== originalTitle) {
                 renameMindMapPage(pageId, nextTitle);
-            } else {
-                renderPagesBar(getMindMapData());
+            } else if (input.isConnected) {
+                renderPagesBar(peekMindMapData());
             }
         };
+        activeTabRenameSession = { pageId, loadToken: renameLoadToken, finishRename };
 
         input.addEventListener('click', e => e.stopPropagation());
         input.addEventListener('dblclick', e => e.stopPropagation());
@@ -2877,7 +2954,7 @@
         const els = getEls();
         if (!els.dock || !els.dockBar) return;
 
-        const data = getMindMapData();
+        const data = peekMindMapData();
         const activePage = getActiveMindMapPage(data);
         const chains = getAllMainChains(data);
         const count = selectedNodeIds.size;
@@ -3106,10 +3183,11 @@
             return;
         }
 
-        const data = getMindMapData();
+        const data = peekMindMapData();
         const node = findNodeInTree(data, nodeId);
         if (!node) return;
 
+        const editLoadToken = state.loadToken;
         editingNodeId = nodeId;
         closeDockTray({ silentDock: true });
         selectNode(nodeId, false);
@@ -3184,8 +3262,16 @@
         const finish = (save, refocus) => {
             if (committed) return;
             committed = true;
+            if (activeNodeEditorSession?.finish === finish) {
+                activeNodeEditorSession = null;
+            }
             closeLivePreview();
-            editingNodeId = null;
+            if (editingNodeId === nodeId) editingNodeId = null;
+
+            if (state.loadToken !== editLoadToken) {
+                getEls().dock?.classList.remove('is-editing-dim');
+                return;
+            }
 
             let finalText = originalText;
             if (save) {
@@ -3211,9 +3297,10 @@
                 if (refocus) cardEl.focus({ preventScroll: true });
             } else {
                 getEls().dock?.classList.remove('is-editing-dim');
-                renderTree();
+                if (save) renderTree();
             }
         };
+        activeNodeEditorSession = { nodeId, loadToken: editLoadToken, finish };
 
         textarea.addEventListener('keydown', (e) => {
             e.stopPropagation(); // 严格阻断冒泡，防止触发阅读器快捷键
@@ -4902,7 +4989,7 @@
         const els = getEls();
         if (!els.treeRoot) return;
 
-        const data = getMindMapData();
+        const data = peekMindMapData();
         renderPagesBar(data);
         const chains = getAllMainChains(data);
         const renderIndex = buildRenderIndex(data);
@@ -5344,23 +5431,51 @@
         }
 
         let isDragging = false;
+        let resizerPointerId = null;
         let startX = 0;
         let startWidth = 0;
         let pendingWidth = null;
         let resizerRaf = 0;
 
-        els.resizer.addEventListener('mousedown', (e) => {
+        const finishResize = (e) => {
+            if (!isDragging) return;
+            if (e && e.pointerId !== undefined && resizerPointerId !== null && e.pointerId !== resizerPointerId) return;
+            const pid = resizerPointerId;
+            isDragging = false;
+            resizerPointerId = null;
+            if (resizerRaf) {
+                cancelAnimationFrame(resizerRaf);
+                resizerRaf = 0;
+            }
+            if (pendingWidth !== null) {
+                els.panel.style.width = `${pendingWidth}px`;
+                pendingWidth = null;
+            }
+            document.body.style.cursor = '';
+            document.body.style.userSelect = '';
+            if (pid !== null && els.resizer.hasPointerCapture?.(pid)) {
+                try { els.resizer.releasePointerCapture(pid); } catch (_) {}
+            }
+            localStorage.setItem('reader_mindmap_width', els.panel.offsetWidth);
+            updateSvgConnections();
+        };
+
+        els.resizer.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0) return;
             isDragging = true;
+            resizerPointerId = e.pointerId;
             startX = e.clientX;
             startWidth = els.panel.offsetWidth;
             pendingWidth = null;
             document.body.style.cursor = 'col-resize';
             document.body.style.userSelect = 'none';
+            try { els.resizer.setPointerCapture(e.pointerId); } catch (_) {}
             e.preventDefault();
         });
 
-        window.addEventListener('mousemove', (e) => {
-            if (!isDragging) return;
+        els.resizer.addEventListener('pointermove', (e) => {
+            if (!isDragging || (resizerPointerId !== null && e.pointerId !== resizerPointerId)) return;
+            if (!(e.buttons & 1)) { finishResize(e); return; }
             pendingWidth = Math.min(860, Math.max(280, startWidth + (e.clientX - startX)));
             if (!resizerRaf) {
                 resizerRaf = requestAnimationFrame(() => {
@@ -5373,23 +5488,10 @@
             }
         });
 
-        window.addEventListener('mouseup', () => {
-            if (isDragging) {
-                isDragging = false;
-                if (resizerRaf) {
-                    cancelAnimationFrame(resizerRaf);
-                    resizerRaf = 0;
-                }
-                if (pendingWidth !== null) {
-                    els.panel.style.width = `${pendingWidth}px`;
-                    pendingWidth = null;
-                }
-                document.body.style.cursor = '';
-                document.body.style.userSelect = '';
-                localStorage.setItem('reader_mindmap_width', els.panel.offsetWidth);
-                updateSvgConnections();
-            }
-        });
+        for (const evt of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+            els.resizer.addEventListener(evt, finishResize);
+        }
+        window.addEventListener('blur', () => finishResize());
     }
 
     // ==========================================
@@ -5497,6 +5599,8 @@
 
         // 核心滚轮隔离与缩放：导图区域滚轮绝对不影响底层 PDF
         if (els.viewport) {
+            els.viewport.tabIndex = -1;
+            els.viewport.style.outline = 'none';
             let isRightMouseDown = false;
             let rightPanMoved = false;
             // 抓手手势的点击拦截保留到下次按下，覆盖 mouseup 后的 click / dblclick。
@@ -5510,7 +5614,7 @@
                 }
             });
 
-            // 在导图面板外点击时释放导图键盘焦点，避免 Delete/Enter 等误作用于导图节点
+            // 在导图面板外点击时释放导图键盘焦点，避免 Delete/Enter/方向键等误作用于导图节点
             window.addEventListener('mousedown', (e) => {
                 suppressPanClick = false;
                 const panel = getEls().panel;
@@ -5525,8 +5629,8 @@
                     closeDockTray();
                 }
                 const ae = document.activeElement;
-                if (ae && ae.classList && ae.classList.contains('mm-card') && panel.contains(ae)) {
-                    ae.blur();
+                if (ae && panel.contains(ae)) {
+                    ae.blur?.();
                 }
             }, { capture: true });
 
@@ -5622,6 +5726,10 @@
                 const isOverCard = !!e.target.closest('.mm-card');
                 const isOverButton = !!e.target.closest('button');
 
+                if (!isOverCard && !isOverButton && els.panel && !els.panel.contains(document.activeElement)) {
+                    els.viewport.focus?.({ preventScroll: true });
+                }
+
                 // 右键拖拽平移支持（与全局主阅读器右键拖屏交互完全统一）
                 if (isRight && !isOverButton) {
                     isRightMouseDown = true;
@@ -5705,16 +5813,20 @@
                 }
 
                 // 右键平移处理
-                if (isRightMouseDown && (e.buttons & 2)) {
-                    const dx = e.clientX - startPanX;
-                    const dy = e.clientY - startPanY;
-                    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-                        rightPanMoved = true;
-                        panX = panStartX + dx;
-                        panY = panStartY + dy;
-                        applyTransform();
+                if (isRightMouseDown) {
+                    if (!(e.buttons & 2)) {
+                        isRightMouseDown = false;
+                    } else {
+                        const dx = e.clientX - startPanX;
+                        const dy = e.clientY - startPanY;
+                        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+                            rightPanMoved = true;
+                            panX = panStartX + dx;
+                            panY = panStartY + dy;
+                            applyTransform();
+                        }
+                        return;
                     }
-                    return;
                 }
 
                 if (!isPanning) return;
@@ -5747,7 +5859,7 @@
                     didPanMove = false;
                     updateCanvasCursor();
                 }
-            });
+            }, { capture: true });
 
             els.viewport.addEventListener('click', (e) => {
                 if (suppressPanClick || didPanMove || rightPanMoved) {
@@ -5807,21 +5919,28 @@
             });
         }
 
-        // 交互焦点判断助手
-        function isMindmapInteractive(e) {
+        // 交互焦点判断助手：聚焦用于节点增删改查导航，悬停+聚焦仅用于空格平移与视野归中
+        function isMindmapFocused(e) {
             const els = getEls();
             if (!isMindmapOpen || !els.panel || els.panel.classList.contains('hidden')) return false;
             if (e && e.target && (e.target instanceof Node) && els.panel.contains(e.target)) return true;
-            return (els.panel.matches && els.panel.matches(':hover')) || (document.activeElement && (document.activeElement instanceof Node) && els.panel.contains(document.activeElement));
+            return Boolean(document.activeElement && (document.activeElement instanceof Node) && els.panel.contains(document.activeElement));
+        }
+
+        function isMindmapInteractive(e) {
+            const els = getEls();
+            if (!isMindmapOpen || !els.panel || els.panel.classList.contains('hidden')) return false;
+            if (isMindmapFocused(e)) return true;
+            return Boolean(els.panel.matches && els.panel.matches(':hover'));
         }
 
         // 键盘快捷键（空格抓手平移、T 收起导图、Tab 侧向分支、Enter 下一阶段、Shift+Enter 开启并行分支、Alt+方向键 调整顺序与层级、R 点选挂载、M 合并连线、Alt+N 新建主链、Delete 删除、F2 编辑、P 绑定当前页）
         window.addEventListener('keydown', (e) => {
             const isSpaceKey = (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar');
-            const isInputTarget = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable);
+            const isInputTarget = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable || e.target.closest?.('[contenteditable="true"]'));
 
-            // 空格键平移抓手模式
-            if (isSpaceKey && !isInputTarget) {
+            // 空格键平移抓手模式（允许悬停画布直接按住空格拖移）
+            if (isSpaceKey && !isInputTarget && !window.isReaderModalOrOverlayBlockingKeys?.()) {
                 if (isMindmapInteractive(e)) {
                     e.preventDefault();
                     e.stopPropagation();
@@ -5834,11 +5953,12 @@
             }
 
             if (isInputTarget || e.isComposing || e.keyCode === 229) return;
+            if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
 
             // T：打开 / 关闭思维导图
             if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 't' || e.key === 'T' || e.code === 'KeyT')) {
                 const ae = document.activeElement;
-                if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable)) return;
+                if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable || ae.closest?.('[contenteditable="true"]'))) return;
                 e.preventDefault();
                 e.stopPropagation();
                 toggleMindmap();
@@ -5857,8 +5977,25 @@
                 }
             }
 
-            // 必须在思维导图区域聚焦或悬停时才响应导图快捷键
-            if (!isMindmapInteractive(e)) return;
+            // 处于点选连线/挂载/操作抽屉交互模式时，悬停或聚焦均可按 Esc 退出
+            if (e.key === 'Escape' && isMindmapInteractive(e)) {
+                if (reparentingSourceNodeId) {
+                    stopInteractiveReparentMode();
+                    return;
+                }
+                if (mergingSourceNodeId || (mergingSourceNodeIds && mergingSourceNodeIds.length > 0)) {
+                    stopInteractiveMergeMode();
+                    return;
+                }
+                if (activeDockTray) {
+                    closeDockTray();
+                    refocusSelectedCard();
+                    return;
+                }
+            }
+
+            // 节点增删改、绑定页码与方向键导航必须在焦点位于思维导图面板内部时才接管，防止阅读 PDF 时悬停误删节点
+            if (!isMindmapFocused(e)) return;
 
             // Alt+N：快速新建一条并列主链
             if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'n' || e.key === 'N')) {
@@ -5888,14 +6025,7 @@
             }
 
             if (e.key === 'Escape') {
-                if (reparentingSourceNodeId) {
-                    stopInteractiveReparentMode();
-                } else if (mergingSourceNodeId || (mergingSourceNodeIds && mergingSourceNodeIds.length > 0)) {
-                    stopInteractiveMergeMode();
-                } else if (activeDockTray) {
-                    closeDockTray();
-                    refocusSelectedCard();
-                } else if (selectedNodeId || selectedNodeIds.size > 0) {
+                if (selectedNodeId || selectedNodeIds.size > 0) {
                     selectedNodeId = null;
                     selectedNodeIds.clear();
                     document.querySelectorAll('.mm-card.selected').forEach(c => c.classList.remove('selected', 'is-multi-selected'));
@@ -6050,12 +6180,33 @@
     // 9. 生命周期回调
     // ==========================================
 
+    function commitActiveEdit() {
+        if (activeNodeEditorSession) {
+            activeNodeEditorSession.finish(true, false);
+        }
+        if (activeTabRenameSession) {
+            activeTabRenameSession.finishRename(true);
+        }
+    }
+
+    function abortActiveEdits() {
+        if (activeNodeEditorSession) {
+            activeNodeEditorSession.finish(false, false);
+        }
+        if (activeTabRenameSession) {
+            activeTabRenameSession.finishRename(false);
+        }
+    }
+
     function resetForDocument() {
+        abortActiveEdits();
         editingNodeId = null;
         selectedNodeId = null;
         selectedNodeIds.clear();
         draggingNodeId = null;
         draggingNodeObj = null;
+        _ephemeralMindmapData = null;
+        _ephemeralMindmapFileName = '';
         _lastNormalizedMindmapData = null;
         _mindmapDomDirty = true;
         _lastRenderIndex = null;
@@ -6071,11 +6222,13 @@
             els.svgCanvas?.querySelectorAll('path, g.mm-dynamic')?.forEach(n => n.remove());
             els.pagesList?.replaceChildren();
             if (els.nodeCount) els.nodeCount.textContent = '0';
-            renderCommandDock();
+            renderCommandDock({ readOnly: true });
         }
     }
 
     function syncFromHistory() {
+        abortActiveEdits();
+        _ephemeralMindmapData = null;
         _lastNormalizedMindmapData = null;
         _mindmapDomDirty = true;
         _lastRenderIndex = null;
@@ -6098,11 +6251,14 @@
     }
 
     function onAnnotationsLoaded() {
+        abortActiveEdits();
         editingNodeId = null;
         selectedNodeId = null;
         selectedNodeIds.clear();
         draggingNodeId = null;
         draggingNodeObj = null;
+        _ephemeralMindmapData = null;
+        _ephemeralMindmapFileName = '';
         _lastNormalizedMindmapData = null;
         _mindmapDomDirty = true;
         _lastRenderIndex = null;
@@ -6135,6 +6291,7 @@
     window.MindMap = {
         toggle: toggleMindmap,
         render: renderTree,
+        commitActiveEdit: commitActiveEdit,
         onAnnotationsLoaded: onAnnotationsLoaded,
         syncFromHistory: syncFromHistory,
         resetForDocument: resetForDocument,

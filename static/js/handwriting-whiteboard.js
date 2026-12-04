@@ -201,9 +201,10 @@
     }
     // 白板显示时按 V 折叠/展开；输入文字、组合快捷键和长按不受影响。
     document.addEventListener('keydown', e => {
-        if (!panel || panel.hidden || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (!panel || panel.hidden || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
         if (e.code !== 'KeyV' && e.key.toLowerCase() !== 'v') return;
-        const isEditing = el => el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+        const isEditing = el => el && (el.isContentEditable || el.closest?.('[contenteditable="true"]') || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
         if (isEditing(e.target) || isEditing(document.activeElement)) return;
         e.preventDefault(); e.stopImmediatePropagation();
         if (!e.repeat) toggleCollapsed();

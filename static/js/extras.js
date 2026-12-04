@@ -164,8 +164,10 @@ async function performSave() {
     els.saveStatusBtn.disabled = true;
     try {
         const saveLoadToken = state.loadToken;
+        window.MindMap?.commitActiveEdit?.();
         await state.annotationsReady;
         if (state.loadToken !== saveLoadToken) return;
+        window.MindMap?.commitActiveEdit?.();
         if (state.isEditingNote) {
             const anno = commitNoteEdit();
             if (anno) renderNotePreview(els.noteInput.value, anno, state.activePageNum);
@@ -371,16 +373,30 @@ async function performSaveInner(context) {
     }
 }
 
-let isDragging = false, noteModalDragged = false, startX, startY, initialLeft, initialTop;
+let isDragging = false, noteDragPointerId = null, noteModalDragged = false, startX, startY, initialLeft, initialTop;
 const dragHeader = document.getElementById('note-header');
-dragHeader.addEventListener('mousedown', (e) => {
+const stopNoteHeaderDrag = (e) => {
+    if (!isDragging) return;
+    if (e && e.pointerId !== undefined && noteDragPointerId !== null && e.pointerId !== noteDragPointerId) return;
+    const pid = noteDragPointerId;
+    isDragging = false;
+    noteDragPointerId = null;
+    dragHeader.style.cursor = 'move';
+    if (pid !== null && dragHeader.hasPointerCapture?.(pid)) {
+        try { dragHeader.releasePointerCapture(pid); } catch (_) {}
+    }
+    if (noteModalDragged) window.FloatingWindowLayers?.resetViewportBase(els.noteModal);
+};
+dragHeader.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || e.target.closest('button, input, .note-modal-resize-nw, #anno-color-popover')) return;
-    isDragging = true; noteModalDragged = false; startX = e.clientX; startY = e.clientY;
+    isDragging = true; noteDragPointerId = e.pointerId; noteModalDragged = false; startX = e.clientX; startY = e.clientY;
     const r = els.noteModal.getBoundingClientRect(); initialLeft = r.left; initialTop = r.top;
     dragHeader.style.cursor = 'grabbing';
+    try { dragHeader.setPointerCapture(e.pointerId); } catch (_) {}
 });
-document.addEventListener('mousemove', (e) => {
-    if (!isDragging) return;
+dragHeader.addEventListener('pointermove', (e) => {
+    if (!isDragging || (noteDragPointerId !== null && e.pointerId !== noteDragPointerId)) return;
+    if (!(e.buttons & 1)) { stopNoteHeaderDrag(e); return; }
     noteModalDragged = true;
     const r = els.noteModal.getBoundingClientRect();
     const nextLeft = Math.max(8, Math.min(window.innerWidth - r.width - 8, initialLeft + e.clientX - startX));
@@ -388,24 +404,20 @@ document.addEventListener('mousemove', (e) => {
     els.noteModal.style.left = `${nextLeft}px`;
     els.noteModal.style.top = `${nextTop}px`;
 });
-const stopNoteHeaderDrag = () => {
-    if (!isDragging) return;
-    isDragging = false;
-    dragHeader.style.cursor = 'move';
-    if (noteModalDragged) window.FloatingWindowLayers?.resetViewportBase(els.noteModal);
-};
-document.addEventListener('mouseup', stopNoteHeaderDrag);
-window.addEventListener('blur', stopNoteHeaderDrag);
+for (const evt of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    dragHeader.addEventListener(evt, stopNoteHeaderDrag);
+}
+window.addEventListener('blur', () => stopNoteHeaderDrag());
 
 (function bindNoteModalTopLeftResize() {
     const nwHandle = els.noteModal?.querySelector('.note-modal-resize-nw');
     if (!nwHandle || !els.noteModal) return;
-    let resizingNw = false, rStartX = 0, rStartY = 0, rStartLeft = 0, rStartTop = 0, rAnchorRight = 0, rAnchorBottom = 0;
+    let resizingNw = false, nwPointerId = null, rStartX = 0, rStartY = 0, rStartLeft = 0, rStartTop = 0, rAnchorRight = 0, rAnchorBottom = 0;
     const MIN_W = 260, MIN_H = 200;
 
     function onNwMove(e) {
-        if (!resizingNw) return;
-        if (e.buttons !== 1) { onNwEnd(); return; }
+        if (!resizingNw || (nwPointerId !== null && e.pointerId !== nwPointerId)) return;
+        if (!(e.buttons & 1)) { onNwEnd(e); return; }
         const nextLeft = Math.max(8, Math.min(rAnchorRight - MIN_W, rStartLeft + e.clientX - rStartX));
         const nextTop = Math.max(8, Math.min(rAnchorBottom - MIN_H, rStartTop + e.clientY - rStartY));
         els.noteModal.style.left = `${nextLeft}px`;
@@ -414,21 +426,26 @@ window.addEventListener('blur', stopNoteHeaderDrag);
         els.noteModal.style.height = `${rAnchorBottom - nextTop}px`;
     }
 
-    function onNwEnd() {
+    function onNwEnd(e) {
         if (!resizingNw) return;
+        if (e && e.pointerId !== undefined && nwPointerId !== null && e.pointerId !== nwPointerId) return;
+        const pid = nwPointerId;
         resizingNw = false;
+        nwPointerId = null;
         document.body.style.userSelect = '';
         document.body.style.cursor = '';
-        document.removeEventListener('mousemove', onNwMove, true);
-        document.removeEventListener('mouseup', onNwEnd, true);
+        if (pid !== null && nwHandle.hasPointerCapture?.(pid)) {
+            try { nwHandle.releasePointerCapture(pid); } catch (_) {}
+        }
         window.FloatingWindowLayers?.resetViewportBase(els.noteModal);
     }
 
-    nwHandle.addEventListener('mousedown', (e) => {
+    nwHandle.addEventListener('pointerdown', (e) => {
         if (e.button !== 0) return;
         e.preventDefault();
         e.stopPropagation();
         resizingNw = true;
+        nwPointerId = e.pointerId;
         rStartX = e.clientX;
         rStartY = e.clientY;
         rStartLeft = els.noteModal.offsetLeft;
@@ -437,10 +454,13 @@ window.addEventListener('blur', stopNoteHeaderDrag);
         rAnchorBottom = rStartTop + els.noteModal.offsetHeight;
         document.body.style.userSelect = 'none';
         document.body.style.cursor = 'nwse-resize';
-        document.addEventListener('mousemove', onNwMove, true);
-        document.addEventListener('mouseup', onNwEnd, true);
+        try { nwHandle.setPointerCapture(e.pointerId); } catch (_) {}
     });
-    window.addEventListener('blur', onNwEnd);
+    nwHandle.addEventListener('pointermove', onNwMove);
+    for (const evt of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+        nwHandle.addEventListener(evt, onNwEnd);
+    }
+    window.addEventListener('blur', () => onNwEnd());
 })();
 const syncNoteModalViewport = () => {
     if (!els.noteModal || els.noteModal.classList.contains('hidden')) return;
@@ -533,6 +553,7 @@ els.sidecarBtn.addEventListener('click', () => toggleSidecar());
 // Y：打开 / 折叠无界草稿本（与 T 思维导图对称）
 window.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
     if (e.code !== 'KeyY' && e.key !== 'y' && e.key !== 'Y') return;
     const isEditable = (el) => Boolean(
         el && (

@@ -1579,6 +1579,7 @@
 
         document.addEventListener('keydown', (e) => {
             if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
+            if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
             if (e.code === 'Minus' || ((e.key === '-' || e.key === '_') && e.code !== 'NumpadSubtract')) {
                 const isEditable = (el) => Boolean(
                     el && (

@@ -83,13 +83,16 @@
             }
 
             const incoming = importedData.annotations;
+            window.MindMap?.commitActiveEdit?.();
             if (!els.noteModal.classList.contains('hidden')) {
                 if (state.isEditingNote) commitNoteEdit();
                 window.FormulaInput?.reset();
                 endCursorTracking();
                 els.noteModal.classList.add('hidden');
                 state.activeAnnotationId = null;
+                state.isEditingNote = false;
                 state.originalAnnoSnapshot = null;
+                if (typeof window.syncVirtualCursor === 'function') window.syncVirtualCursor();
             }
 
             // 🚀 包装进 performAction：支持 Ctrl+Z 完美一键撤销！

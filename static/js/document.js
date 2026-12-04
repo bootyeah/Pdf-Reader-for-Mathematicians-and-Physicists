@@ -180,6 +180,15 @@
             debouncedUpdateSidebar();
         }
 
+        // 捕获阶段统一接管 Ctrl+S / Cmd+S，防止子面板 stopPropagation 导致弹出浏览器原生「另存网页为 HTML」对话框
+        window.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey &&
+                (e.code === 'KeyS' || String(e.key || '').toLowerCase() === 's')) {
+                e.preventDefault();
+                if (!e.repeat) performSave();
+            }
+        }, true);
+
         document.addEventListener('keydown', (e) => {
             // 智能判断：当前光标是否在输入框(INPUT)、文本域(TEXTAREA)、下拉框(SELECT)或可编辑区域内
             const isTyping = Boolean(
@@ -202,10 +211,14 @@
             }
             
             if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); toggleSearch(); }
-            if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); performSave(); }
 
-            // 只有在非打字状态、未被其他组件拦截，且没有按住 Ctrl/Alt/Meta 等修饰键时才触发
-            if (!e.defaultPrevented && !isTyping && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            // 只有在非打字状态、无遮罩模态框、焦点不在导图卡片内、未被其他组件拦截，且没有按住 Ctrl/Alt/Meta 等修饰键时才触发
+            const inMindmapFocus = Boolean(
+                e.target?.closest?.('#mindmap-panel') ||
+                document.activeElement?.closest?.('#mindmap-panel')
+            );
+            if (!e.defaultPrevented && !isTyping && !inMindmapFocus && !window.isReaderModalOrOverlayBlockingKeys?.() &&
+                !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey) {
                 const key = e.key.toLowerCase(); // 兼容大小写（开启 CapsLock 也能用）
                 
                 if (key === 'z' && !e.repeat) {
@@ -271,8 +284,11 @@
             let embeddedGrids = {};
             let localAnnos = {};
             let localDraft = null;
+            let pendingAnnos = null;
+            let pendingDraftMeta = null;
             let localGrids = {};
             let localGridDraft = null;
+            const pendingKey = getPendingDraftKey(file, state.localFilePath);
 
             // Identify the complete document before touching its cache. A PDF.js
             // prefix fingerprint can belong to several unrelated PDFs.
@@ -299,19 +315,29 @@
                 const localGridKey = `pdf_grids_${fingerprint}`;
                 await Promise.all([
                     annotationStorageWrites.get(localKey)?.promise,
-                    pageGridStorageWrites.get(localGridKey)?.promise
+                    pageGridStorageWrites.get(localGridKey)?.promise,
+                    pendingKey ? annotationStorageWrites.get(pendingKey)?.promise : undefined
                 ]);
                 if (isStale()) return;
-                const [localData, localGridData] = fingerprint ? await Promise.all([
-                    localforage.getItem(localKey),
-                    localforage.getItem(localGridKey)
-                ]) : [null, null];
+                const [localData, localGridData, pendingData] = await Promise.all([
+                    fingerprint ? localforage.getItem(localKey) : null,
+                    fingerprint ? localforage.getItem(localGridKey) : null,
+                    pendingKey ? localforage.getItem(pendingKey) : null
+                ]);
                 if (isStale()) return;
                 if (localData) {
                     localAnnos = typeof localData === 'string' ? JSON.parse(localData) : localData;
                     if (!isAnnotationTable(localAnnos)) throw new Error('本地批注格式无效');
                     localDraft = localAnnos.__readerLocalState;
                     delete localAnnos.__readerLocalState;
+                }
+                if (pendingData) {
+                    const parsedPending = typeof pendingData === 'string' ? JSON.parse(pendingData) : pendingData;
+                    if (parsedPending && typeof parsedPending === 'object') {
+                        pendingDraftMeta = parsedPending.__readerPendingState || null;
+                        delete parsedPending.__readerPendingState;
+                        if (isAnnotationTable(parsedPending)) pendingAnnos = parsedPending;
+                    }
                 }
                 if (localGridData) {
                     localGrids = typeof localGridData === 'string' ? JSON.parse(localGridData) : localGridData;
@@ -322,6 +348,7 @@
 
             } catch (e) { 
                 localAnnos = {}; localDraft = null;
+                pendingAnnos = null; pendingDraftMeta = null;
                 localGrids = {}; localGridDraft = null;
                 console.warn('本地批注缓存读取失败:', e);
             }
@@ -367,6 +394,19 @@
                     updateSaveStatus(true);
                 } catch (error) { console.warn('本地草稿恢复失败:', error); }
             }
+            const hasInterruptedPendingDraft = Boolean(
+                pendingAnnos &&
+                pendingDraftMeta &&
+                pendingDraftMeta.sessionId !== currentSessionLoadId &&
+                (!pendingDraftMeta.savedAt || (Date.now() - Number(pendingDraftMeta.savedAt)) < 7 * 86400 * 1000)
+            );
+            if (hasInterruptedPendingDraft) {
+                try {
+                    restored = JSON.parse(JSON.stringify(cleanAnnosMap(restored)));
+                    applyAnnotationChanges(restored, {}, cleanAnnosMap(pendingAnnos));
+                    updateSaveStatus(true);
+                } catch (error) { console.warn('解析期临时草稿恢复失败:', error); }
+            }
             restoreAnnotationsPreservingEdits(cleanAnnosMap(restored));
             updateCrossPageArrows();
             state.annotationsLoading = false;
@@ -404,6 +444,9 @@
             }
 
             if (Object.keys(embeddedAnnos).length > 0 || state.unsavedChanges) saveAnnotationsToStorage();
+            if (fingerprint && pendingKey && typeof localforage?.removeItem === 'function') {
+                localforage.removeItem(pendingKey).catch(() => {});
+            }
             if (Object.keys(embeddedGrids).length > 0 || Object.keys(state.pageGrids).length > 0) savePageGridsToStorage();
             const restoreScrollTop = els.container.scrollTop;
             if (restoreScrollTop > 5) return; // 已经开始阅读时，不让迟到的恢复把用户拉回去。
@@ -434,8 +477,31 @@
             lastRestoreScrollTop = targetScrollTop;
         }
 
+        const currentSessionLoadId = 'sess_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        function getPendingDraftKey(file = state.rawFile, localPath = state.localFilePath) {
+            if (localPath) return `pdf_annos_pending_path_${localPath}`;
+            const name = file?.name || state.fileName || '';
+            const size = Number(file?.size ?? state.rawFile?.size ?? 0);
+            if (!name) return '';
+            return `pdf_annos_pending_file_${name}::${Number.isFinite(size) ? size : 0}`;
+        }
         const annotationStorageWrites = new Map();
         const pageGridStorageWrites = new Map();
+        function enqueueStorageWrite(storeMap, key, snapshot, errLabel) {
+            let entry = storeMap.get(key);
+            if (entry) { entry.pending = snapshot; return entry.promise; }
+            entry = { pending: snapshot };
+            storeMap.set(key, entry);
+            entry.promise = Promise.resolve().then(async () => {
+                while (entry.pending) {
+                    const next = entry.pending;
+                    entry.pending = null;
+                    try { await localforage.setItem(key, next); }
+                    catch (error) { console.error(errLabel, error); }
+                }
+            }).finally(() => { storeMap.delete(key); });
+            return entry.promise;
+        }
         function savePageGridsToStorage() {
             if (!state.fingerprint || state.annotationsLoading) return;
             const key = `pdf_grids_${state.fingerprint}`;
@@ -445,23 +511,21 @@
                 unsaved: JSON.stringify(cleanGrids) !== (state.pageGridBase || '{}'),
                 base: state.pageGridBase || '{}'
             };
-            let entry = pageGridStorageWrites.get(key);
-            if (entry) { entry.pending = snapshot; return entry.promise; }
-            entry = { pending: snapshot };
-            pageGridStorageWrites.set(key, entry);
-            entry.promise = Promise.resolve().then(async () => {
-                while (entry.pending) {
-                    const next = entry.pending;
-                    entry.pending = null;
-                    try { await localforage.setItem(key, next); }
-                    catch (error) { console.error('Local page grid save error', error); }
-                }
-            }).finally(() => { pageGridStorageWrites.delete(key); });
-            return entry.promise;
+            return enqueueStorageWrite(pageGridStorageWrites, key, snapshot, 'Local page grid save error');
         }
         window.savePageGridsToStorage = savePageGridsToStorage;
         function saveAnnotationsToStorage() {
-            if (!state.fingerprint || state.annotationsLoading) return;
+            if (!state.fingerprint || state.annotationsLoading) {
+                if (state.pdfDoc && state.annotationsLoading && state.unsavedChanges) {
+                    const pendingKey = getPendingDraftKey();
+                    if (pendingKey) {
+                        const pendingSnap = JSON.parse(JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations));
+                        pendingSnap.__readerPendingState = { sessionId: currentSessionLoadId, savedAt: Date.now() };
+                        return enqueueStorageWrite(annotationStorageWrites, pendingKey, pendingSnap, 'Local pending data save error');
+                    }
+                }
+                return;
+            }
             
             // ================= 新增：条件拦截记录最后阅读位置 =================
             // 只有在文档处于有新修改（unsavedChanges 为真）状态时，正常保存才会带上页码。
@@ -481,20 +545,7 @@
             // 元信息只进入 IndexedDB，导出和 PDF 内嵌仍沿用原有格式。
             const snapshot = JSON.parse(JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations));
             snapshot.__readerLocalState = { unsaved: state.unsavedChanges, base: state.annotationBase };
-            let entry = annotationStorageWrites.get(key);
-            if (entry) { entry.pending = snapshot; return entry.promise; }
-            entry = { pending: snapshot };
-            annotationStorageWrites.set(key, entry);
-            entry.promise = Promise.resolve().then(async () => {
-                // 高频编辑最多保留正在写入与最新待写入两份快照。
-                while (entry.pending) {
-                    const next = entry.pending;
-                    entry.pending = null;
-                    try { await localforage.setItem(key, next); }
-                    catch (error) { console.error('Local data save error', error); }
-                }
-            }).finally(() => { annotationStorageWrites.delete(key); });
-            return entry.promise;
+            return enqueueStorageWrite(annotationStorageWrites, key, snapshot, 'Local data save error');
         }
 
         let isOpeningInNewWindow = false;
@@ -1067,8 +1118,9 @@
         async function loadPDFFromFile(file) {
             if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name || '')) { alert('请选择 PDF 文件'); return; }
 
-            // 换文档前完成旧笔记编辑，并终止与旧文本块关联的识别/手机连接。
+            // 换文档前完成旧笔记与思维导图内联编辑，并终止与旧文本块关联的识别/手机连接。
             if (!els.noteModal.classList.contains('hidden') && typeof commitNoteEdit === 'function') commitNoteEdit();
+            window.MindMap?.commitActiveEdit?.();
             if (state.resizingText) finishTextResize();
             saveAnnotationsToStorage();
             savePageGridsToStorage();
@@ -1083,10 +1135,13 @@
             window.FormulaInput?.reset();
             window.ReaderDictionary?.reset();
             clearTimeout(state.livePreviewTimer);
+            if (typeof closeAnnoColorPopover === 'function') closeAnnoColorPopover();
+            if (typeof endCursorTracking === 'function') endCursorTracking();
             els.noteModal.classList.add('hidden');
             state.activeAnnotationId = null;
             state.isEditingNote = false;
             state.originalAnnoSnapshot = null;
+            if (typeof window.syncVirtualCursor === 'function') window.syncVirtualCursor();
 
             // 🛡️ 加载序号令牌：三个入口（快捷 / 主按钮 / 新页打开的接收端）理论上可能并发触发，
             //    后一次加载会 revoke 前一次的 blobUrl、并交错写 pdfDoc / pageDimensions / 骨架。
@@ -1112,13 +1167,15 @@
             searchSidebarView = null;
             setSidebarMode('annotations');
             state.fingerprint = '';
+            state.fileName = file.name;
+            state.rawFile = file; // 挂载物理文件引用（置于子模块重置之前，供只读占位标题读取）
+            state.annotationsReady = null;
+            state.annotationsLoading = true;
             if (typeof CloudSync !== 'undefined') CloudSync.resetForDocument();   // 换文档：上一份的「云端有更新」提示必须立刻消失
             window.MindMap?.resetForDocument?.();
             window.SidecarHandwriting?.resetForDocument?.();
             state.pageDimensions = [];
             state.outlineMap = [];
-            state.annotationsReady = null;
-            state.annotationsLoading = true;
             lastRestoreScrollTop = null;
             state.lastScrollPosition = null;
             els.backJumpBtn.classList.add('translate-y-24', 'opacity-0', 'pointer-events-none');
@@ -1132,8 +1189,6 @@
             const oldResource = oldLoadingTask || oldDoc;
             if (oldResource) oldResource.destroy().catch(() => {});
 
-            state.fileName = file.name;
-            state.rawFile = file; // 挂载物理文件引用
             updateSidebar();
             
             try {

@@ -297,3 +297,12 @@
         // 原生拖拉角已废弃，文本框尺寸仅由 render.js 的显式手势写入与入栈；保留空壳兼容外部引用，不再异步标脏纯净文档。
         const globalTextResizeObserver = { observe() {}, unobserve() {}, disconnect() {} };
 
+        function isReaderModalOrOverlayBlockingKeys() {
+            const qfModal = document.getElementById('quick-folder-modal');
+            if (qfModal && !qfModal.classList.contains('hidden')) return true;
+            if (document.getElementById('formula-crop-overlay')) return true;
+            if (window.SidecarHandwriting?.isRegionSelecting?.()) return true;
+            return false;
+        }
+        window.isReaderModalOrOverlayBlockingKeys = isReaderModalOrOverlayBlockingKeys;
+

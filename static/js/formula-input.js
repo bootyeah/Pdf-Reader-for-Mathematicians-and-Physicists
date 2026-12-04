@@ -171,8 +171,9 @@
     // 标题拖动与弹窗外点击均不会干扰画板、文件选择与 PDF 框选。
     bar.addEventListener('mousedown', e => e.preventDefault());
     function mapping(canvas, board) {
-        const r = canvas.getBoundingClientRect(), s = Math.min(r.width / board.w, r.height / board.h);
-        return { r, s, x: (r.width - board.w * s) / 2, y: (r.height - board.h * s) / 2 };
+        const bw = Math.max(1, Number(board.w) || 1), bh = Math.max(1, Number(board.h) || 1);
+        const r = canvas.getBoundingClientRect(), s = Math.max(0.01, Math.min(r.width / bw, r.height / bh));
+        return { r, s, x: (r.width - bw * s) / 2, y: (r.height - bh * s) / 2 };
     }
     function draw(canvas, board, view = null) {
         const frame = view || { x: 0, y: 0, w: board.w, h: board.h };
@@ -215,7 +216,7 @@
     pad.addEventListener('pointerdown', e => {
         if (e.button !== 0 || stroke) return; e.preventDefault(); cancelRequest(); clearResult(); status();
         pad.focus({ preventScroll: true });
-        if (!doc.strokes.length) { const r = pad.getBoundingClientRect(); doc.w = r.width * 2; doc.h = r.height * 2; }
+        if (!doc.strokes.length) { const r = pad.getBoundingClientRect(); doc.w = Math.max(1, r.width * 2); doc.h = Math.max(1, r.height * 2); }
         stroke = { k: eraser ? 'eraser' : 'pen', w: eraser ? 28 : 5, p: [point(e)], pointer: e.pointerId };
         doc.strokes.push(stroke); pad.setPointerCapture(e.pointerId); draw(pad, doc);
     });
@@ -354,26 +355,31 @@
         cancelRequest(); clearResult(); modal.style.visibility = 'hidden';
         const overlay = cropOverlay = document.createElement('div'); overlay.id = 'formula-crop-overlay';
         overlay.innerHTML = '<div class="formula-crop-tip">拖动框选 PDF 中的公式 · Esc 取消</div><div class="formula-crop-box" hidden></div>';
-        document.body.append(overlay); let start = null, source = null, bounds = null;
+        document.body.append(overlay); let start = null, cropPointerId = null, source = null, bounds = null;
         const box = overlay.querySelector('.formula-crop-box');
         overlay.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); });
         overlay.addEventListener('pointerdown', e => {
             if (e.button !== 0) return;
             source = Array.from(document.querySelectorAll('canvas[id^="canvas-"]')).find(c => { const r = c.getBoundingClientRect(); return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom && c.width > 0; });
             if (!source) { overlay.querySelector('.formula-crop-tip').textContent = '请在已显示的 PDF 页面内框选 · Esc 取消'; return; }
-            bounds = source.getBoundingClientRect(); start = { x: e.clientX, y: e.clientY };
-            overlay.setPointerCapture(e.pointerId); e.preventDefault();
+            bounds = source.getBoundingClientRect(); start = { x: e.clientX, y: e.clientY }; cropPointerId = e.pointerId;
+            try { overlay.setPointerCapture(e.pointerId); } catch (_) {}
+            e.preventDefault();
         });
         function rect(e) {
             const x = Math.max(bounds.left, Math.min(bounds.right, e.clientX)), y = Math.max(bounds.top, Math.min(bounds.bottom, e.clientY));
             return { x: Math.min(start.x, x), y: Math.min(start.y, y), w: Math.abs(x - start.x), h: Math.abs(y - start.y) };
         }
         overlay.addEventListener('pointermove', e => {
-            if (!start) return; const r = rect(e); box.hidden = false;
+            if (!start || (cropPointerId !== null && e.pointerId !== cropPointerId)) return;
+            if (!(e.buttons & 1)) { cancelCrop(); return; }
+            const r = rect(e); box.hidden = false;
             Object.assign(box.style, { left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px' });
         });
         overlay.addEventListener('pointerup', e => {
-            if (!start) return; const r = rect(e); start = null;
+            if (!start || (cropPointerId !== null && e.pointerId !== cropPointerId)) return;
+            const r = rect(e); start = null; cropPointerId = null;
+            if (overlay.hasPointerCapture?.(e.pointerId)) { try { overlay.releasePointerCapture(e.pointerId); } catch (_) {} }
             if (r.w < 5 || r.h < 5) { box.hidden = true; return; }
             try {
                 const sx = source.width / bounds.width, sy = source.height / bounds.height;
@@ -385,6 +391,7 @@
             } catch (_) { cancelCrop(); status('框选失败，请等待页面显示完成后重试', true); }
         });
         overlay.addEventListener('pointercancel', cancelCrop);
+        overlay.addEventListener('lostpointercapture', () => { if (start) cancelCrop(); });
     };
     document.addEventListener('click', e => {
         if (cropOverlay || (performance.now() < suppressClickUntil && !modal.contains(e.target))) { e.preventDefault(); e.stopImmediatePropagation(); }

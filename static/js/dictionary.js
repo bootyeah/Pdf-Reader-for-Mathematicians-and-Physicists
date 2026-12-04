@@ -102,12 +102,13 @@
         });
 
         // 面板拖拽逻辑
-        let isDragging = false;
+        let isDragging = false, dragPointerId = null;
         let startX, startY, initialLeft, initialTop;
         const header = panel.querySelector('.dict-panel-header');
         
         function onMouseMove(moveEvent) {
-            if (!isDragging) return;
+            if (!isDragging || (dragPointerId !== null && moveEvent.pointerId !== dragPointerId)) return;
+            if (!(moveEvent.buttons & 1)) { onMouseUp(moveEvent); return; }
             const panelW = panel.offsetWidth || 320;
             const panelH = panel.offsetHeight || 180;
             const maxLeft = Math.max(8, window.innerWidth - panelW - 8);
@@ -118,41 +119,48 @@
             panel.style.top = nextTop + 'px';
         }
 
-        function onMouseUp() {
+        function onMouseUp(e) {
             if (!isDragging) return;
+            if (e && e.pointerId !== undefined && dragPointerId !== null && e.pointerId !== dragPointerId) return;
+            const pid = dragPointerId;
             isDragging = false;
+            dragPointerId = null;
             document.body.style.userSelect = '';
-            document.removeEventListener('mousemove', onMouseMove, true);
-            document.removeEventListener('mouseup', onMouseUp, true);
-            window.removeEventListener('blur', onMouseUp);
+            if (pid !== null && header.hasPointerCapture?.(pid)) {
+                try { header.releasePointerCapture(pid); } catch (_) {}
+            }
             window.FloatingWindowLayers?.resetViewportBase(panel);
         }
 
         window.FloatingWindowLayers?.bindViewportFullscreenSync(panel, syncDraggedPanelViewport);
 
-        header.addEventListener('mousedown', function (e) {
-            if (e.target.closest('#dict-panel-close')) return;
+        header.addEventListener('pointerdown', function (e) {
+            if (e.button !== 0 || e.target.closest('#dict-panel-close')) return;
+            e.preventDefault();
             isDragging = true;
+            dragPointerId = e.pointerId;
             panelDragged = true;
             startX = e.clientX;
             startY = e.clientY;
             initialLeft = panel.offsetLeft;
             initialTop = panel.offsetTop;
             document.body.style.userSelect = 'none';
-
-            document.addEventListener('mousemove', onMouseMove, true);
-            document.addEventListener('mouseup', onMouseUp, true);
-            window.addEventListener('blur', onMouseUp);
+            try { header.setPointerCapture(e.pointerId); } catch (_) {}
         });
+        header.addEventListener('pointermove', onMouseMove);
+        ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (evt) {
+            header.addEventListener(evt, onMouseUp);
+        });
+        window.addEventListener('blur', function () { onMouseUp(); });
 
         // 面板右下角 / 左上角缩放逻辑
-        let isResizing = false, resizeDir = 'se';
+        let isResizing = false, resizePointerId = null, resizeHostEl = null, resizeDir = 'se';
         let rStartX = 0, rStartY = 0, rStartLeft = 0, rStartTop = 0, rStartW = 0, rStartH = 0;
         const DICT_MIN_W = 240, DICT_MIN_H = 120;
 
         function onResizeMove(e) {
-            if (!isResizing) return;
-            if (e.buttons !== 1) { onResizeUp(); return; }
+            if (!isResizing || (resizePointerId !== null && e.pointerId !== resizePointerId)) return;
+            if (!(e.buttons & 1)) { onResizeUp(e); return; }
             if (resizeDir === 'nw') {
                 const anchorRight = rStartLeft + rStartW;
                 const anchorBottom = rStartTop + rStartH;
@@ -170,22 +178,29 @@
             panel.style.height = Math.max(DICT_MIN_H, Math.min(maxH, rStartH + e.clientY - rStartY)) + 'px';
         }
 
-        function onResizeUp() {
+        function onResizeUp(e) {
             if (!isResizing) return;
+            if (e && e.pointerId !== undefined && resizePointerId !== null && e.pointerId !== resizePointerId) return;
+            const pid = resizePointerId;
+            const host = resizeHostEl;
             isResizing = false;
+            resizePointerId = null;
+            resizeHostEl = null;
             document.body.style.userSelect = '';
             document.body.style.cursor = '';
-            document.removeEventListener('mousemove', onResizeMove, true);
-            document.removeEventListener('mouseup', onResizeUp, true);
-            window.removeEventListener('blur', onResizeUp);
+            if (pid !== null && host?.hasPointerCapture?.(pid)) {
+                try { host.releasePointerCapture(pid); } catch (_) {}
+            }
             window.FloatingWindowLayers?.resetViewportBase(panel);
         }
 
-        function startDictResize(e, dir) {
+        function startDictResize(e, dir, handleEl) {
             if (e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
             isResizing = true;
+            resizePointerId = e.pointerId;
+            resizeHostEl = handleEl;
             resizeDir = dir;
             panelDragged = true;
             rStartX = e.clientX;
@@ -198,13 +213,20 @@
             panel.style.height = rStartH + 'px';
             document.body.style.userSelect = 'none';
             document.body.style.cursor = 'nwse-resize';
-            document.addEventListener('mousemove', onResizeMove, true);
-            document.addEventListener('mouseup', onResizeUp, true);
-            window.addEventListener('blur', onResizeUp);
+            try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
         }
 
-        panel.querySelector('.dict-resize-se')?.addEventListener('mousedown', function (e) { startDictResize(e, 'se'); });
-        panel.querySelector('.dict-resize-nw')?.addEventListener('mousedown', function (e) { startDictResize(e, 'nw'); });
+        function bindDictResizeHandle(handleEl, dir) {
+            if (!handleEl) return;
+            handleEl.addEventListener('pointerdown', function (e) { startDictResize(e, dir, handleEl); });
+            handleEl.addEventListener('pointermove', onResizeMove);
+            ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (evt) {
+                handleEl.addEventListener(evt, onResizeUp);
+            });
+        }
+        bindDictResizeHandle(panel.querySelector('.dict-resize-se'), 'se');
+        bindDictResizeHandle(panel.querySelector('.dict-resize-nw'), 'nw');
+        window.addEventListener('blur', function () { onResizeUp(); });
     }
 
     // ---------- 文本智能清洗 ----------

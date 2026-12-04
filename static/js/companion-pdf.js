@@ -1987,9 +1987,10 @@
 
     // 小窗显示时按 P 快捷键折叠/展开；输入文字、组合快捷键（如 Ctrl+P 打印）、思维导图焦点和长按不受影响。
     document.addEventListener('keydown', e => {
-        if (!isOpen || !panel || panel.hidden || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (!isOpen || !panel || panel.hidden || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
         if (e.code !== 'KeyP' && e.key.toLowerCase() !== 'p') return;
-        const isEditing = el => el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+        const isEditing = el => el && (el.isContentEditable || el.closest?.('[contenteditable="true"]') || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
         if (isEditing(e.target) || isEditing(document.activeElement)) return;
         const inMindmap = el => el?.closest?.('#mindmap-panel, #mm-popover-dialog, #mm-context-menu');
         if (inMindmap(e.target) || inMindmap(document.activeElement)) return;

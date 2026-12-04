@@ -45,10 +45,24 @@
         if (raw.length === 0) return '';
         if (raw.length === 1) return `M ${raw[0].join(' ')}`;
         if (raw.length === 4) {
-            if (Math.abs(raw[0][1] - raw[3][1]) <= 1.2 && raw[3][0] > raw[0][0]) {
+            const allCloseY = Math.abs(raw[0][1] - raw[3][1]) <= 1.2 &&
+                Math.abs(raw[1][1] - raw[0][1]) <= 1.2 &&
+                Math.abs(raw[2][1] - raw[3][1]) <= 1.2;
+            const monotonicX = raw[0][0] <= raw[1][0] + 0.5 &&
+                raw[1][0] <= raw[2][0] + 0.5 &&
+                raw[2][0] <= raw[3][0] + 0.5 &&
+                raw[3][0] > raw[0][0];
+            if (allCloseY && monotonicX) {
                 return `M ${raw[0][0]} ${raw[0][1]} L ${raw[3][0]} ${raw[3][1]}`;
             }
-            if (Math.abs(raw[0][0] - raw[3][0]) <= 1.2 && raw[3][1] > raw[0][1]) {
+            const allCloseX = Math.abs(raw[0][0] - raw[3][0]) <= 1.2 &&
+                Math.abs(raw[1][0] - raw[0][0]) <= 1.2 &&
+                Math.abs(raw[2][0] - raw[3][0]) <= 1.2;
+            const monotonicY = raw[0][1] <= raw[1][1] + 0.5 &&
+                raw[1][1] <= raw[2][1] + 0.5 &&
+                raw[2][1] <= raw[3][1] + 0.5 &&
+                raw[3][1] > raw[0][1];
+            if (allCloseX && monotonicY) {
                 return `M ${raw[0][0]} ${raw[0][1]} L ${raw[3][0]} ${raw[3][1]}`;
             }
         }
@@ -299,15 +313,21 @@
             }
 
             if (nMerges > 0) {
+                const revK = lastIdx - k;
                 for (let i = 0; i < nMerges; i++) {
-                    const mrPt = localMergeRoutes[i].pts[k];
-                    const dx = px - mrPt.x;
-                    if (dx <= -12 || dx >= 12) continue;
-                    const dy = py - mrPt.y;
-                    if (dy <= -12 || dy >= 12) continue;
-                    const d2 = dx * dx + dy * dy;
-                    if (d2 < 144) {
-                        score += (12 - Math.sqrt(d2)) * 24;
+                    const mrPts = localMergeRoutes[i].pts;
+                    const checkIndices = revK === k ? [k] : [k, revK];
+                    for (let c = 0; c < checkIndices.length; c++) {
+                        const mrPt = mrPts[checkIndices[c]];
+                        if (!mrPt) continue;
+                        const dx = px - mrPt.x;
+                        if (dx <= -12 || dx >= 12) continue;
+                        const dy = py - mrPt.y;
+                        if (dy <= -12 || dy >= 12) continue;
+                        const d2 = dx * dx + dy * dy;
+                        if (d2 < 144) {
+                            score += (12 - Math.sqrt(d2)) * 24;
+                        }
                     }
                 }
                 if (score >= bestScore) return score;

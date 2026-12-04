@@ -526,6 +526,7 @@
 
         overlay.addEventListener('pointermove', e => {
             if (!drag || e.pointerId !== drag.pointerId) return;
+            if (!(e.buttons & 1)) { resetDrag(); return; }
             e.preventDefault();
             e.stopPropagation();
             const cssRect = getRect(e.clientX, e.clientY, drag.bounds);
@@ -581,6 +582,10 @@
         });
 
         overlay.addEventListener('pointercancel', () => {
+            if (!drag) return;
+            resetDrag();
+        });
+        overlay.addEventListener('lostpointercapture', () => {
             if (!drag) return;
             resetDrag();
         });

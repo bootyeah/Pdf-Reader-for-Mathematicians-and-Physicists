@@ -333,14 +333,16 @@
     }
     function draw(canvas, board, whole = false, fitPadding = null) {
         board ||= { w: 900, h: 400, strokes: [] };
-        let frame = { x: 0, y: 0, w: board.w, h: board.h };
+        const boardW = Math.max(1, Number(board.w) || 900);
+        const boardH = Math.max(1, Number(board.h) || 400);
+        let frame = { x: 0, y: 0, w: boardW, h: boardH };
         const tightFit = !whole && Number.isFinite(fitPadding);
         let padding = 0;
         if (!whole || board.infinite) {
             let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
             for (const st of board.strokes || []) {
                 if (st.k === 'eraser') continue;
-                const radius = (st.w || 3) / 2;
+                const radius = Math.max(0.5, (Number(st.w) || 3) / 2);
                 for (const [x, y] of st.p || []) {
                     left = Math.min(left, x - radius); top = Math.min(top, y - radius);
                     right = Math.max(right, x + radius); bottom = Math.max(bottom, y + radius);
@@ -348,28 +350,30 @@
             }
             if (Number.isFinite(left)) {
                 const margin = tightFit ? 0 : Math.max(24, Math.max(right - left, bottom - top) * .12);
-                const w = tightFit ? right - left : Math.max(120, right - left + margin * 2);
-                const h = tightFit ? bottom - top : Math.max(80, bottom - top + margin * 2);
+                const w = tightFit ? Math.max(60, right - left) : Math.max(120, right - left + margin * 2);
+                const h = tightFit ? Math.max(40, bottom - top) : Math.max(80, bottom - top + margin * 2);
                 frame = { x: (left + right - w) / 2, y: (top + bottom - h) / 2, w, h };
                 if (tightFit) padding = Math.max(0, fitPadding);
                 if (whole && board.infinite) {
                     const x = Math.min(0, frame.x), y = Math.min(0, frame.y);
-                    frame = { x, y, w: Math.max(board.w, frame.x + frame.w) - x,
-                        h: Math.max(board.h, frame.y + frame.h) - y };
+                    frame = { x, y, w: Math.max(boardW, frame.x + frame.w) - x,
+                        h: Math.max(boardH, frame.y + frame.h) - y };
                 }
             }
         }
         const r = canvas.getBoundingClientRect(); if (!r.width || !r.height) return;
         // Tight-fit padding is measured in CSS pixels so it stays small at every zoom level.
         padding = Math.min(padding, Math.min(r.width, r.height) / 4);
-        const dpr = devicePixelRatio || 1, scale = Math.min((r.width - padding * 2) / frame.w, (r.height - padding * 2) / frame.h);
+        const dpr = devicePixelRatio || 1;
+        const rawScale = Math.min((r.width - padding * 2) / Math.max(1, frame.w), (r.height - padding * 2) / Math.max(1, frame.h));
+        const scale = Math.max(0.01, Math.min(4, Number.isFinite(rawScale) ? rawScale : 1));
         canvas.width = Math.round(r.width * dpr); canvas.height = Math.round(r.height * dpr);
         const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
         ctx.fillStyle = whole && !board.infinite ? '#f1f5f9' : 'white'; ctx.fillRect(0, 0, r.width, r.height);
         ctx.translate((r.width - frame.w * scale) / 2, (r.height - frame.h * scale) / 2);
         ctx.scale(scale, scale); ctx.translate(-frame.x, -frame.y);
-        ctx.fillStyle = 'white'; ctx.fillRect(0, 0, board.w, board.h);
-        if (!board.infinite) { ctx.beginPath(); ctx.rect(0, 0, board.w, board.h); ctx.clip(); }
+        ctx.fillStyle = 'white'; ctx.fillRect(0, 0, boardW, boardH);
+        if (!board.infinite) { ctx.beginPath(); ctx.rect(0, 0, boardW, boardH); ctx.clip(); }
         for (const st of board.strokes || []) {
             if (!st.p?.length) continue;
             ctx.strokeStyle = ctx.fillStyle = st.k === 'eraser' ? 'white' : (st.c || '#172033');

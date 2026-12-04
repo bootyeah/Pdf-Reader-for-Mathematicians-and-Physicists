@@ -1623,38 +1623,48 @@
         });
 
         // ---------- 拖动标题栏移动面板 ----------
-        let dragging = false, sx = 0, sy = 0, sl = 0, st = 0;
+        let dragging = false, dragPointerId = null, sx = 0, sy = 0, sl = 0, st = 0;
         function onDragMove(e) {
-            if (!dragging) return;
+            if (!dragging || (dragPointerId !== null && e.pointerId !== dragPointerId)) return;
+            if (!(e.buttons & 1)) { onDragEnd(e); return; }
             const left = Math.max(0, Math.min(sl + e.clientX - sx, window.innerWidth - 80));
             const top = Math.max(0, Math.min(st + e.clientY - sy, window.innerHeight - 48));
             panel.style.left = left + 'px';
             panel.style.top = top + 'px';
         }
-        function onDragEnd() {
+        function onDragEnd(e) {
             if (!dragging) return;
+            if (e && e.pointerId !== undefined && dragPointerId !== null && e.pointerId !== dragPointerId) return;
+            const pid = dragPointerId;
             dragging = false;
+            dragPointerId = null;
             document.body.style.userSelect = '';
-            document.removeEventListener('mousemove', onDragMove, true);
-            document.removeEventListener('mouseup', onDragEnd, true);
+            if (pid !== null && headerEl.hasPointerCapture?.(pid)) {
+                try { headerEl.releasePointerCapture(pid); } catch (_) {}
+            }
             window.FloatingWindowLayers?.resetViewportBase(panel);
             saveState();
         }
-        headerEl.addEventListener('mousedown', function (e) {
-            if (e.target.closest('button, select, a, input')) return;
+        headerEl.addEventListener('pointerdown', function (e) {
+            if (e.button !== 0 || e.target.closest('button, select, a, input')) return;
             e.preventDefault();
             dragging = true;
+            dragPointerId = e.pointerId;
             sx = e.clientX; sy = e.clientY;
             sl = panel.offsetLeft; st = panel.offsetTop;
             document.body.style.userSelect = 'none';
-            document.addEventListener('mousemove', onDragMove, true);
-            document.addEventListener('mouseup', onDragEnd, true);
+            try { headerEl.setPointerCapture(e.pointerId); } catch (_) {}
+        });
+        headerEl.addEventListener('pointermove', onDragMove);
+        ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (evt) {
+            headerEl.addEventListener(evt, onDragEnd);
         });
 
         // ---------- 右下角 / 左上角缩放 ----------
-        let resizing = false, resizeDir = 'se', rw = 0, rh = 0, rmx = 0, rmy = 0, rLeft = 0, rTop = 0;
+        let resizing = false, resizePointerId = null, resizeTargetEl = null, resizeDir = 'se', rw = 0, rh = 0, rmx = 0, rmy = 0, rLeft = 0, rTop = 0;
         function onResizeMove(e) {
-            if (!resizing) return;
+            if (!resizing || (resizePointerId !== null && e.pointerId !== resizePointerId)) return;
+            if (!(e.buttons & 1)) { onResizeEnd(e); return; }
             if (resizeDir === 'nw') {
                 const anchorRight = rLeft + rw;
                 const anchorBottom = rTop + rh;
@@ -1671,35 +1681,47 @@
             panel.style.width = Math.max(300, Math.min(maxW, rw + e.clientX - rmx)) + 'px';
             panel.style.height = Math.max(220, Math.min(maxH, rh + e.clientY - rmy)) + 'px';
         }
-        function onResizeEnd() {
+        function onResizeEnd(e) {
             if (!resizing) return;
+            if (e && e.pointerId !== undefined && resizePointerId !== null && e.pointerId !== resizePointerId) return;
+            const pid = resizePointerId;
+            const host = resizeTargetEl;
             resizing = false;
+            resizePointerId = null;
+            resizeTargetEl = null;
             document.body.style.userSelect = '';
             document.body.style.cursor = '';
-            document.removeEventListener('mousemove', onResizeMove, true);
-            document.removeEventListener('mouseup', onResizeEnd, true);
+            if (pid !== null && host?.hasPointerCapture?.(pid)) {
+                try { host.releasePointerCapture(pid); } catch (_) {}
+            }
             window.FloatingWindowLayers?.resetViewportBase(panel);
             saveState();
         }
-        function startChatResize(e, dir) {
+        function startChatResize(e, dir, handleEl) {
             if (e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
             resizing = true;
+            resizePointerId = e.pointerId;
+            resizeTargetEl = handleEl;
             resizeDir = dir;
             rw = panel.offsetWidth; rh = panel.offsetHeight;
             rLeft = panel.offsetLeft; rTop = panel.offsetTop;
             rmx = e.clientX; rmy = e.clientY;
             document.body.style.userSelect = 'none';
             document.body.style.cursor = 'nwse-resize';
-            document.addEventListener('mousemove', onResizeMove, true);
-            document.addEventListener('mouseup', onResizeEnd, true);
+            try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
         }
-        resizeHandle.addEventListener('mousedown', function (e) { startChatResize(e, 'se'); });
-        const resizeHandleNw = panel.querySelector('#ds-chat-resize-nw');
-        if (resizeHandleNw) {
-            resizeHandleNw.addEventListener('mousedown', function (e) { startChatResize(e, 'nw'); });
+        function bindChatResizeHandle(handleEl, dir) {
+            if (!handleEl) return;
+            handleEl.addEventListener('pointerdown', function (e) { startChatResize(e, dir, handleEl); });
+            handleEl.addEventListener('pointermove', onResizeMove);
+            ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (evt) {
+                handleEl.addEventListener(evt, onResizeEnd);
+            });
         }
+        bindChatResizeHandle(resizeHandle, 'se');
+        bindChatResizeHandle(panel.querySelector('#ds-chat-resize-nw'), 'nw');
 
         window.addEventListener('blur', function () { onDragEnd(); onResizeEnd(); });
 
@@ -1730,6 +1752,7 @@
                 return;
             }
             if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+            if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
             if (e.code !== 'KeyD' && String(e.key || '').toLowerCase() !== 'd') return;
             const isEditable = function (el) {
                 return Boolean(el && (
