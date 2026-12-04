@@ -134,8 +134,6 @@
         panel = document.createElement('div');
         panel.id = 'video-panel';
         panel.className = 'video-panel';
-        panel.tabIndex = -1;
-        panel.style.outline = 'none';
         panel.innerHTML =
             '<div class="video-panel-header" id="video-panel-header">' +
                 '<div class="video-panel-brand">' +
@@ -490,7 +488,6 @@
             if (e.button !== 0 || document.fullscreenElement === panel) return;
             if (e.target.closest('.video-panel-btn') || e.target.closest('.window-collapse-dir-btn') || e.target.closest('#video-speed')) return;
             e.preventDefault();
-            panel.focus?.({ preventScroll: true });
             dragging = true;
             dragPointerId = e.pointerId;
             sx = e.clientX; sy = e.clientY;
@@ -583,7 +580,6 @@
             e.preventDefault();
             e.stopPropagation();
             if (isCollapsed || document.fullscreenElement === panel) return;
-            panel.focus?.({ preventScroll: true });
             resizing = true;
             resizePointerId = e.pointerId;
             resizeTargetEl = handleEl;
@@ -630,45 +626,29 @@
 
         if (toolbarBtn) toolbarBtn.addEventListener('click', function () { togglePanel(); });
 
-        // 单按 Shift 在松开时切换，仅当鼠标悬停在视频窗或键盘焦点位于视频窗内时生效，绝不误伤输入法中英切换。
-        function isVideoShortcutActive() {
-            if (!panelVisible || !panel || document.fullscreenElement === panel) return false;
-            if (window.isReaderModalOrOverlayBlockingKeys?.()) return false;
-            return Boolean(isMouseOverPanel || (document.activeElement && panel.contains(document.activeElement)));
-        }
+        // 单按 Shift 在松开时切换，组合键、输入和鼠标操作不触发；长按只切换一次。
         let shiftCollapsePending = false;
         let pointerDown = false;
-        panel.addEventListener('pointerdown', function (e) {
-            if (!isTypingTarget(e.target) && !e.target.closest('select, button, a')) {
-                panel.focus?.({ preventScroll: true });
-            }
-        });
         window.addEventListener('keydown', function (e) {
             if (e.key !== 'Shift') {
                 shiftCollapsePending = false;
             } else if (!e.repeat) {
-                shiftCollapsePending = isVideoShortcutActive() && !pointerDown &&
-                    !isTypingTarget(e.target) && !isTypingTarget(document.activeElement) &&
-                    !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey;
+                shiftCollapsePending = panelVisible && !pointerDown && !isTypingTarget(e.target) &&
+                    !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey;
             }
         }, true);
         window.addEventListener('keyup', function (e) {
             if (e.key !== 'Shift') { shiftCollapsePending = false; return; }
             const shouldToggle = shiftCollapsePending;
             shiftCollapsePending = false;
-            if (shouldToggle && isVideoShortcutActive() &&
-                !isTypingTarget(e.target) && !isTypingTarget(document.activeElement) &&
-                !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (shouldToggle && panelVisible && !isTypingTarget(e.target) &&
+                !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey) {
                 toggleCollapse();
             }
         }, true);
-        window.addEventListener('pointerdown', function (e) {
+        window.addEventListener('pointerdown', function () {
             pointerDown = true;
             shiftCollapsePending = false;
-            if (panel && e.target instanceof Node && !panel.contains(e.target) &&
-                document.activeElement && panel.contains(document.activeElement)) {
-                document.activeElement.blur?.();
-            }
         }, true);
         ['pointerup', 'pointercancel'].forEach(function (eventName) {
             window.addEventListener(eventName, function () {
@@ -1564,7 +1544,6 @@
             panel.style.display = 'flex';
             panelVisible = true;
             window.FloatingWindowLayers?.bringToFront(panel);
-            panel.focus?.({ preventScroll: true });
             syncToolbarButton(true);
 
             // 首次显示时定位到屏幕中央（若无历史记录）

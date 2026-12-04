@@ -455,20 +455,17 @@ async function makePdf(label, idHex, embeddedAnnos = null) {
             document.getElementById('ds-chat-shortcut-btn')?.click();
         });
 
-        // (iii) 视频窗口 Shift：聚焦时可折叠，点回 PDF 阅读区或输入框按 Shift 切换输入法绝不误折叠视频窗
+        // (iii) 视频窗口 Shift：阅读任意区域均可全局快捷折叠/展开（输入态除外）
         await page.mouse.move(10, 10);
         await page.keyboard.press('F9');
         assert.equal(await page.locator('#video-panel').evaluate(el => el.classList.contains('is-collapsed')), false);
-        await page.keyboard.press('Shift');
-        assert.equal(await page.locator('#video-panel').evaluate(el => el.classList.contains('is-collapsed')), true);
-        await page.keyboard.press('Shift');
-        assert.equal(await page.locator('#video-panel').evaluate(el => el.classList.contains('is-collapsed')), false);
-
-        // 点击空白阅读区使视频窗失焦（且鼠标不在视频窗上），此时按 Shift 绝不折叠视频窗
+        // 点击空白阅读区后按 Shift 仍应快速折叠/展开视频窗
         await page.mouse.click(20, 500);
         await page.keyboard.press('Shift');
-        assert.equal(await page.locator('#video-panel').evaluate(el => el.classList.contains('is-collapsed')), false,
-            'Bare Shift outside video panel must not toggle video collapse');
+        assert.equal(await page.locator('#video-panel').evaluate(el => el.classList.contains('is-collapsed')), true,
+            'Bare Shift from reading area must toggle video collapse globally');
+        await page.keyboard.press('Shift');
+        assert.equal(await page.locator('#video-panel').evaluate(el => el.classList.contains('is-collapsed')), false);
         await page.keyboard.press('F9');
 
         // (iv) 思维导图悬停但不聚焦时按 Delete / 方向键绝不误删或跳选节点；点击聚焦后恢复响应
@@ -519,8 +516,13 @@ async function makePdf(label, idHex, embeddedAnnos = null) {
         assert.deepEqual(errors, [], 'Zero uncaught page errors allowed');
         console.log('ALL_P0_REGRESSIONS_PASSED');
     } finally {
-        await browser.close();
+        try { await context.close(); } catch (_) {}
+        await Promise.race([
+            browser.close().catch(() => {}),
+            new Promise(resolve => setTimeout(resolve, 4000))
+        ]);
     }
+    process.exit(0);
 })().catch(err => {
     console.error(err);
     process.exit(1);
