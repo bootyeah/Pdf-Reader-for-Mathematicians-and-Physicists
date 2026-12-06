@@ -1293,8 +1293,16 @@
                 const numPages = state.pdfDoc.numPages;
                 const basePageNum = numPages >= 3 ? 3 : numPages;
                 const basePage = await state.pdfDoc.getPage(basePageNum);
-                if (isStale()) return;
+                if (isStale()) {
+                    if (typeof window.cleanupPdfPageSafely === 'function') {
+                        window.cleanupPdfPageSafely(pdfDoc, basePageNum, basePage);
+                    }
+                    return;
+                }
                 const baseVp = basePage.getViewport({ scale: 1 });
+                if (typeof window.cleanupPdfPageSafely === 'function') {
+                    window.cleanupPdfPageSafely(pdfDoc, basePageNum, basePage);
+                }
                 
                 // 瞬间将基础尺寸灌满整个千页/万页数组！
                 state.pageDimensions = Array.from({ length: numPages }, () => ({ width: baseVp.width, height: baseVp.height }));

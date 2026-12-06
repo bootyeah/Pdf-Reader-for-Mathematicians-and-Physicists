@@ -420,6 +420,16 @@ new ResizeObserver(() => {
 
 // 渲染与搜索共用提取 Promise。文字层预算 16 MiB，搜索文本预算 32 MiB。
 let pdfTextCaches = new WeakMap();
+function cleanupPdfPageSafely(doc, pageNum, page, activeJob = null) {
+    if (!page || typeof page.cleanup !== 'function') return;
+    if (typeof state !== 'undefined' && doc && doc === state.pdfDoc && typeof pageRenderJobs !== 'undefined') {
+        const running = pageRenderJobs.get(Number(pageNum));
+        if (running && running !== activeJob) return;
+    }
+    try { page.cleanup(); } catch (_) {}
+}
+window.cleanupPdfPageSafely = cleanupPdfPageSafely;
+
 function pdfTextCache(doc) {
     let cache = pdfTextCaches.get(doc);
     if (!cache) {
@@ -437,7 +447,10 @@ function getPdfTextContent(doc, pageNum, page = null) {
         return entry.promise;
     }
     entry = { bytes: 0 };
+    const ownsPage = !page;
+    let fetchedPage = null;
     entry.promise = Promise.resolve(page || doc.getPage(pageNum)).then(async p => {
+        if (ownsPage) fetchedPage = p;
         if (doc === state.pdfDoc && state.pageGrids?.[pageNum]?.items?.length && typeof window.buildPageGridTextContent === 'function') {
             return window.buildPageGridTextContent(pageNum, p);
         }
@@ -452,7 +465,11 @@ function getPdfTextContent(doc, pageNum, page = null) {
             cache.bytes -= old.bytes;
         }
         return content;
-    }, error => { cache.content.delete(pageNum); throw error; });
+    }, error => { cache.content.delete(pageNum); throw error; }).finally(() => {
+        if (ownsPage && fetchedPage) {
+            cleanupPdfPageSafely(doc, pageNum, fetchedPage);
+        }
+    });
     cache.content.set(pageNum, entry);
     return entry.promise;
 }

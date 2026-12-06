@@ -113,7 +113,6 @@
     let pdfLastClickedPage = null;
     let pdfThumbObserver = null;
     let pdfThumbCache = new Map();
-    let pdfThumbDoc = null;
     let pdfThumbToken = null;
     let pdfPickerGen = 0;
     let pdfThumbQueue = [];
@@ -2027,7 +2026,42 @@
     }
 
     function isCurrentDocPdfAttachment(a, doc, token) {
-        return !!(a && a.pdfPage && a.pdfDoc === doc && a.pdfToken === token);
+        return !!(a && a.pdfPage && token != null && a.pdfToken === token);
+    }
+
+    function canvasToBlobAsync(canvas, mimeType, quality) {
+        if (typeof canvas.toBlob !== 'function') return Promise.resolve(null);
+        return new Promise(function (resolve) {
+            try {
+                canvas.toBlob(function (blob) { resolve(blob || null); }, mimeType, quality);
+            } catch (_) {
+                resolve(null);
+            }
+        });
+    }
+
+    function blobToDataUrlAsync(blob) {
+        return new Promise(function (resolve, reject) {
+            const reader = new FileReader();
+            reader.onload = function () { resolve(String(reader.result || '')); };
+            reader.onerror = function () { reject(reader.error || new Error('blob read failed')); };
+            reader.readAsDataURL(blob);
+        });
+    }
+
+    async function encodeCanvasToDataUrl(canvas, mimeType, quality) {
+        const blob = await canvasToBlobAsync(canvas, mimeType, quality);
+        if (blob) {
+            canvas.width = 0;
+            canvas.height = 0;
+            return blobToDataUrlAsync(blob);
+        }
+        try {
+            return canvas.toDataURL(mimeType, quality);
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+        }
     }
 
     function getCurrentPdfPage(rs, totalPages) {
@@ -2099,28 +2133,30 @@
             ctx.fillStyle = '#ffffff';
             ctx.fillRect(0, 0, targetW, targetH);
             ctx.drawImage(viewerCanvas, 0, 0, targetW, targetH);
-            const dataUrl = tmp.toDataURL('image/jpeg', 0.84);
             const ratio = viewerCanvas.width + ' / ' + viewerCanvas.height;
-            tmp.width = 0;
-            tmp.height = 0;
+            const dataUrl = await encodeCanvasToDataUrl(tmp, 'image/jpeg', 0.84);
             return { dataUrl: dataUrl, ratio: ratio };
         }
         const page = await doc.getPage(pageNum);
-        const baseVp = page.getViewport({ scale: 1 });
-        const scale = Math.max(0.2, PDF_THUMB_WIDTH / Math.max(baseVp.width, 1));
-        const vp = page.getViewport({ scale: scale });
-        const tmp = document.createElement('canvas');
-        tmp.width = Math.max(1, Math.round(vp.width));
-        tmp.height = Math.max(1, Math.round(vp.height));
-        const ctx = tmp.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, tmp.width, tmp.height);
-        await page.render({ canvasContext: ctx, viewport: vp }).promise;
-        const dataUrl = tmp.toDataURL('image/jpeg', 0.84);
-        const ratio = Math.max(1, Math.round(baseVp.width)) + ' / ' + Math.max(1, Math.round(baseVp.height));
-        tmp.width = 0;
-        tmp.height = 0;
-        return { dataUrl: dataUrl, ratio: ratio };
+        try {
+            const baseVp = page.getViewport({ scale: 1 });
+            const scale = Math.max(0.2, PDF_THUMB_WIDTH / Math.max(baseVp.width, 1));
+            const vp = page.getViewport({ scale: scale });
+            const tmp = document.createElement('canvas');
+            tmp.width = Math.max(1, Math.round(vp.width));
+            tmp.height = Math.max(1, Math.round(vp.height));
+            const ctx = tmp.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, tmp.width, tmp.height);
+            await page.render({ canvasContext: ctx, viewport: vp }).promise;
+            const ratio = Math.max(1, Math.round(baseVp.width)) + ' / ' + Math.max(1, Math.round(baseVp.height));
+            const dataUrl = await encodeCanvasToDataUrl(tmp, 'image/jpeg', 0.84);
+            return { dataUrl: dataUrl, ratio: ratio };
+        } finally {
+            if (typeof window.cleanupPdfPageSafely === 'function') {
+                window.cleanupPdfPageSafely(doc, pageNum, page);
+            }
+        }
     }
 
     function enqueueThumbRender(pageNum, card, doc, token, gen) {
@@ -2162,7 +2198,7 @@
             task.card.dataset.thumbState = 'loading';
             pdfThumbActive++;
             renderPdfThumbEntry(task.doc, task.token, task.pageNum).then(function (entry) {
-                if (task.doc === pdfThumbDoc && task.token === pdfThumbToken) {
+                if (task.token === pdfThumbToken) {
                     setThumbCacheEntry(task.pageNum, entry);
                 }
                 if (pdfPickerOpen && task.gen === pdfPickerGen && task.card.isConnected) {
@@ -2350,31 +2386,50 @@
 
     async function renderPdfPageHighRes(doc, pageNum) {
         const page = await doc.getPage(pageNum);
-        const baseVp = page.getViewport({ scale: 1 });
-        const maxDim = Math.max(baseVp.width, baseVp.height, 1);
-        const scale = Math.max(0.5, Math.min(PDF_HIGHRES_SCALE, PDF_HIGHRES_MAX_PX / maxDim));
-        const viewport = page.getViewport({ scale: scale });
         const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(viewport.width));
-        canvas.height = Math.max(1, Math.round(viewport.height));
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvasContext: ctx, viewport: viewport }).promise;
-        const approxBytes = function (url) {
-            const comma = url.indexOf(',');
-            return comma === -1 ? 0 : Math.floor((url.length - comma - 1) * 3 / 4);
-        };
-        let dataUrl = canvas.toDataURL('image/png');
-        if (approxBytes(dataUrl) > MAX_IMAGE_BYTES) {
-            dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        try {
+            const baseVp = page.getViewport({ scale: 1 });
+            const maxDim = Math.max(baseVp.width, baseVp.height, 1);
+            const scale = Math.max(0.5, Math.min(PDF_HIGHRES_SCALE, PDF_HIGHRES_MAX_PX / maxDim));
+            const viewport = page.getViewport({ scale: scale });
+            canvas.width = Math.max(1, Math.round(viewport.width));
+            canvas.height = Math.max(1, Math.round(viewport.height));
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            await page.render({ canvasContext: ctx, viewport: viewport }).promise;
+
+            let blob = await canvasToBlobAsync(canvas, 'image/png');
+            if (blob && blob.size > MAX_IMAGE_BYTES) {
+                blob = await canvasToBlobAsync(canvas, 'image/jpeg', 0.92);
+            }
+            if (blob && blob.size > MAX_IMAGE_BYTES) {
+                blob = await canvasToBlobAsync(canvas, 'image/jpeg', 0.82);
+            }
+            if (blob) {
+                canvas.width = 0;
+                canvas.height = 0;
+                return await blobToDataUrlAsync(blob);
+            }
+            const approxBytes = function (url) {
+                const comma = url.indexOf(',');
+                return comma === -1 ? 0 : Math.floor((url.length - comma - 1) * 3 / 4);
+            };
+            let dataUrl = canvas.toDataURL('image/png');
+            if (approxBytes(dataUrl) > MAX_IMAGE_BYTES) {
+                dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+            }
+            if (approxBytes(dataUrl) > MAX_IMAGE_BYTES) {
+                dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+            }
+            return dataUrl;
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
+            if (typeof window.cleanupPdfPageSafely === 'function') {
+                window.cleanupPdfPageSafely(doc, pageNum, page);
+            }
         }
-        if (approxBytes(dataUrl) > MAX_IMAGE_BYTES) {
-            dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-        }
-        canvas.width = 0;
-        canvas.height = 0;
-        return dataUrl;
     }
 
     async function confirmPdfPages() {
@@ -2434,7 +2489,6 @@
                     name: 'PDF ' + formatPdfPageLabel(p, liveRs, false),
                     pdfLabel: formatPdfPageLabel(p, liveRs, true),
                     pdfPage: p,
-                    pdfDoc: doc,
                     pdfToken: token
                 });
             }
@@ -2458,9 +2512,8 @@
             return;
         }
         const token = rs.loadToken;
-        if (doc !== pdfThumbDoc || token !== pdfThumbToken) {
+        if (token !== pdfThumbToken) {
             pdfThumbCache.clear();
-            pdfThumbDoc = doc;
             pdfThumbToken = token;
         }
         pdfPickerGen++;

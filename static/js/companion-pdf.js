@@ -1145,8 +1145,12 @@
             if (generation !== loadGeneration) return;
             // 启动阶段仅采样第 1 页尺寸搭建占位骨架，其余页面的真实尺寸在渲染时按需懒校准，避免大文档打开时全量 getPage 循环。
             const firstPage = await candidateDoc.getPage(1);
-            if (generation !== loadGeneration) return;
+            if (generation !== loadGeneration) {
+                try { firstPage.cleanup?.(); } catch (_) {}
+                return;
+            }
             const firstVp = firstPage.getViewport({ scale: 1 });
+            try { firstPage.cleanup?.(); } catch (_) {}
             const dimensions = Array.from({ length: candidateDoc.numPages }, () => ({
                 width: firstVp.width,
                 height: firstVp.height
@@ -1299,8 +1303,10 @@
         const version = info.version;
         const isCurrent = () => companionDoc === doc && pageWrappers.get(pageNum) === info && info.version === version;
         info.rendering = true;
+        let page = null;
+        let offscreenCanvas = null;
         try {
-            const page = await doc.getPage(pageNum);
+            page = await doc.getPage(pageNum);
             if (!isCurrent()) return;
             const baseVp = page.getViewport({ scale: 1 });
             const viewport = page.getViewport({ scale });
@@ -1332,7 +1338,7 @@
                 }
             }
             // 后台画完再交换；旧画布留在屏幕上，缩放时不会被清成白页。
-            const canvas = document.createElement('canvas');
+            const canvas = offscreenCanvas = document.createElement('canvas');
             canvas.className = 'cp-page-canvas';
             const ctx = canvas.getContext('2d', { alpha: false });
             const dpr = window.devicePixelRatio || 1;
@@ -1367,9 +1373,16 @@
                 console.warn(`页面 ${pageNum} 渲染受挫:`, err);
             }
         } finally {
+            if (offscreenCanvas && !offscreenCanvas.isConnected) {
+                offscreenCanvas.width = 0;
+                offscreenCanvas.height = 0;
+            }
             info.renderTask = null;
             info.textTask = null;
             info.rendering = false;
+            if (page && typeof page.cleanup === 'function') {
+                try { page.cleanup(); } catch (_) {}
+            }
             if (companionDoc === doc && pageWrappers.get(pageNum) === info && info.version !== version) scheduleVisiblePages();
         }
     }

@@ -34,26 +34,10 @@
     }
 
     // =========================================================================
-    // 一、Canvas 像素级自适应二值化与文字行/墨迹簇提取
+    // 一、Canvas 像素级自适应二值化与文字行/墨迹簇提取（纯像素算法，支持 Worker 零拷贝执行）
     // =========================================================================
-    function extractCanvasTextLines(sourceCanvas) {
-        const srcW = sourceCanvas.width;
-        const srcH = sourceCanvas.height;
-        if (!(srcW > 16 && srcH > 16)) return [];
-
-        const scale = Math.min(1, WORK_MAX_PX / Math.max(srcW, srcH));
-        const W = Math.max(32, Math.round(srcW * scale));
-        const H = Math.max(32, Math.round(srcH * scale));
-
-        const workCanvas = document.createElement('canvas');
-        workCanvas.width = W;
-        workCanvas.height = H;
-        const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, W, H);
-        ctx.drawImage(sourceCanvas, 0, 0, W, H);
-
-        const rgba = ctx.getImageData(0, 0, W, H).data;
+    function analyzeRgbaTextLines(rgbaBuffer, W, H) {
+        const rgba = new Uint8ClampedArray(rgbaBuffer);
         const lum = new Uint8Array(W * H);
         const stride = W + 1;
         const integral = new Int32Array(stride * (H + 1));
@@ -241,7 +225,6 @@
                 let dy = 0;
                 while (dy < bh) {
                     if (dy - segStart >= minSplitH && rowProj[dy] <= valleyThresh) {
-                        let vStart = dy;
                         let vEnd = dy;
                         let minVal = rowProj[dy];
                         let minPos = dy;
@@ -400,10 +383,121 @@
         return mergedLines;
     }
 
+    function sampleWorkImageData(sourceCanvas) {
+        const srcW = sourceCanvas?.width || 0;
+        const srcH = sourceCanvas?.height || 0;
+        if (!(srcW > 16 && srcH > 16)) return null;
+
+        const scale = Math.min(1, WORK_MAX_PX / Math.max(srcW, srcH));
+        const W = Math.max(32, Math.round(srcW * scale));
+        const H = Math.max(32, Math.round(srcH * scale));
+
+        const workCanvas = document.createElement('canvas');
+        workCanvas.width = W;
+        workCanvas.height = H;
+        const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, W, H);
+        ctx.drawImage(sourceCanvas, 0, 0, W, H);
+        const imgData = ctx.getImageData(0, 0, W, H);
+        workCanvas.width = 0;
+        workCanvas.height = 0;
+        return { buffer: imgData.data.buffer, width: W, height: H };
+    }
+
+    let gridWorker = null;
+    let gridWorkerFailed = false;
+    let gridWorkerReqSeq = 0;
+    const gridWorkerPending = new Map();
+
+    function getGridWorker() {
+        if (gridWorkerFailed || typeof Worker !== 'function' || typeof Blob !== 'function') return null;
+        if (gridWorker) return gridWorker;
+        try {
+            const workerSrc = [
+                'const analyze = ' + analyzeRgbaTextLines.toString() + ';',
+                'self.onmessage = function (ev) {',
+                '  const msg = ev.data || {};',
+                '  try {',
+                '    const lines = analyze(msg.buffer, msg.width, msg.height);',
+                '    self.postMessage({ id: msg.id, ok: true, lines: lines });',
+                '  } catch (err) {',
+                '    self.postMessage({ id: msg.id, ok: false, error: String(err && err.message || err) });',
+                '  }',
+                '};'
+            ].join('\n');
+            const blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }));
+            gridWorker = new Worker(blobUrl);
+            URL.revokeObjectURL(blobUrl);
+            gridWorker.onmessage = (ev) => {
+                const msg = ev.data || {};
+                const pending = gridWorkerPending.get(msg.id);
+                if (!pending) return;
+                gridWorkerPending.delete(msg.id);
+                if (msg.ok) pending.resolve(msg.lines || []);
+                else pending.reject(new Error(msg.error || 'Worker grid analysis failed'));
+            };
+            gridWorker.onerror = (err) => {
+                gridWorkerFailed = true;
+                try { gridWorker.terminate(); } catch (_) {}
+                gridWorker = null;
+                for (const [, pending] of gridWorkerPending) pending.reject(err);
+                gridWorkerPending.clear();
+            };
+            return gridWorker;
+        } catch (_) {
+            gridWorkerFailed = true;
+            return null;
+        }
+    }
+
+    function extractCanvasTextLines(sourceCanvas) {
+        const sampled = sampleWorkImageData(sourceCanvas);
+        if (!sampled) return [];
+        return analyzeRgbaTextLines(sampled.buffer, sampled.width, sampled.height);
+    }
+
+    async function extractCanvasTextLinesAsync(sourceCanvas) {
+        const sampled = sampleWorkImageData(sourceCanvas);
+        if (!sampled) return [];
+        const worker = getGridWorker();
+        if (!worker) {
+            return analyzeRgbaTextLines(sampled.buffer, sampled.width, sampled.height);
+        }
+        const fallbackCopy = sampled.buffer.slice(0);
+        try {
+            return await new Promise((resolve, reject) => {
+                const id = ++gridWorkerReqSeq;
+                gridWorkerPending.set(id, { resolve, reject });
+                worker.postMessage({ id, buffer: sampled.buffer, width: sampled.width, height: sampled.height }, [sampled.buffer]);
+            });
+        } catch (_) {
+            return analyzeRgbaTextLines(fallbackCopy, sampled.width, sampled.height);
+        }
+    }
+
+    function canvasToDataUrlAsync(canvas, mimeType, quality) {
+        if (typeof canvas.toBlob !== 'function') {
+            return Promise.resolve(canvas.toDataURL(mimeType, quality));
+        }
+        return new Promise((resolve) => {
+            canvas.toBlob((blob) => {
+                if (!blob) {
+                    try { resolve(canvas.toDataURL(mimeType, quality)); } catch (_) { resolve(''); }
+                    return;
+                }
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result || ''));
+                reader.onerror = () => resolve('');
+                reader.readAsDataURL(blob);
+            }, mimeType, quality);
+        });
+    }
+
     // =========================================================================
     // 二、生成带左侧编号导引栏的 AI 识图位图（零遮挡原文墨迹）
     // =========================================================================
-    function buildAnnotatedGuideImage(sourceCanvas, lineBoxes) {
+    function renderGuideCanvas(sourceCanvas, lineBoxes) {
         const srcW = sourceCanvas.width;
         const srcH = sourceCanvas.height;
         const scale = Math.min(1, GUIDE_MAX_PX / Math.max(srcW, srcH));
@@ -462,8 +556,27 @@
                 ctx.fillText(label, pillX + 3, pillY + pillH / 2);
             }
         }
+        return guideCanvas;
+    }
 
-        return guideCanvas.toDataURL('image/jpeg', 0.88);
+    function buildAnnotatedGuideImage(sourceCanvas, lineBoxes) {
+        const guideCanvas = renderGuideCanvas(sourceCanvas, lineBoxes);
+        try {
+            return guideCanvas.toDataURL('image/jpeg', 0.88);
+        } finally {
+            guideCanvas.width = 0;
+            guideCanvas.height = 0;
+        }
+    }
+
+    async function buildAnnotatedGuideImageAsync(sourceCanvas, lineBoxes) {
+        const guideCanvas = renderGuideCanvas(sourceCanvas, lineBoxes);
+        try {
+            return await canvasToDataUrlAsync(guideCanvas, 'image/jpeg', 0.88);
+        } finally {
+            guideCanvas.width = 0;
+            guideCanvas.height = 0;
+        }
     }
 
     // =========================================================================
@@ -701,24 +814,31 @@
 
         const doc = state.pdfDoc;
         const loadToken = state.loadToken;
-        const page = await doc.getPage(pageNum);
-        if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
+        let page = null;
+        try {
+            page = await doc.getPage(pageNum);
+            if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
 
-        const scale = textLayer._pdfScale || state.scale;
-        const viewport = page.getViewport({ scale });
-        const textContent = await getPdfTextContent(doc, pageNum, page);
-        if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
+            const scale = textLayer._pdfScale || state.scale;
+            const viewport = page.getViewport({ scale });
+            const textContent = await getPdfTextContent(doc, pageNum, page);
+            if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
 
-        textLayer.style.width = viewport.width + 'px';
-        textLayer.style.height = viewport.height + 'px';
-        textLayer.style.setProperty('--scale-factor', scale);
-        textLayer.replaceChildren();
+            textLayer.style.width = viewport.width + 'px';
+            textLayer.style.height = viewport.height + 'px';
+            textLayer.style.setProperty('--scale-factor', scale);
+            textLayer.replaceChildren();
 
-        const task = typeof window.renderPrecisionTextLayer === 'function'
-            ? window.renderPrecisionTextLayer(page, textContent, textLayer, viewport)
-            : pdfjsLib.renderTextLayer({ textContentSource: textContent, container: textLayer, viewport, textDivs: [] });
-        await task.promise;
-        return true;
+            const task = typeof window.renderPrecisionTextLayer === 'function'
+                ? window.renderPrecisionTextLayer(page, textContent, textLayer, viewport)
+                : pdfjsLib.renderTextLayer({ textContentSource: textContent, container: textLayer, viewport, textDivs: [] });
+            await task.promise;
+            return true;
+        } finally {
+            if (page && typeof window.cleanupPdfPageSafely === 'function') {
+                window.cleanupPdfPageSafely(doc, pageNum, page);
+            }
+        }
     }
 
     // =========================================================================
@@ -726,26 +846,32 @@
     // =========================================================================
     async function renderHighResPageCanvas(doc, pageNum) {
         const page = await doc.getPage(pageNum);
-        const baseVp = page.getViewport({ scale: 1 });
-        const rawW = baseVp.rawDims?.pageWidth || baseVp.width;
-        const rawH = baseVp.rawDims?.pageHeight || baseVp.height;
+        try {
+            const baseVp = page.getViewport({ scale: 1 });
+            const rawW = baseVp.rawDims?.pageWidth || baseVp.width;
+            const rawH = baseVp.rawDims?.pageHeight || baseVp.height;
 
-        // 若当前页已在屏幕渲染出高清 Canvas 且长边 >= 1200px，直接复用以节省一次光栅化
-        const existingCanvas = document.getElementById(`canvas-${pageNum}`);
-        if (existingCanvas && existingCanvas.width >= 900 && existingCanvas.height >= 900) {
-            return { canvas: existingCanvas, pageWidth: rawW, pageHeight: rawH };
+            // 若当前页已在屏幕渲染出高清 Canvas 且长边 >= 900px，直接复用以节省一次光栅化
+            const existingCanvas = document.getElementById(`canvas-${pageNum}`);
+            if (existingCanvas && existingCanvas.width >= 900 && existingCanvas.height >= 900) {
+                return { canvas: existingCanvas, pageWidth: rawW, pageHeight: rawH, ownedCanvas: false };
+            }
+
+            const targetScale = Math.min(2.5, GUIDE_MAX_PX / Math.max(rawW, rawH));
+            const vp = page.getViewport({ scale: Math.max(1.5, targetScale) });
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.floor(vp.width);
+            canvas.height = Math.floor(vp.height);
+            const ctx = canvas.getContext('2d', { alpha: false });
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            await page.render({ canvasContext: ctx, viewport: vp }).promise;
+            return { canvas, pageWidth: rawW, pageHeight: rawH, ownedCanvas: true };
+        } finally {
+            if (typeof window.cleanupPdfPageSafely === 'function') {
+                window.cleanupPdfPageSafely(doc, pageNum, page);
+            }
         }
-
-        const targetScale = Math.min(2.5, GUIDE_MAX_PX / Math.max(rawW, rawH));
-        const vp = page.getViewport({ scale: Math.max(1.5, targetScale) });
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.floor(vp.width);
-        canvas.height = Math.floor(vp.height);
-        const ctx = canvas.getContext('2d', { alpha: false });
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvasContext: ctx, viewport: vp }).promise;
-        return { canvas, pageWidth: rawW, pageHeight: rawH };
     }
 
     function hasGrid(pageNum) {
@@ -796,12 +922,23 @@
         runningPages.add(pageNum);
         updateHudButton();
 
+        let tempCanvas = null;
         try {
-            const { canvas, pageWidth, pageHeight } = await renderHighResPageCanvas(doc, pageNum);
+            // 让出一帧以便 HUD 旋转加载图标先上屏，不阻塞点击瞬间的视觉反馈
+            await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
             if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
 
-            const lineBoxes = extractCanvasTextLines(canvas);
-            const guideDataUrl = buildAnnotatedGuideImage(canvas, lineBoxes);
+            const { canvas, pageWidth, pageHeight, ownedCanvas } = await renderHighResPageCanvas(doc, pageNum);
+            if (ownedCanvas) tempCanvas = canvas;
+            if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
+
+            const lineBoxes = await extractCanvasTextLinesAsync(canvas);
+            const guideDataUrl = await buildAnnotatedGuideImageAsync(canvas, lineBoxes);
+            if (tempCanvas) {
+                tempCanvas.width = 0;
+                tempCanvas.height = 0;
+                tempCanvas = null;
+            }
 
             const resp = await fetch(API_URL, {
                 method: 'POST',
@@ -836,6 +973,10 @@
             alert(`第 ${pageNum} 页自动分格失败：\n${err.message || err}`);
             return false;
         } finally {
+            if (tempCanvas) {
+                tempCanvas.width = 0;
+                tempCanvas.height = 0;
+            }
             runningPages.delete(pageNum);
             updateHudButton();
         }
@@ -914,7 +1055,9 @@
         refreshPageTextLayer,
         updateHudButton,
         extractCanvasTextLines,
+        extractCanvasTextLinesAsync,
         buildAnnotatedGuideImage,
+        buildAnnotatedGuideImageAsync,
         buildPageGridItems,
         reset
     };

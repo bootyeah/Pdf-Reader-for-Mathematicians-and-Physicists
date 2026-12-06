@@ -183,10 +183,11 @@ function renderPageHighQuality(pageNum, forceRender = false) {
 }
 
 async function drawPdfPage(job) {
+    let page = null;
     let targetCanvas;
     let detached = false;
     try {
-        const page = await job.doc.getPage(job.pageNum);
+        page = await job.doc.getPage(job.pageNum);
         if (!isCurrentRender(job)) return false;
         const viewport = page.getViewport({ scale: job.scale });
         const { wrapper, pageNum } = job;
@@ -268,6 +269,9 @@ async function drawPdfPage(job) {
         if (detached && targetCanvas && !targetCanvas.isConnected) { targetCanvas.width = 0; targetCanvas.height = 0; }
         releaseRepaint(job);
         if (pageRenderJobs.get(job.pageNum) === job) pageRenderJobs.delete(job.pageNum);
+        if (page && typeof cleanupPdfPageSafely === 'function') {
+            cleanupPdfPageSafely(job.doc, job.pageNum, page, job);
+        }
         if (job.retry && !job.cancelled && state.loadToken === job.loadToken && renderGeneration === job.generation &&
             job.wrapper.isConnected && pageIntersectsRoot(job.wrapper, PDF_PRELOAD_MARGIN)) {
             schedulePageRender(job.pageNum, 150);

@@ -387,7 +387,29 @@
                 canvas.width = Math.max(2, Math.round(r.w * sx * scale)); canvas.height = Math.max(2, Math.round(r.h * sy * scale));
                 const ctx = canvas.getContext('2d'); ctx.fillStyle = 'white'; ctx.fillRect(0, 0, canvas.width, canvas.height);
                 ctx.drawImage(source, (r.x - bounds.left) * sx, (r.y - bounds.top) * sy, r.w * sx, r.h * sy, 0, 0, canvas.width, canvas.height);
-                setImage(canvas.toDataURL('image/png')); cancelCrop();
+                const cropEpoch = epoch, cropTarget = target;
+                cancelCrop();
+                const finishCrop = dataUrl => {
+                    canvas.width = canvas.height = 0;
+                    if (editing() && epoch === cropEpoch && target === cropTarget && dataUrl) setImage(dataUrl);
+                };
+                if (typeof canvas.toBlob === 'function') {
+                    canvas.toBlob(blob => {
+                        if (!blob) {
+                            let fallback = '';
+                            try { fallback = canvas.toDataURL('image/png'); } catch (_) {}
+                            finishCrop(fallback);
+                            return;
+                        }
+                        canvas.width = canvas.height = 0;
+                        const reader = new FileReader();
+                        reader.onload = () => finishCrop(String(reader.result || ''));
+                        reader.onerror = () => status('框选失败，请等待页面显示完成后重试', true);
+                        reader.readAsDataURL(blob);
+                    }, 'image/png');
+                } else {
+                    finishCrop(canvas.toDataURL('image/png'));
+                }
             } catch (_) { cancelCrop(); status('框选失败，请等待页面显示完成后重试', true); }
         });
         overlay.addEventListener('pointercancel', cancelCrop);

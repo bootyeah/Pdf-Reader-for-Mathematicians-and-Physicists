@@ -331,10 +331,24 @@
 
         let out = '';
         try {
-            out = canvas.toDataURL('image/webp', 0.85);
-            if (!out.startsWith('data:image/webp')) out = canvas.toDataURL('image/png');
+            if (typeof canvas.toBlob === 'function') {
+                let blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.85));
+                if (!blob || blob.type !== 'image/webp') {
+                    blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+                }
+                if (blob) {
+                    canvas.width = canvas.height = 0;
+                    out = await blobToDataUrl(blob);
+                }
+            }
+            if (!out) {
+                out = canvas.toDataURL('image/webp', 0.85);
+                if (!out.startsWith('data:image/webp')) out = canvas.toDataURL('image/png');
+            }
         } catch (_) {
-            out = canvas.toDataURL('image/png');
+            if (canvas.width > 0 && canvas.height > 0) {
+                try { out = canvas.toDataURL('image/png'); } catch (__) {}
+            }
         }
         canvas.width = canvas.height = 0;
         return out;

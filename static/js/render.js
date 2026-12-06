@@ -75,8 +75,9 @@
 
         async function extractSourceLinkMarker(pdfDoc, sourceInfo) {
             if (!sourceInfo || !Array.isArray(sourceInfo.rect) || sourceInfo.rect.length < 4) return '';
+            let page = null;
             try {
-                const page = await pdfDoc.getPage(sourceInfo.pageNum);
+                page = await pdfDoc.getPage(sourceInfo.pageNum);
                 const content = await getPdfTextContent(pdfDoc, sourceInfo.pageNum, page);
                 if (!content || !Array.isArray(content.items)) return '';
                 const [rx1, ry1, rx2, ry2] = sourceInfo.rect;
@@ -103,6 +104,10 @@
                 return token.replace(/^[\[(]+|[\]).,:;]+$/g, '').trim();
             } catch (_) {
                 return '';
+            } finally {
+                if (page && typeof window.cleanupPdfPageSafely === 'function') {
+                    window.cleanupPdfPageSafely(pdfDoc, sourceInfo.pageNum, page);
+                }
             }
         }
 
@@ -351,9 +356,10 @@
             if (!pdfDoc || !anchorEl || !anchorEl.isConnected) return;
             const token = ++linkPreviewRenderToken;
             const isStale = () => token !== linkPreviewRenderToken || state.pdfDoc !== pdfDoc || state.loadToken !== loadToken || !anchorEl.isConnected;
+            let details = null;
 
             try {
-                const details = await resolvePdfDestinationDetails(pdfDoc, dest, sourceInfo);
+                details = await resolvePdfDestinationDetails(pdfDoc, dest, sourceInfo);
                 if (!details || isStale()) return;
                 const crop = await computeDestinationCropBox(pdfDoc, details);
                 if (!crop || isStale()) return;
@@ -421,6 +427,10 @@
                 });
             } catch (error) {
                 if (!isStale()) console.warn('PDF 链接悬浮预览失败:', error);
+            } finally {
+                if (details?.page && typeof window.cleanupPdfPageSafely === 'function') {
+                    window.cleanupPdfPageSafely(pdfDoc, details.pageNum, details.page);
+                }
             }
         }
 
@@ -449,6 +459,7 @@
             const loadToken = state.loadToken;
             if (!pdfDoc) return;
             const isStale = () => state.pdfDoc !== pdfDoc || state.loadToken !== loadToken;
+            let details = null;
             try {
                 const pageIndex = await resolvePdfDestinationPage(pdfDoc, dest);
                 if (pageIndex === null) return;
@@ -457,7 +468,7 @@
 
                 recordJumpPosition();
                 scrollPdfPageIntoView(pageNum);
-                const details = await resolvePdfDestinationDetails(pdfDoc, dest, sourceInfo);
+                details = await resolvePdfDestinationDetails(pdfDoc, dest, sourceInfo);
                 if (details && details.isExactY && Number.isFinite(details.vy) && !isStale()) {
                     const pageTop = pdfPageTop(pageNum);
                     const pageHeight = (state.pageDimensions[pageNum - 1]?.height || details.baseViewport.height) * state.scale;
@@ -469,6 +480,10 @@
                 }
             } catch (error) {
                 if (!isStale()) console.warn('PDF 内部跳转失败:', error);
+            } finally {
+                if (details?.page && typeof window.cleanupPdfPageSafely === 'function') {
+                    window.cleanupPdfPageSafely(pdfDoc, details.pageNum, details.page);
+                }
             }
         }
 
