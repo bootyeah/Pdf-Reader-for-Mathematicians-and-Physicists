@@ -11,31 +11,207 @@ function isPageGridTable(value) {
             !/^\d+$/.test(key) ||
             (entry && typeof entry === 'object' && Array.isArray(entry.items)));
 }
-async function readEmbeddedAnnotations(file, loadToken, includeIdentity = false) {
-    if (typeof Worker === 'function') {
+const FP_CACHE_STORAGE_KEY = 'pdf_fp_cache_v1';
+const FP_CACHE_MAX_ENTRIES = 256;
+let _sharedAnnoWorker = null;
+let _sharedAnnoWorkerSeeded = false;
+let _sharedAnnoReqSeq = 0;
+const _sharedAnnoPending = new Map(); // reqId -> { resolve, reject, kind, cancelled, startedAt }
+let _fpCacheMem = null;
+let _fpCacheLoadPromise = null;
+
+function _loadFpCacheDict() {
+    if (_fpCacheMem) return Promise.resolve(_fpCacheMem);
+    if (_fpCacheLoadPromise) return _fpCacheLoadPromise;
+    if (typeof localforage?.getItem !== 'function') {
+        _fpCacheMem = {};
+        return Promise.resolve(_fpCacheMem);
+    }
+    _fpCacheLoadPromise = localforage.getItem(FP_CACHE_STORAGE_KEY).then(raw => {
+        _fpCacheMem = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? { ...raw } : {};
+        return _fpCacheMem;
+    }).catch(() => {
+        _fpCacheMem = {};
+        return _fpCacheMem;
+    });
+    return _fpCacheLoadPromise;
+}
+
+function _persistFpCacheEntry(sig, fp) {
+    if (!sig || !/^[a-f0-9]{32}$/i.test(fp || '')) return;
+    _loadFpCacheDict().then(dict => {
+        const clean = fp.toLowerCase();
+        if (dict[sig] === clean) return;
+        delete dict[sig];
+        dict[sig] = clean;
+        const keys = Object.keys(dict);
+        while (keys.length > FP_CACHE_MAX_ENTRIES) {
+            delete dict[keys.shift()];
+        }
+        if (typeof localforage?.setItem === 'function') {
+            localforage.setItem(FP_CACHE_STORAGE_KEY, { ...dict }).catch(() => {});
+        }
+    });
+}
+
+function _resetSharedAnnotationWorker(reasonError = null) {
+    if (_sharedAnnoWorker) {
+        try { _sharedAnnoWorker.terminate(); } catch (_) {}
+        _sharedAnnoWorker = null;
+    }
+    _sharedAnnoWorkerSeeded = false;
+    if (_sharedAnnoPending.size > 0) {
+        const err = reasonError || new Error('批注 worker 已重置');
+        for (const [id, entry] of [..._sharedAnnoPending.entries()]) {
+            _sharedAnnoPending.delete(id);
+            if (!entry.cancelled) entry.reject(err);
+        }
+    }
+}
+
+function _getSharedAnnotationWorker() {
+    if (_sharedAnnoWorker) return _sharedAnnoWorker;
+    const workerUrl = typeof readerAssetUrl === 'function'
+        ? readerAssetUrl('./js/annotation-worker.js')
+        : './js/annotation-worker.js';
+    const worker = new Worker(workerUrl);
+    worker.onmessage = event => {
+        const data = event.data || {};
+        const entry = _sharedAnnoPending.get(data.reqId);
+        if (!entry) return;
+        _sharedAnnoPending.delete(data.reqId);
+        if (data.cacheEntry?.sig && data.cacheEntry?.fp) {
+            _persistFpCacheEntry(data.cacheEntry.sig, data.cacheEntry.fp);
+        }
+        if (entry.cancelled) return;
+        if (data.error) entry.reject(new Error(data.error));
+        else entry.resolve(data);
+    };
+    worker.onerror = event => {
+        event.preventDefault?.();
+        _resetSharedAnnotationWorker(new Error(event.message || '批注 worker 执行失败'));
+    };
+    worker.onmessageerror = () => {
+        _resetSharedAnnotationWorker(new Error('批注 worker 消息解码失败'));
+    };
+    _sharedAnnoWorker = worker;
+    return worker;
+}
+
+async function runAnnotationWorkerTask(payload, { kind = 'read', onCancelRegister = null } = {}) {
+    if (typeof Worker !== 'function') {
+        throw new Error('当前环境不支持 Web Worker');
+    }
+    // If an old cancelled read job has been occupying the worker for >180ms and no save is active,
+    // recycle the worker so the newly opened PDF never queues behind a stale giant parse.
+    if (kind === 'read' && _sharedAnnoWorker && _sharedAnnoPending.size > 0) {
+        let hasActiveSave = false;
+        let hasStuckCancelledRead = false;
+        const now = performance.now();
+        for (const item of _sharedAnnoPending.values()) {
+            if (item.kind === 'save' && !item.cancelled) hasActiveSave = true;
+            if (item.kind === 'read' && item.cancelled && (now - item.startedAt) > 180) hasStuckCancelledRead = true;
+        }
+        if (!hasActiveSave && hasStuckCancelledRead) {
+            _resetSharedAnnotationWorker();
+        }
+    }
+
+    const cacheDict = await _loadFpCacheDict();
+    const worker = _getSharedAnnotationWorker();
+    if (!_sharedAnnoWorkerSeeded) {
+        _sharedAnnoWorkerSeeded = true;
+        if (Object.keys(cacheDict).length > 0) {
+            try { worker.postMessage({ action: 'seedCache', entries: cacheDict }); } catch (_) {}
+        }
+    }
+
+    return await new Promise((resolve, reject) => {
+        const reqId = ++_sharedAnnoReqSeq;
+        const entry = { resolve, reject, kind, cancelled: false, startedAt: performance.now() };
+        _sharedAnnoPending.set(reqId, entry);
+
+        if (typeof onCancelRegister === 'function') {
+            const cancel = () => {
+                if (!_sharedAnnoPending.has(reqId)) return;
+                entry.cancelled = true;
+                _sharedAnnoPending.delete(reqId);
+                if (state.cancelAnnotationRead === cancel) state.cancelAnnotationRead = null;
+                resolve({});
+            };
+            onCancelRegister(cancel);
+        }
+
         try {
-            return await new Promise((resolve, reject) => {
-                const worker = new Worker(readerAssetUrl('./js/annotation-worker.js'));
-                let settled = false;
-                const finish = (value, error) => {
-                    if (settled) return;
-                    settled = true;
-                    worker.terminate();
-                    if (state.cancelAnnotationRead === cancel) state.cancelAnnotationRead = null;
-                    if (error) reject(error); else resolve(value);
-                };
-                const cancel = () => finish({});
-                state.cancelAnnotationRead = cancel;
-                worker.onmessage = event => {
-                    if (event.data.error) { finish(null, new Error(event.data.error)); return; }
-                    if (event.data.annotationError) console.warn('未读取到内嵌批注:', event.data.annotationError);
-                    finish(includeIdentity ? event.data : event.data.annotations || {});
-                };
-                worker.onerror = event => { event.preventDefault(); finish(null, new Error(event.message)); };
-                worker.onmessageerror = () => finish(null, new Error('批注 worker 消息解码失败'));
-                try { worker.postMessage({ file }); } catch (error) { finish(null, error); }
+            worker.postMessage({ ...payload, reqId });
+        } catch (err) {
+            _sharedAnnoPending.delete(reqId);
+            reject(err);
+        }
+    });
+}
+window.runAnnotationWorkerTask = runAnnotationWorkerTask;
+
+async function readEmbeddedAnnotations(file, loadToken, includeIdentity = false) {
+    // 1. 本地路径极速通道：后端直接读取尾部 xref / Info 与文件指纹缓存，免除百兆文件传输与全量解析
+    if (file?.__localPath) {
+        let cancelled = false;
+        const cancelLocal = () => {
+            cancelled = true;
+            if (state.cancelAnnotationRead === cancelLocal) state.cancelAnnotationRead = null;
+        };
+        state.cancelAnnotationRead = cancelLocal;
+        try {
+            const metaResp = await fetch('/api/pdf-meta?path=' + encodeURIComponent(file.__localPath));
+            if (cancelled || state.loadToken !== loadToken) return {};
+            if (metaResp.ok) {
+                const meta = await metaResp.json();
+                if (meta?.ok && (!includeIdentity || meta.complete)) {
+                    if (meta.annotationError) console.warn('未读取到内嵌批注:', meta.annotationError);
+                    if (state.cancelAnnotationRead === cancelLocal) state.cancelAnnotationRead = null;
+                    return includeIdentity
+                        ? {
+                            annotations: meta.annotations || {},
+                            pageGrids: meta.pageGrids || {},
+                            fingerprint: meta.fingerprint || ''
+                        }
+                        : (meta.annotations || {});
+                }
+            }
+        } catch (_) {
+            if (cancelled || state.loadToken !== loadToken) return {};
+        } finally {
+            if (state.cancelAnnotationRead === cancelLocal) state.cancelAnnotationRead = null;
+        }
+    }
+
+    // 2. 常驻单例 Web Worker（内置尾部扫描与稀疏哈希缓存，仅首次未知文件按需加载 pdf-lib）
+    if (typeof Worker === 'function') {
+        let registeredCancel = null;
+        try {
+            const workerPayload = file?.__streamUrl
+                ? { action: 'read', url: file.__streamUrl, includeIdentity }
+                : { action: 'read', file, includeIdentity };
+            const data = await runAnnotationWorkerTask(workerPayload, {
+                kind: 'read',
+                onCancelRegister: fn => {
+                    registeredCancel = fn;
+                    state.cancelAnnotationRead = fn;
+                }
             });
+            if (state.cancelAnnotationRead === registeredCancel) state.cancelAnnotationRead = null;
+            if (!data || state.loadToken !== loadToken) return {};
+            if (data.annotationError) console.warn('未读取到内嵌批注:', data.annotationError);
+            if (file?.__localPath && data.fingerprint) {
+                fetch('/api/pdf-meta', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ path: file.__localPath, fingerprint: data.fingerprint })
+                }).catch(() => {});
+            }
+            return includeIdentity ? data : (data.annotations || {});
         } catch (error) {
+            if (state.cancelAnnotationRead === registeredCancel) state.cancelAnnotationRead = null;
             if (state.loadToken !== loadToken) return {};
             console.warn('批注 worker 不可用，使用兼容读取:', error);
         }
@@ -46,8 +222,20 @@ async function readEmbeddedAnnotations(file, loadToken, includeIdentity = false)
     if (state.loadToken !== loadToken) return {};
     const doc = await PDFLib.PDFDocument.load(buffer, { ignoreEncryption: true });
     if (state.loadToken !== loadToken) return {};
-    const fingerprint = includeIdentity ? await readerDocumentFingerprint(doc) : '';
     const info = doc.getInfoDict();
+    const fpObj = info.get(PDFLib.PDFName.of('ReaderProFp'));
+    const fingerprint = includeIdentity
+        ? ((fpObj?.value && /^[a-f0-9]{32}$/i.test(fpObj.value))
+            ? fpObj.value.toLowerCase()
+            : await readerDocumentFingerprint(doc))
+        : '';
+    if (file?.__localPath && fingerprint) {
+        fetch('/api/pdf-meta', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: file.__localPath, fingerprint })
+        }).catch(() => {});
+    }
     const obj = info.get(PDFLib.PDFName.of('ReaderProAnnos'));
     let annotations = {};
     try {

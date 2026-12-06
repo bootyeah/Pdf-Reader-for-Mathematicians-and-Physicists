@@ -146,7 +146,7 @@
             scaleMode: currentScaleMode,
             lastPage: currentFile ? currentPage : (previous.lastPage || 1),
             lastFileName: currentFile ? currentFile.name : (previous.lastFileName || ''),
-            lastFileSize: currentFile ? currentFile.size : (previous.lastFileSize || 0),
+            lastFileSize: currentFile ? (currentFile.__byteSize ?? currentFile.size) : (previous.lastFileSize || 0),
             position: currentFile ? (isCollapsed ? lastReadingPosition : capturePosition()) : (previous.position || null)
         };
         try {
@@ -1006,6 +1006,11 @@
                         showError('所选文件不是 PDF：' + (data.name || data.path));
                         return;
                     }
+                    if (typeof window.openLocalStreamFile === 'function') {
+                        const file = await window.openLocalStreamFile(data.path, data.name || data.path.split(/[\\/]/).pop());
+                        await loadFile(file);
+                        return;
+                    }
                     const fileResp = await fetch('/api/read-file?path=' + encodeURIComponent(data.path));
                     if (fileResp.ok) {
                         const blob = await fileResp.blob();
@@ -1110,17 +1115,31 @@
         let task = null;
         let committed = false;
         try {
-            candidateUrl = URL.createObjectURL(file);
             const cmapsAbsoluteUrl = new URL('./lib/cmaps/', window.location.href).href;
             const standardFontsAbsoluteUrl = new URL('./lib/standard_fonts/', window.location.href).href;
 
-            task = loadingTask = pdfjsLib.getDocument({
-                url: candidateUrl,
-                cMapUrl: cmapsAbsoluteUrl,
-                cMapPacked: true,
-                standardFontDataUrl: standardFontsAbsoluteUrl,
-                fontExtraProperties: true
-            });
+            if (file.__streamUrl) {
+                task = loadingTask = pdfjsLib.getDocument({
+                    url: file.__streamUrl,
+                    length: file.__byteSize || undefined,
+                    rangeChunkSize: 65536,
+                    disableAutoFetch: true,
+                    disableStream: true,
+                    cMapUrl: cmapsAbsoluteUrl,
+                    cMapPacked: true,
+                    standardFontDataUrl: standardFontsAbsoluteUrl,
+                    fontExtraProperties: true
+                });
+            } else {
+                candidateUrl = URL.createObjectURL(file);
+                task = loadingTask = pdfjsLib.getDocument({
+                    url: candidateUrl,
+                    cMapUrl: cmapsAbsoluteUrl,
+                    cMapPacked: true,
+                    standardFontDataUrl: standardFontsAbsoluteUrl,
+                    fontExtraProperties: true
+                });
+            }
 
             candidateDoc = await task.promise;
             if (generation !== loadGeneration) return;
@@ -1156,7 +1175,7 @@
             navGroup.style.display = 'flex';
             zoomGroup.style.display = 'flex';
 
-            const sameFile = saved.lastFileName === file.name && saved.lastFileSize === file.size;
+            const sameFile = saved.lastFileName === file.name && saved.lastFileSize === (file.__byteSize ?? file.size);
             const targetPage = (sameFile && Number.isInteger(saved.lastPage) && saved.lastPage >= 1 && saved.lastPage <= numPages)
                 ? saved.lastPage
                 : 1;

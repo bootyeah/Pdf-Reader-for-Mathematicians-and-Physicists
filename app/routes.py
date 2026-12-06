@@ -7,7 +7,15 @@ import re
 import sys
 import tempfile
 import urllib.parse
-from app.services import cloud_sync, formula_service, video_service, online_video_service, bilibili_service, window_service
+from app.services import (
+    cloud_sync,
+    formula_service,
+    video_service,
+    online_video_service,
+    bilibili_service,
+    window_service,
+    pdf_meta_service,
+)
 import api_settings
 
 
@@ -79,7 +87,7 @@ def handle_ai_config(handler):
         handler._json_response(503, {'ok': False, 'error': str(exc)})
 
 
-def handle_read_file(handler):
+def handle_read_file(handler, head=False):
     query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
     file_path = query.get('path', [''])[0]
     if not file_path:
@@ -93,18 +101,155 @@ def handle_read_file(handler):
         handler._json_response(404, {'ok': False, 'error': f'未找到文件: {file_path}'})
         return
     try:
-        file_size = os.path.getsize(file_path)
-        filename = os.path.basename(file_path)
-        handler.send_response(200)
-        handler.send_header('Content-Type', 'application/pdf')
-        handler.send_header('Content-Length', str(file_size))
-        handler.send_header('Content-Disposition', f'inline; filename="{urllib.parse.quote(filename)}"')
-        handler.end_headers()
-        with open(file_path, 'rb') as f:
-            while chunk := f.read(64 * 1024):
-                handler.wfile.write(chunk)
-    except Exception as e:
+        source = open(file_path, 'rb')
+    except OSError as e:
         print("读取文件失败:", e)
+        handler._json_response(404, {'ok': False, 'error': str(e)})
+        return
+
+    with source:
+        st = os.fstat(source.fileno())
+        size = st.st_size
+        etag = f'"{st.st_mtime_ns:x}-{size:x}"'
+        filename = os.path.basename(file_path)
+
+        requested = handler.headers.get('Range')
+        if not requested:
+            validators = [
+                v.strip().removeprefix('W/')
+                for v in (handler.headers.get('If-None-Match') or '').split(',')
+                if v.strip()
+            ]
+            if etag in validators or '*' in validators:
+                handler.send_response(304)
+                handler.send_header('ETag', etag)
+                handler.send_header('Accept-Ranges', 'bytes')
+                handler.send_header('Cache-Control', 'no-cache')
+                handler.end_headers()
+                return
+
+        start, end, status = 0, max(0, size - 1), 200
+        if requested:
+            match = re.fullmatch(r'bytes=(\d*)-(\d*)', requested.strip())
+            valid = bool(match and (match[1] or match[2]) and size > 0)
+            if valid:
+                if match[1]:
+                    start = int(match[1])
+                    end = min(int(match[2]), size - 1) if match[2] else size - 1
+                else:
+                    suffix_len = int(match[2])
+                    valid = suffix_len > 0
+                    start = max(0, size - suffix_len)
+                    end = size - 1
+                valid = valid and (0 <= start <= end < size)
+            if not valid:
+                handler.send_response(416)
+                handler.send_header('Content-Range', f'bytes */{size}')
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+                return
+            status = 206
+
+        content_len = (end - start + 1) if size > 0 else 0
+        handler.send_response(status)
+        handler.send_header('Content-Type', 'application/pdf')
+        handler.send_header('Accept-Ranges', 'bytes')
+        handler.send_header('ETag', etag)
+        handler.send_header('Content-Length', str(content_len))
+        handler.send_header('Content-Disposition', f'inline; filename="{urllib.parse.quote(filename)}"')
+        handler.send_header('Cache-Control', 'no-cache')
+        if status == 206:
+            handler.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+        handler.end_headers()
+        if head or content_len <= 0:
+            return
+        source.seek(start)
+        remaining = content_len
+        try:
+            while remaining > 0:
+                chunk = source.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as e:
+            print("读取文件流异常:", e)
+
+
+def handle_pdf_meta_get(handler):
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+    file_path = query.get('path', [''])[0]
+    if not file_path:
+        handler._json_response(400, {'ok': False, 'error': '未提供文件路径'})
+        return
+    file_path = os.path.normpath(file_path)
+    if os.path.splitext(file_path)[1].lower() != '.pdf':
+        handler._json_response(403, {'ok': False, 'error': '此接口只允许读取 PDF 文件'})
+        return
+    if not os.path.isfile(file_path):
+        handler._json_response(404, {'ok': False, 'error': f'未找到文件: {file_path}'})
+        return
+    try:
+        meta = pdf_meta_service.read_pdf_tail_meta(file_path)
+        handler._json_response(200 if meta.get('ok') else 400, meta)
+    except Exception as e:
+        handler._json_response(500, {'ok': False, 'error': str(e)})
+
+
+def handle_pdf_meta_post(handler):
+    try:
+        content_length = int(handler.headers.get('Content-Length') or 0)
+        if content_length <= 0 or content_length > 65536:
+            handler._json_response(400, {'ok': False, 'error': '请求大小无效'})
+            return
+        payload = json.loads(handler.rfile.read(content_length).decode('utf-8'))
+        file_path = os.path.normpath(str(payload.get('path') or '').strip())
+        fingerprint = str(payload.get('fingerprint') or '').strip()
+        if not file_path or os.path.splitext(file_path)[1].lower() != '.pdf':
+            handler._json_response(400, {'ok': False, 'error': '无效的 PDF 路径'})
+            return
+        saved = pdf_meta_service.remember_local_fingerprint(file_path, fingerprint)
+        handler._json_response(200, {'ok': saved})
+    except Exception as e:
+        handler._json_response(400, {'ok': False, 'error': str(e)})
+
+
+def handle_save_pdf_meta(handler):
+    try:
+        content_length = int(handler.headers.get('Content-Length') or 0)
+        if content_length <= 0:
+            handler._json_response(400, {'ok': False, 'error': '请求体为空'})
+            return
+        payload = json.loads(handler.rfile.read(content_length).decode('utf-8'))
+        if not isinstance(payload, dict):
+            handler._json_response(400, {'ok': False, 'error': '请求格式无效'})
+            return
+        target_path = str(payload.get('path') or '').strip()
+        if not target_path:
+            handler._json_response(400, {'ok': False, 'error': '未指定保存路径'})
+            return
+        target_path = os.path.abspath(os.path.normpath(target_path))
+        if os.path.splitext(target_path)[1].lower() != '.pdf':
+            handler._json_response(403, {'ok': False, 'error': '此接口只允许保存 PDF 文件'})
+            return
+        annotations_str = str(payload.get('annotations') or '{}')
+        page_grids_str = str(payload.get('pageGrids') or '{}')
+        fingerprint = str(payload.get('fingerprint') or '')
+        result = pdf_meta_service.save_pdf_meta_incremental(
+            target_path, annotations_str, page_grids_str, fingerprint
+        )
+        if result.get('ok'):
+            print(f"[本地保存] 增量元数据原位保存成功: {target_path}")
+            handler._json_response(200, {'ok': True, 'incremental': True, 'path': target_path})
+        elif result.get('fallback'):
+            handler._json_response(200, {'ok': False, 'fallback': True, 'reason': result.get('reason', '')})
+        else:
+            handler._json_response(500, {'ok': False, 'error': result.get('error') or '增量保存失败'})
+    except Exception as e:
+        print(f"[本地保存] 增量保存异常: {e}")
+        handler._json_response(500, {'ok': False, 'error': str(e)})
 
 
 def handle_shutdown(handler):
@@ -652,6 +797,7 @@ GET_ROUTES = {
     '/api/bilibili/manifest': handle_bilibili_manifest,
     '/api/bilibili/media': handle_bilibili_media,
     '/api/video': handle_video,
+    '/api/pdf-meta': handle_pdf_meta_get,
     '/api/ai-config': handle_ai_config,
     '/api/windows': window_service.handle_get,
     '/api/shutdown': handle_shutdown,
@@ -670,6 +816,8 @@ POST_ROUTES = {
     '/api/check-folder': handle_check_folder,
     '/api/pick-folder': handle_pick_folder,
     '/api/pick-file': handle_pick_file,
+    '/api/pdf-meta': handle_pdf_meta_post,
+    '/api/save-pdf-meta': handle_save_pdf_meta,
     '/api/windows': window_service.handle_post,
     '/api/shutdown': handle_shutdown,
 }

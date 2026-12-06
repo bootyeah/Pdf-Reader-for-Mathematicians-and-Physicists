@@ -110,6 +110,9 @@ window.addEventListener('message', e => {
 
 async function closeAppAndServer() {
     if (_readerExitRequested || _readerClosingToken) return;
+    if (typeof flushPendingSpaceSave === 'function') {
+        await flushPendingSpaceSave();
+    }
     if (state.isSaving) {
         alert('正在保存，请等保存完成后再关闭。');
         return;
@@ -156,9 +159,59 @@ async function verifyPermission(fileHandle) {
     return false; // 用户点击了拒绝
 }
 
+let _spaceSaveTimer = null;
+let _spaceSaveLoadToken = 0;
+
+function cancelPendingSpaceSave() {
+    if (_spaceSaveTimer !== null) {
+        clearTimeout(_spaceSaveTimer);
+        _spaceSaveTimer = null;
+    }
+}
+window.cancelPendingSpaceSave = cancelPendingSpaceSave;
+
+function scheduleSpaceSave(delayMs = 450) {
+    if (!state.pdfDoc || !state.unsavedChanges) return;
+    // IndexedDB 秒级实时落盘，确保抓手平移期间即便断电/刷新也绝不丢失改动
+    if (state.currentPhysicalPage > 0) {
+        state.annotations.settings ||= {};
+        state.annotations.settings.lastPage = state.currentPhysicalPage;
+    }
+    saveAnnotationsToStorage();
+    if (typeof savePageGridsToStorage === 'function') savePageGridsToStorage();
+
+    cancelPendingSpaceSave();
+    const expectedToken = state.loadToken;
+    _spaceSaveLoadToken = expectedToken;
+    const tick = () => {
+        _spaceSaveTimer = null;
+        if (state.loadToken !== expectedToken || !state.pdfDoc || !state.unsavedChanges) return;
+        // 用户仍在按住鼠标拖拽平移视口时延后物理写盘，避免抢占滚动帧率
+        if (state.handDrag?.isDragging) {
+            _spaceSaveTimer = setTimeout(tick, 220);
+            return;
+        }
+        if (!state.isSaving) {
+            performSave();
+        }
+    };
+    _spaceSaveTimer = setTimeout(tick, delayMs);
+}
+
+async function flushPendingSpaceSave() {
+    if (_spaceSaveTimer === null) return;
+    const expectedToken = _spaceSaveLoadToken;
+    cancelPendingSpaceSave();
+    if (state.loadToken === expectedToken && state.pdfDoc && state.unsavedChanges && !state.isSaving) {
+        await performSave();
+    }
+}
+window.flushPendingSpaceSave = flushPendingSpaceSave;
+
 // 🛡️ 保存重入闸门：大文件编码 + 写盘需要数秒，期间保存按钮 / Ctrl+S / 空格 都可能再次触发，
 //    两个保存并发会对同一份 PDF 做两次「截断 + 写入」，足以写坏你唯一的那份文件。
 async function performSave() {
+    cancelPendingSpaceSave();
     if (state.isSaving || !state.pdfDoc) return;
     state.isSaving = true;
     els.saveStatusBtn.disabled = true;
@@ -194,38 +247,25 @@ async function performSave() {
 }
 
 async function encodeSavedPdfBytes(context, isCurrent = () => true) {
-    if (typeof Worker === 'function') {
+    if (typeof Worker === 'function' && typeof window.runAnnotationWorkerTask === 'function') {
         try {
-            return await new Promise((resolve, reject) => {
-                const workerUrl = typeof readerAssetUrl === 'function'
-                    ? readerAssetUrl('./js/annotation-worker.js')
-                    : './js/annotation-worker.js';
-                const worker = new Worker(workerUrl);
-                let settled = false;
-                const finish = (bytes, error) => {
-                    if (settled) return;
-                    settled = true;
-                    worker.terminate();
-                    if (error) reject(error); else resolve(bytes);
-                };
-                worker.onmessage = event => {
-                    if (event.data?.error) { finish(null, new Error(event.data.error)); return; }
-                    finish(event.data?.pdfBytes || null, null);
-                };
-                worker.onerror = event => { event.preventDefault(); finish(null, new Error(event.message || '保存 worker 执行失败')); };
-                worker.onmessageerror = () => finish(null, new Error('保存 worker 消息解码失败'));
-                try {
-                    worker.postMessage({
-                        action: 'save',
-                        file: context.rawFile,
-                        fingerprint: context.fingerprint,
-                        annotations: context.annotations,
-                        pageGrids: context.pageGrids
-                    });
-                } catch (err) {
-                    finish(null, err);
+            const payload = context.rawFile?.__streamUrl
+                ? {
+                    action: 'save',
+                    url: context.rawFile.__streamUrl,
+                    fingerprint: context.fingerprint,
+                    annotations: context.annotations,
+                    pageGrids: context.pageGrids
                 }
-            });
+                : {
+                    action: 'save',
+                    file: context.rawFile,
+                    fingerprint: context.fingerprint,
+                    annotations: context.annotations,
+                    pageGrids: context.pageGrids
+                };
+            const data = await window.runAnnotationWorkerTask(payload, { kind: 'save' });
+            return data?.pdfBytes || null;
         } catch (workerErr) {
             if (!isCurrent()) return null;
             console.warn('保存 worker 不可用，回退至主线程编码:', workerErr);
@@ -238,9 +278,11 @@ async function encodeSavedPdfBytes(context, isCurrent = () => true) {
     if (!isCurrent()) return null;
     const pdfDoc = await PDFDocument.load(data, { ignoreEncryption: true });
     if (!isCurrent()) return null;
-    if (!pdfDoc.context.trailerInfo.ID && /^[a-f0-9]{32}$/i.test(context.fingerprint)) {
+    const cleanFp = String(context.fingerprint || '').trim().toLowerCase();
+    const hasValidFp = /^[a-f0-9]{32}$/.test(cleanFp);
+    if (!pdfDoc.context.trailerInfo.ID && hasValidFp) {
         pdfDoc.context.trailerInfo.ID = pdfDoc.context.obj([
-            PDFHexString.of(context.fingerprint), PDFHexString.of(context.fingerprint)
+            PDFHexString.of(cleanFp), PDFHexString.of(cleanFp)
         ]);
     }
     const encodeHex = (str) => {
@@ -258,12 +300,15 @@ async function encodeSavedPdfBytes(context, isCurrent = () => true) {
     } else {
         infoDict.delete(PDFName.of('ReaderProGrids'));
     }
+    if (hasValidFp) {
+        infoDict.set(PDFName.of('ReaderProFp'), PDFHexString.of(cleanFp));
+    }
     return await pdfDoc.save();
 }
 
 async function performSaveInner(context) {
     const isCurrent = () => state.loadToken === context.loadToken;
-    if (!context.rawFile) return;
+    if (!context.rawFile && !context.localPath) return;
 
     // 此时用户的“点击”或“Ctrl+S”动作是绝对新鲜的，绝不会触发超时拦截。
     if (context.fileHandle) {
@@ -285,27 +330,12 @@ async function performSaveInner(context) {
     els.saveIcon.className = "ph ph-spinner animate-spin text-xl"; 
 
     try {
-        // 优先交由独立 Web Worker 完成大体积 PDF 加载与字节序列化，彻底避免按 Space 或 Ctrl+S 冻结主线程
-        const pdfBytes = await encodeSavedPdfBytes(context, isCurrent);
-        if (!pdfBytes || !isCurrent()) return;
-        const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-
         // 原位保存目标 = 当前窗口这份文档自己的磁盘路径（唯一真源，绝不跨文档复用）
         const localPath = context.localPath;
 
-        async function writeHandle(handle) {
-            const writable = await handle.createWritable();
-            try {
-                await writable.write(blob);
-                await writable.close();
-            } catch (error) {
-                try { await writable.abort(); } catch (_) {}
-                throw error;
-            }
-        }
-        function saved(handle = context.fileHandle) {
+        function commitSavedState(nextRawFile, handle = context.fileHandle) {
             if (!isCurrent()) return;
-            state.rawFile = new File([blob], context.fileName, { type: 'application/pdf' });
+            if (nextRawFile) state.rawFile = nextRawFile;
             state.fileHandle = handle;
             state.annotationBase = context.annotations;
             state.pageGridBase = context.pageGrids || '{}';
@@ -318,11 +348,73 @@ async function performSaveInner(context) {
             updateDocMeta();
         }
 
+        // 🚀 极速通道：本地路径保存优先走后端 O(1) 增量修订（零前端全书重编码、零百兆上传、零常驻内存副本）
+        if (!context.fileHandle && localPath) {
+            let needFullFallback = false;
+            try {
+                const fastResp = await fetch('/api/save-pdf-meta', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        path: localPath,
+                        fingerprint: context.fingerprint,
+                        annotations: context.annotations,
+                        pageGrids: context.pageGrids
+                    })
+                });
+                if (fastResp.status === 404 || fastResp.status === 501) {
+                    needFullFallback = true;
+                } else {
+                    const fastResult = await fastResp.json();
+                    if (fastResp.ok && fastResult.ok) {
+                        const refreshedFile = typeof window.createLocalStreamFile === 'function'
+                            ? window.createLocalStreamFile(localPath, context.fileName, fastResult.bytes || context.rawFile?.__byteSize || 0)
+                            : context.rawFile;
+                        commitSavedState(refreshedFile, null);
+                        return;
+                    }
+                    if (fastResult?.fallback) {
+                        needFullFallback = true;
+                    } else {
+                        throw new Error(fastResult?.error || `HTTP ${fastResp.status}`);
+                    }
+                }
+            } catch (fastErr) {
+                if (!needFullFallback) {
+                    console.error("原位保存失败:", fastErr);
+                    if (isCurrent()) alert("原位保存失败：" + fastErr.message + "\n请确保通过 start.bat 启动了本地服务。");
+                    return;
+                }
+            }
+        }
+
+        // 通用通道：交由常驻 Web Worker 完成 PDF 序列化（用于文件句柄模式、下载副本或加密 PDF 回退）
+        const pdfBytes = await encodeSavedPdfBytes(context, isCurrent);
+        if (!pdfBytes || !isCurrent()) return;
+        const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+
+        async function writeHandle(handle) {
+            const writable = await handle.createWritable();
+            try {
+                await writable.write(blob);
+                await writable.close();
+            } catch (error) {
+                try { await writable.abort(); } catch (_) {}
+                throw error;
+            }
+        }
+        function saved(handle = context.fileHandle) {
+            const nextFile = (localPath && !handle && typeof window.createLocalStreamFile === 'function')
+                ? window.createLocalStreamFile(localPath, context.fileName, blob.size)
+                : new File([blob], context.fileName, { type: 'application/pdf' });
+            commitSavedState(nextFile, handle);
+        }
+
         if (context.fileHandle) {
             await writeHandle(context.fileHandle);
             saved();
         } else if (localPath) {
-            // 🚀 后台引擎本地文件原位覆盖保存！
+            // 兜底：当加密/异构 PDF 不适用尾部增量修订时，回退至全量原子替换
             try {
                 const saveUrl = '/api/save-file?path=' + encodeURIComponent(localPath);
                 const saveResp = await fetch(saveUrl, {
@@ -667,9 +759,9 @@ window.addEventListener('keydown', (e) => {
             state.handDrag.isSpaceDown = true;
             els.container.style.cursor = 'grab'; // 变成抓手图标
 
-            // 仅在开启空格保存且有未保存修改时保存；抓手始终可用。
+            // 仅在开启空格保存且有未保存修改时保存（IndexedDB 实时秒存，物理 PDF 写盘防抖解耦）；抓手始终零延迟可用。
             if (spaceSaveToggle?.getAttribute('aria-pressed') !== 'false' && state.unsavedChanges) {
-                performSave();
+                scheduleSpaceSave();
             }
         }
     }

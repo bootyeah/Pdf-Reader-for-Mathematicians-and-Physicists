@@ -377,13 +377,17 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
     def do_HEAD(self):
         if not self._allow_local_api():
             return
-        if urllib.parse.urlsplit(self.path).path == '/api/video':
+        head_path = urllib.parse.urlsplit(self.path).path
+        if head_path == '/api/video':
             video_service.serve(self, head=True)
             return
-        if urllib.parse.urlsplit(self.path).path == '/api/bilibili/media':
+        if head_path == '/api/read-file':
+            routes.handle_read_file(self, head=True)
+            return
+        if head_path == '/api/bilibili/media':
             routes.handle_bilibili_media(self)
             return
-        if urllib.parse.urlsplit(self.path).path == '/api/bilibili/manifest':
+        if head_path == '/api/bilibili/manifest':
             routes.handle_bilibili_manifest(self)
             return
         super().do_HEAD()

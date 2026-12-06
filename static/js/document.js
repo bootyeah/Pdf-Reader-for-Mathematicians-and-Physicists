@@ -72,11 +72,9 @@
                 } catch (e) {}
                 (async () => {
                     try {
-                        const resp = await fetch('/api/read-file?path=' + encodeURIComponent(openPath));
-                        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                        const blob = await resp.blob();
                         const name = openPath.split(/[\\/]/).pop() || 'document.pdf';
-                        await processSelectedFile(new File([blob], name, { type: 'application/pdf' }), null, false, openPath);
+                        const file = await openLocalStreamFile(openPath, name);
+                        await processSelectedFile(file, null, false, openPath);
                     } catch (err) {
                         console.error("按路径打开教材失败:", err);
                         alert(`未能打开教材：${err.message}\n请确认已通过 start.bat 启动本地服务。`);
@@ -481,10 +479,60 @@
         function getPendingDraftKey(file = state.rawFile, localPath = state.localFilePath) {
             if (localPath) return `pdf_annos_pending_path_${localPath}`;
             const name = file?.name || state.fileName || '';
-            const size = Number(file?.size ?? state.rawFile?.size ?? 0);
+            const size = Number(file?.__byteSize ?? file?.size ?? state.rawFile?.__byteSize ?? state.rawFile?.size ?? 0);
             if (!name) return '';
             return `pdf_annos_pending_file_${name}::${Number.isFinite(size) ? size : 0}`;
         }
+
+        function createLocalStreamFile(localPath, fileName, byteSize = 0, etag = '') {
+            const safeName = fileName || String(localPath || '').split(/[\\/]/).pop() || 'document.pdf';
+            const streamUrl = '/api/read-file?path=' + encodeURIComponent(localPath)
+                + (etag ? '&_v=' + encodeURIComponent(etag) : '&_t=' + Date.now());
+            const file = new File([], safeName, { type: 'application/pdf' });
+            Object.defineProperties(file, {
+                __localPath: { value: localPath, configurable: true },
+                __streamUrl: { value: streamUrl, configurable: true },
+                __byteSize: { value: Number(byteSize) || 0, configurable: true },
+                arrayBuffer: {
+                    value: async function () {
+                        const resp = await fetch(streamUrl);
+                        if (!resp.ok) throw new Error(`读取文件失败 (HTTP ${resp.status})`);
+                        return await resp.arrayBuffer();
+                    },
+                    configurable: true
+                }
+            });
+            return file;
+        }
+        window.createLocalStreamFile = createLocalStreamFile;
+
+        async function openLocalStreamFile(localPath, fallbackName = '') {
+            const safeName = fallbackName || String(localPath || '').split(/[\\/]/).pop() || 'document.pdf';
+            const readUrl = '/api/read-file?path=' + encodeURIComponent(localPath);
+            let headResp = null;
+            try {
+                headResp = await fetch(readUrl, { method: 'HEAD' });
+            } catch (_) {
+                headResp = null;
+            }
+            if (headResp && headResp.status !== 405 && headResp.status !== 501) {
+                if (!headResp.ok) {
+                    throw new Error(`读取文件失败 (HTTP ${headResp.status})`);
+                }
+                if ((headResp.headers.get('Accept-Ranges') || '').toLowerCase() === 'bytes') {
+                    const byteSize = Number(headResp.headers.get('Content-Length')) || 0;
+                    const etag = headResp.headers.get('ETag') || '';
+                    return createLocalStreamFile(localPath, safeName, byteSize, etag);
+                }
+            }
+            const fileResp = await fetch(readUrl);
+            if (!fileResp.ok) {
+                throw new Error(`读取文件失败 (HTTP ${fileResp.status})`);
+            }
+            const blob = await fileResp.blob();
+            return new File([blob], safeName, { type: 'application/pdf' });
+        }
+        window.openLocalStreamFile = openLocalStreamFile;
         const annotationStorageWrites = new Map();
         const pageGridStorageWrites = new Map();
         function enqueueStorageWrite(storeMap, key, snapshot, errLabel) {
@@ -833,6 +881,10 @@
                     return;
                 }
 
+                if (typeof window.flushPendingSpaceSave === 'function') {
+                    await window.flushPendingSpaceSave();
+                }
+
                 // 🛡️ 换文档前的未保存提醒：批注只落在本地缓存里，没有写进 PDF 就先问一句
                 if (state.unsavedChanges) {
                     const proceed = confirm(
@@ -843,12 +895,7 @@
                     if (!proceed) return;
                 }
 
-                const fileResp = await fetch('/api/read-file?path=' + encodeURIComponent(data.path));
-                if (!fileResp.ok) {
-                    throw new Error(`读取文件失败 (HTTP ${fileResp.status})`);
-                }
-                const blob = await fileResp.blob();
-                const file = new File([blob], selectedName, { type: 'application/pdf' });
+                const file = await openLocalStreamFile(data.path, selectedName);
 
                 // 带上磁盘真实路径，由 processSelectedFile 把它绑定为原位静默保存目标
                 // await：PDF 真正加载完之前保持 quickFolderBusy，杜绝并发加载串味
@@ -1119,6 +1166,7 @@
             if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name || '')) { alert('请选择 PDF 文件'); return; }
 
             // 换文档前完成旧笔记与思维导图内联编辑，并终止与旧文本块关联的识别/手机连接。
+            if (typeof window.cancelPendingSpaceSave === 'function') window.cancelPendingSpaceSave();
             if (!els.noteModal.classList.contains('hidden') && typeof commitNoteEdit === 'function') commitNoteEdit();
             window.MindMap?.commitActiveEdit?.();
             if (state.resizingText) finishTextResize();
@@ -1193,25 +1241,43 @@
             
             try {
                 // 1. 回收旧虫洞
-                if (state.blobUrl) URL.revokeObjectURL(state.blobUrl);
+                if (state.blobUrl) {
+                    URL.revokeObjectURL(state.blobUrl);
+                    state.blobUrl = null;
+                }
                 
                 // 【新增】物理清零容器的滚动状态，清除上一个文件留下的“残影”
                 els.container.scrollTop = 0;
                 
-                // 2. 🚀 开启新虫洞：生成极轻量级的 Blob 虚拟指针 (O(1) 耗时，直接跳过 GB 级内存复制)
-                state.blobUrl = URL.createObjectURL(file);
-                                
                 const cmapsAbsoluteUrl = new URL('./lib/cmaps/', window.location.href).href;
                 const standardFontsAbsoluteUrl = new URL('./lib/standard_fonts/', window.location.href).href;
 
-                // Blob URL 保持现有本地文件入口；此路径不等同于 HTTP Range 加载。
-                const loadingTask = pdfjsLib.getDocument({
-                    url: state.blobUrl, 
-                    cMapUrl: cmapsAbsoluteUrl,                
-                    cMapPacked: true,
-                    standardFontDataUrl: standardFontsAbsoluteUrl, 
-                    fontExtraProperties: true
-                });
+                // 2. 🚀 本地路径直连 HTTP Range 分片流（64 KiB 按需拉取，零整书内存拷贝）；
+                //    普通 File / Blob 对象继续走 O(1) Blob URL 虚拟指针通道。
+                let docParams;
+                if (file.__streamUrl) {
+                    docParams = {
+                        url: file.__streamUrl,
+                        length: file.__byteSize || undefined,
+                        rangeChunkSize: 65536,
+                        disableAutoFetch: true,
+                        disableStream: true,
+                        cMapUrl: cmapsAbsoluteUrl,
+                        cMapPacked: true,
+                        standardFontDataUrl: standardFontsAbsoluteUrl,
+                        fontExtraProperties: true
+                    };
+                } else {
+                    state.blobUrl = URL.createObjectURL(file);
+                    docParams = {
+                        url: state.blobUrl,
+                        cMapUrl: cmapsAbsoluteUrl,
+                        cMapPacked: true,
+                        standardFontDataUrl: standardFontsAbsoluteUrl,
+                        fontExtraProperties: true
+                    };
+                }
+                const loadingTask = pdfjsLib.getDocument(docParams);
                 state.loadingTask = loadingTask;
                 const pdfDoc = await loadingTask.promise;
 
