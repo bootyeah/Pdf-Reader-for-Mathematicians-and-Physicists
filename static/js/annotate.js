@@ -1,14 +1,30 @@
-        let isWheelZooming = false;
+        let wheelZoomRafId = 0;
+        let pendingWheelZoomDelta = 0;
+
+        function flushPendingWheelZoom() {
+            if (wheelZoomRafId) {
+                cancelAnimationFrame(wheelZoomRafId);
+                wheelZoomRafId = 0;
+            }
+            if (!pendingWheelZoomDelta) return;
+            const delta = pendingWheelZoomDelta;
+            pendingWheelZoomDelta = 0;
+            changeZoom(delta);
+        }
+        window.flushPendingWheelZoom = flushPendingWheelZoom;
 
         // 仅在主阅读容器上挂载非被动滚轮拦截，彻底释放侧栏、导图、对话等全站面板的合成器原生丝滑滚动
         (els.container || window).addEventListener('wheel', (e) => {
             if (e.ctrlKey) { 
                 e.preventDefault(); 
-                if (!isWheelZooming) {
-                    isWheelZooming = true;
-                    requestAnimationFrame(() => {
-                        changeZoom(e.deltaY > 0 ? -0.1 : 0.1); 
-                        isWheelZooming = false;
+                if (!e.deltaY) return;
+                pendingWheelZoomDelta += (e.deltaY > 0 ? -0.1 : 0.1);
+                if (!wheelZoomRafId) {
+                    wheelZoomRafId = requestAnimationFrame(() => {
+                        wheelZoomRafId = 0;
+                        const delta = pendingWheelZoomDelta;
+                        pendingWheelZoomDelta = 0;
+                        if (delta) changeZoom(delta);
                     });
                 }
             } else if (e.deltaX !== 0 && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
@@ -935,6 +951,8 @@
                     if (state.handDrag) {
                         state.handDrag.isSpaceDown = false;
                         state.handDrag.isDragging = false;
+                        els.container?.classList.remove('pdf-hand-dragging');
+                        window.resumePdfWorkAfterHandDrag?.();
                     }
                     if (els.container) {
                         els.container.style.cursor = '';
@@ -973,6 +991,8 @@
                 if (state.handDrag) {
                     state.handDrag.isSpaceDown = false;
                     state.handDrag.isDragging = false;
+                    els.container?.classList.remove('pdf-hand-dragging');
+                    window.resumePdfWorkAfterHandDrag?.();
                 }
                 if (els.container) {
                     els.container.style.cursor = '';
@@ -1176,6 +1196,81 @@
             saveAnnotationsToStorage();
         });
 
+        const ZOOM_END_SETTLE_MS = 260;
+        let deferredAnnoSettleFrame = 0;
+        let deferredAnnoSettleGen = 0;
+
+        function cancelDeferredAnnoSettle() {
+            deferredAnnoSettleGen++;
+            if (deferredAnnoSettleFrame) {
+                cancelAnimationFrame(deferredAnnoSettleFrame);
+                deferredAnnoSettleFrame = 0;
+            }
+        }
+
+        function finishZoomSettle(zoomLoadToken) {
+            if (state.loadToken !== zoomLoadToken || !state.isZooming) return;
+            if (typeof isHandDragBusy === 'function' && isHandDragBusy()) {
+                // 空格抓手平移期间延后收尾与批量重排，避免打断拖拽；同时保留短轮询兜底外部改写状态
+                clearTimeout(state.zoomEndTimer);
+                state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), 120);
+                return;
+            }
+            // 先读几何、再回收离屏页，最后才解除 .pdf-zooming，避免对即将卸载的离屏文本层做无意义样式重算
+            const settleMetrics = {
+                scrollTop: els.container.scrollTop,
+                offsetTop: els.pagesContainer.offsetTop,
+                clientHeight: els.container.clientHeight
+            };
+            state.isZooming = false;
+            refreshPdfRenderWindow(true, settleMetrics);
+            if (typeof exitPdfZoomVisualState === 'function') exitPdfZoomVisualState(settleMetrics);
+
+            // 优先同步重建当前视口页及跨页箭头页的批注；离屏页按每帧 1 页错峰重建，避免长任务掉帧
+            const viewTop = settleMetrics.scrollTop - settleMetrics.offsetTop;
+            const viewBottom = viewTop + settleMetrics.clientHeight;
+            const offscreenPages = [];
+            for (const pageNum of annotationPages) {
+                const dim = state.pageDimensions[pageNum - 1];
+                const top = dim ? pdfPageTop(pageNum) : 0;
+                const height = dim ? dim.height * state.scale : 0;
+                const visible = dim && (top + height > viewTop && top < viewBottom);
+                if (visible || crossPageArrows.has(pageNum)) {
+                    renderAnnotations(pageNum);
+                } else {
+                    offscreenPages.push(pageNum);
+                }
+            }
+            cancelDeferredAnnoSettle();
+            if (offscreenPages.length > 0) {
+                const settleGen = deferredAnnoSettleGen;
+                const step = () => {
+                    deferredAnnoSettleFrame = 0;
+                    if (settleGen !== deferredAnnoSettleGen || state.loadToken !== zoomLoadToken || state.isZooming) return;
+                    if (typeof isHandDragBusy === 'function' && isHandDragBusy()) {
+                        deferredAnnoSettleFrame = requestAnimationFrame(step);
+                        return;
+                    }
+                    const nextPage = offscreenPages.shift();
+                    if (nextPage !== undefined && annotationPages.has(nextPage) && pageWrappers.has(nextPage)) {
+                        renderAnnotations(nextPage);
+                    }
+                    if (offscreenPages.length > 0) {
+                        deferredAnnoSettleFrame = requestAnimationFrame(step);
+                    }
+                };
+                deferredAnnoSettleFrame = requestAnimationFrame(step);
+            }
+        }
+
+        function settleZoomNowIfReady() {
+            if (!state.isZooming) return;
+            clearTimeout(state.zoomEndTimer);
+            const zoomLoadToken = state.loadToken;
+            state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), 16);
+        }
+        window.settleZoomNowIfReady = settleZoomNowIfReady;
+
         function updateZoom(newScale) {
             if (!state.pdfDoc || state.pageDimensions.length === 0) return;
             if (newScale > 5.0) newScale = 5.0; 
@@ -1186,53 +1281,60 @@
                 document.getElementById('save-note-btn').click();
             }
 
-            state.isZooming = true;
-            clearTimeout(state.zoomEndTimer);
-            const zoomLoadToken = state.loadToken;
-            state.zoomEndTimer = setTimeout(() => {
-                if (state.loadToken !== zoomLoadToken) return;
-                state.isZooming = false;
-                refreshPdfRenderWindow(true);
-                for (const pageNum of annotationPages) renderAnnotations(pageNum);
-            }, 300);
-            beginPdfZoom();
+            cancelDeferredAnnoSettle();
 
+            // 1. 写入任何 DOM 之前一次性读取布局指标，消除缩放帧内强制同步回流
             const container = els.container;
             const viewportHeight = container.clientHeight;
-            
-            const centerY = container.scrollTop + (viewportHeight / 2);
-            const offset = centerY - els.pagesContainer.offsetTop;
+            const prevScrollTop = container.scrollTop;
+            const pagesOffsetTop = els.pagesContainer.offsetTop;
+            const pagesClientWidth = els.pagesContainer.clientWidth;
+
+            const centerY = prevScrollTop + (viewportHeight / 2);
+            const offset = centerY - pagesOffsetTop;
             const centerPageNum = pdfPageAtOffset(offset);
             const pageTopY = pdfPageTop(centerPageNum);
             const currentPageHeight = state.pageDimensions[centerPageNum - 1].height * state.scale + PDF_PAGE_GAP;
             const centerRatioY = (offset - pageTopY) / currentPageHeight;
+
+            state.isZooming = true;
+            if (typeof enterPdfZoomVisualState === 'function') enterPdfZoomVisualState();
+            clearTimeout(state.zoomEndTimer);
+            const zoomLoadToken = state.loadToken;
+            state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), ZOOM_END_SETTLE_MS);
+            beginPdfZoom();
 
             state.scale = newScale;
             els.zoomLevel.textContent = Math.round(state.scale * 100) + '%';
             if (typeof updateSliderUI === 'function') updateSliderUI(state.scale);
 
             // 只更新 DOM 骨架尺寸（下方 refreshPdfRenderWindow 会统一刷新跨页箭头）
-            generatePageSkeletons(false, true);
+            generatePageSkeletons(false, true, pagesClientWidth);
             lastHudScrollTop = -1;
             lastHudViewportHeight = -1;
             
             // 2. 缩放后：利用缩放后的新尺寸，将屏幕正中央完美还原
+            let nextScrollTop = prevScrollTop;
             if (state.pageDimensions.length > 0) {
                 const newTargetPageTopY = pdfPageTop(centerPageNum);
                 const newCurrentPageHeight = state.pageDimensions[centerPageNum - 1].height * state.scale + PDF_PAGE_GAP;
                 const newCenterY = newTargetPageTopY + (newCurrentPageHeight * centerRatioY);
+                nextScrollTop = pagesOffsetTop + newCenterY - viewportHeight / 2;
                 
                 // 瞬间物理死锁还原滚动条！
-                container.scrollTop = els.pagesContainer.offsetTop + newCenterY - viewportHeight / 2;
+                container.scrollTop = nextScrollTop;
+                if (state.handDrag?.isDragging) {
+                    state.handDrag.scrollTop += (container.scrollTop - prevScrollTop);
+                }
             }
 
-            // 仅挂载新视口附近的页面，已有批注在手势期间整体变换。
-            refreshPdfRenderWindow(true);
+            // 缩放手势期间仅挂载紧邻视口的页面、暂不回收，已有批注在手势期间整体变换。
+            refreshPdfRenderWindow(false, { scrollTop: container.scrollTop, offsetTop: pagesOffsetTop, clientHeight: viewportHeight });
 
             scheduleZoomRefresh();
         }
 
-        function changeZoom(delta) { updateZoom(state.scale + delta); }
+        function changeZoom(delta) { updateZoom(Math.round((state.scale + delta) * 1000) / 1000); }
 
         let toolbarTransitionTimer = 0;
         let lastPageHudToolbarHeight = -1;

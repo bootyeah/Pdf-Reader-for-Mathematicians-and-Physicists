@@ -833,6 +833,10 @@
                 ? window.renderPrecisionTextLayer(page, textContent, textLayer, viewport)
                 : pdfjsLib.renderTextLayer({ textContentSource: textContent, container: textLayer, viewport, textDivs: [] });
             await task.promise;
+            if (state.pdfDoc === doc && state.loadToken === loadToken && typeof window.renderPrecisionTextLayer === 'function') {
+                const textVer = typeof window.getPdfPageTextVersion === 'function' ? window.getPdfPageTextVersion(pageNum) : 0;
+                textLayer._precisionKey = `${loadToken}:${pageNum}:${textVer}`;
+            }
             return true;
         } finally {
             if (page && typeof window.cleanupPdfPageSafely === 'function') {
@@ -964,6 +968,7 @@
 
             if (!state.pageGrids) state.pageGrids = {};
             state.pageGrids[pageNum] = { v: 1, items };
+            state.pageGridsDirty = true;
             updateSaveStatus(true);
             if (typeof savePageGridsToStorage === 'function') savePageGridsToStorage();
             await refreshPageTextLayer(pageNum);
@@ -986,6 +991,7 @@
         pageNum = Number(pageNum) || Number(state.currentPhysicalPage) || 1;
         if (!hasGrid(pageNum)) return false;
         delete state.pageGrids[pageNum];
+        state.pageGridsDirty = true;
         const cleanLive = JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations);
         const cleanLiveGrids = JSON.stringify(typeof serializePageGridsClean === 'function' ? serializePageGridsClean(state.pageGrids) : (state.pageGrids || {}));
         updateSaveStatus(cleanLive !== state.annotationBase || cleanLiveGrids !== (state.pageGridBase || '{}'));

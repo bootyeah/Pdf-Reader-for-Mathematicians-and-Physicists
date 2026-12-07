@@ -245,8 +245,7 @@
         }
         const { pageWidth, pageHeight, pageX, pageY } = viewport.rawDims;
         const baseTransform = [1, 0, 0, -1, -pageX, pageY + pageHeight];
-        const scale = viewport.scale;
-        const measureScale = scale * (window.devicePixelRatio || 1);
+        const MEASURE_PX = 100;
         const styles = textContent.styles || {};
         const items = textContent.items || [];
         const frag = document.createDocumentFragment();
@@ -423,7 +422,7 @@
                 segments = [{ str: item.str, left: baseLeft, width: itemAdvance }];
             }
 
-            const ctxFont = `${meta.css.cssPrefix}${effectiveFontHeight * measureScale}px ${meta.css.family}`;
+            const ctxFont = `${meta.css.cssPrefix}${MEASURE_PX}px ${meta.css.family}`;
             for (let s = 0; s < segments.length; s++) {
                 const seg = segments[s];
                 const span = document.createElement('span');
@@ -442,7 +441,7 @@
                 if (seg.width > 0) {
                     const measured = measureWidth(ctxFont, seg.str);
                     if (measured > 0) {
-                        const sx = (seg.width * measureScale) / measured;
+                        const sx = (seg.width * MEASURE_PX) / (measured * effectiveFontHeight);
                         if (Number.isFinite(sx) && sx > 0.05 && sx < 20) {
                             transformStr = `scaleX(${sx.toFixed(4)})`;
                         }

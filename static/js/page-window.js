@@ -219,16 +219,25 @@ function layoutPdfPage(pageNum, wrapper) {
     const canvas = wrapper.querySelector('canvas');
     setPdfStyle(canvas, 'width', width + 'px');
     setPdfStyle(canvas, 'height', height + 'px');
-    for (const name of ['text', 'link']) {
-        const layer = wrapper.querySelector(`#${name}-layer-${pageNum}`);
-        if (layer._pdfScale) setPdfStyle(layer, 'transform', `scale(${state.scale / layer._pdfScale})`);
+    const hideHiddenTextLayer = Boolean(els.container?.classList.contains('pdf-zooming'));
+    const textLayer = wrapper.querySelector(`#text-layer-${pageNum}`);
+    if (textLayer && textLayer._pdfScale && (!hideHiddenTextLayer || textLayer.classList.contains('has-selection'))) {
+        const ratio = state.scale / textLayer._pdfScale;
+        setPdfStyle(textLayer, 'transform', ratio === 1 ? '' : `scale(${ratio})`);
+    }
+    const linkLayer = wrapper.querySelector(`#link-layer-${pageNum}`);
+    if (linkLayer && linkLayer._pdfScale && linkLayer._linkCount !== 0) {
+        const ratio = state.scale / linkLayer._pdfScale;
+        setPdfStyle(linkLayer, 'transform', ratio === 1 ? '' : `scale(${ratio})`);
     }
     scaleAnnotationLayer(pageNum);
     window.SidecarHandwriting?.onPageLayout?.(pageNum, wrapper);
 }
-function layoutPdfWindow(skipDetachedArrows = false) {
+function layoutPdfWindow(skipDetachedArrows = false, knownWindowWidth = null) {
     if (!state.pdfDoc) return;
-    pdfWindowWidth = els.pagesContainer.clientWidth;
+    pdfWindowWidth = (typeof knownWindowWidth === 'number' && knownWindowWidth > 0)
+        ? knownWindowWidth
+        : els.pagesContainer.clientWidth;
     lastPdfWindowScale = state.scale;
     lastPdfScrollTop = -1;
     lastPdfViewportHeight = -1;
@@ -338,6 +347,7 @@ function detachPdfPage(pageNum, allowCache = true) {
     observer.unobserve(wrapper);
     for (const node of wrapper.querySelectorAll('.text-annotation')) globalTextResizeObserver.unobserve(node);
     wrapper.querySelector('#search-highlight-layer')?.remove();
+    wrapper.querySelector('.textLayer.text-layer-deferred')?.classList.remove('text-layer-deferred');
     for (const node of wrapper.querySelectorAll('.fallback-highlight')) {
         node.style.backgroundColor = '';
         node.classList.remove('fallback-highlight');
@@ -352,6 +362,7 @@ function detachPdfPage(pageNum, allowCache = true) {
         cachedPdfBytes += bytes;
         while (cachedPdfBytes > PDF_CACHE_BYTES || cachedPdfPages.size > PDF_CACHE_PAGES) evictCachedPdfPage(cachedPdfPages.keys().next().value);
     } else disposePdfWrapper(wrapper);
+    if (typeof releaseHotPdfPage === 'function') releaseHotPdfPage(pageNum);
     annotationPages.delete(pageNum);
     renderedPageScales.delete(pageNum);
     state.pagesRendered.delete(pageNum);
@@ -381,7 +392,7 @@ function queuePdfWindowRefresh() {
 els.container.addEventListener('scroll', () => {
     const top = els.container.scrollTop;
     const ch = els.container.clientHeight;
-    if (top === lastPdfScrollTop && ch === lastPdfViewportHeight && state.pagesRendered.size >= pageWrappers.size) return;
+    if (top === lastPdfScrollTop && ch === lastPdfViewportHeight) return;
     lastPdfScrollTop = top;
     lastPdfViewportHeight = ch;
     queuePdfWindowRefresh();
@@ -473,7 +484,16 @@ function getPdfTextContent(doc, pageNum, page = null) {
     cache.content.set(pageNum, entry);
     return entry.promise;
 }
+const pageTextVersions = new Map();
+function getPdfPageTextVersion(pageNum) {
+    return pageTextVersions.get(Number(pageNum)) || 0;
+}
+window.getPdfPageTextVersion = getPdfPageTextVersion;
 function invalidatePdfPageTextCache(pageNum, doc = state.pdfDoc) {
+    const num = Number(pageNum);
+    pageTextVersions.set(num, (pageTextVersions.get(num) || 0) + 1);
+    const textLayer = document.getElementById(`text-layer-${num}`);
+    if (textLayer) textLayer._precisionKey = '';
     if (!doc) return;
     const cache = pdfTextCaches.get(doc);
     if (!cache) return;

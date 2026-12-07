@@ -1138,6 +1138,7 @@
             const sx = parseFloat(wrapper.style.width) / view.width;
             const sy = parseFloat(wrapper.style.height) / view.height;
             setPdfStyle(layer, 'transform', sx === 1 && sy === 1 ? '' : `scale(${sx}, ${sy})`);
+            if (!crossPageArrows.has(Number(pageNum))) return;
             // 普通批注继续整体缩放；跨页箭头按当前页面布局换算回临时层坐标，
             // 使固定页间距在手势期间也保持 24px，而非等手势结束才跳回原位。
             for (const entry of view.entries.values()) {

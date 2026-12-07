@@ -2153,6 +2153,12 @@ body.eye-protection-mode {
 .pdf-virtual-pages .annotation-layer { width: var(--annotation-page-width); height: var(--annotation-page-height); right: auto; bottom: auto; transform-origin: 0 0; }
 .cross-page-arrow-layer { clip-path: inset(var(--arrow-clip-top, -100000px) 0 var(--arrow-clip-bottom, -100000px) -100000px); }
 body.show-sidecars .pdf-virtual-pages .annotation-layer { width: calc(var(--annotation-page-width) * 2); }
+/* 缩放与空格抓手拖拽期间跳过透明文本层的合成/命中计算（保留存在活跃选区的页面） */
+#viewer-container.pdf-zooming .textLayer:not(.has-selection),
+#viewer-container .textLayer.text-layer-deferred:not(.has-selection) { content-visibility: hidden; pointer-events: none; }
+#viewer-container.pdf-zooming .link-layer { pointer-events: none; }
+#viewer-container.pdf-hand-dragging #pages-container { pointer-events: none; }
+#viewer-container.pdf-hand-dragging .textLayer:not(.has-selection) { content-visibility: hidden; }
 
 .pdf-search-header { position: sticky; top: 0; height: 40px; display: flex; align-items: center; justify-content: space-between; padding: 0 8px; background: white; z-index: 10; font-size: 12px; color: #2563eb; }
 .pdf-search-header button { color: #6b7280; }

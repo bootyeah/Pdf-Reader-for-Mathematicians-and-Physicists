@@ -1292,7 +1292,21 @@
         } else {
             layer.dataset.pageNum = String(pageNum);
         }
-        updateTriggersAndDock();
+        if (sidecarActive) {
+            updateTriggersAndDock();
+        } else {
+            const trigger = layer.querySelector('.sidecar-hw-trigger');
+            if (trigger) {
+                trigger.hidden = false;
+                const label = trigger.querySelector('.sidecar-hw-trigger-label');
+                const dot = trigger.querySelector('.sidecar-hw-dot');
+                if (label) label.textContent = phoneOnline ? '手机手写' : '连接手写';
+                trigger.title = phoneOnline
+                    ? `手机已连接，点击将第 ${pageNum} 页无界草稿纸映射到手机`
+                    : `扫码或连接手机，在第 ${pageNum} 页无界草稿纸上实时手写`;
+                if (dot) dot.dataset.online = String(phoneOnline);
+            }
+        }
         if (pageDocs.has(pageNum)) {
             scheduleDrawPageInk(pageNum);
         }

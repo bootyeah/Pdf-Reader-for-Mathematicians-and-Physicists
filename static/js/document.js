@@ -550,15 +550,23 @@
             }).finally(() => { storeMap.delete(key); });
             return entry.promise;
         }
+        function clonePlainSnapshot(obj) {
+            if (typeof structuredClone === 'function') {
+                try { return structuredClone(obj); } catch (_) {}
+            }
+            return JSON.parse(JSON.stringify(obj));
+        }
         function savePageGridsToStorage() {
             if (!state.fingerprint || state.annotationsLoading) return;
             const key = `pdf_grids_${state.fingerprint}`;
             const cleanGrids = typeof serializePageGridsClean === 'function' ? serializePageGridsClean(state.pageGrids) : (state.pageGrids || {});
-            const snapshot = JSON.parse(JSON.stringify(cleanGrids));
+            const serialized = JSON.stringify(cleanGrids);
+            const snapshot = JSON.parse(serialized);
             snapshot.__readerLocalState = {
-                unsaved: JSON.stringify(cleanGrids) !== (state.pageGridBase || '{}'),
+                unsaved: serialized !== (state.pageGridBase || '{}'),
                 base: state.pageGridBase || '{}'
             };
+            state.pageGridsDirty = false;
             return enqueueStorageWrite(pageGridStorageWrites, key, snapshot, 'Local page grid save error');
         }
         window.savePageGridsToStorage = savePageGridsToStorage;
@@ -567,7 +575,7 @@
                 if (state.pdfDoc && state.annotationsLoading && state.unsavedChanges) {
                     const pendingKey = getPendingDraftKey();
                     if (pendingKey) {
-                        const pendingSnap = JSON.parse(JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations));
+                        const pendingSnap = clonePlainSnapshot(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations);
                         pendingSnap.__readerPendingState = { sessionId: currentSessionLoadId, savedAt: Date.now() };
                         return enqueueStorageWrite(annotationStorageWrites, pendingKey, pendingSnap, 'Local pending data save error');
                     }
@@ -591,7 +599,7 @@
             const key = `pdf_annos_${state.fingerprint}`;
             // 捕获独立快照；同一文档串行写入，避免迟到的旧写入回滚新批注。
             // 元信息只进入 IndexedDB，导出和 PDF 内嵌仍沿用原有格式。
-            const snapshot = JSON.parse(JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations));
+            const snapshot = clonePlainSnapshot(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations);
             snapshot.__readerLocalState = { unsaved: state.unsavedChanges, base: state.annotationBase };
             return enqueueStorageWrite(annotationStorageWrites, key, snapshot, 'Local data save error');
         }
@@ -1176,6 +1184,7 @@
             clearTimeout(state.zoomEndTimer);
             state.isZooming = false;
             state.handDrag.isDragging = false;
+            els.container?.classList.remove('pdf-hand-dragging', 'pdf-zooming');
             state.drawingArrow.tempSvgLine?.remove();
             state.drawingArrow = { isDrawing: false, pageNum: 0, pageWrapper: null };
             state.draggingText = { isDragging: false, isPressed: false };
@@ -1211,6 +1220,7 @@
             state.annotationBase = '{}';
             state.pageGrids = {};
             state.pageGridBase = '{}';
+            state.pageGridsDirty = false;
             state.searchQuery = '';
             searchSidebarView = null;
             setSidebarMode('annotations');

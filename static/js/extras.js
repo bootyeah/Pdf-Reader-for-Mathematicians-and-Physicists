@@ -179,7 +179,7 @@ function scheduleSpaceSave(delayMs = 450) {
         state.annotations.settings.lastPage = state.currentPhysicalPage;
     }
     saveAnnotationsToStorage();
-    if (typeof savePageGridsToStorage === 'function') savePageGridsToStorage();
+    if (state.pageGridsDirty && typeof savePageGridsToStorage === 'function') savePageGridsToStorage();
 
     cancelPendingSpaceSave();
     const expectedToken = state.loadToken;
@@ -187,8 +187,8 @@ function scheduleSpaceSave(delayMs = 450) {
     const tick = () => {
         _spaceSaveTimer = null;
         if (state.loadToken !== expectedToken || !state.pdfDoc || !state.unsavedChanges) return;
-        // 用户仍在按住鼠标拖拽平移视口时延后物理写盘，避免抢占滚动帧率
-        if (state.handDrag?.isDragging) {
+        // 用户仍在按住鼠标拖拽平移视口、按住空格或缩放时延后物理写盘，避免抢占交互帧率
+        if (state.handDrag?.isDragging || state.handDrag?.isSpaceDown || state.isZooming) {
             _spaceSaveTimer = setTimeout(tick, 220);
             return;
         }
@@ -694,16 +694,22 @@ els.handToolBtn.addEventListener('click', () => {
         els.handToolBtn.classList.remove('text-blue-600', 'bg-blue-50');
         els.handToolBtn.classList.add('text-gray-600');
         els.container.style.cursor = '';
+        els.container.classList.remove('pdf-hand-dragging');
         state.handDrag.isDragging = false; 
         state.handDrag.isSpaceDown = false;
+        window.resumePdfWorkAfterHandDrag?.();
     }
 });
 
 const endHandDrag = () => {
     if (state.handDrag.isDragging) {
         state.handDrag.isDragging = false;
+        els.container.classList.remove('pdf-hand-dragging');
         // 判断是保持抓手还是恢复默认
         els.container.style.cursor = (state.isHandToolActive || state.handDrag.isSpaceDown) ? 'grab' : '';
+        if (!state.handDrag.isSpaceDown) {
+            window.resumePdfWorkAfterHandDrag?.();
+        }
     }
 };
 
@@ -757,7 +763,9 @@ window.addEventListener('keydown', (e) => {
         }
 
         if (!state.handDrag.isSpaceDown) {
+            window.flushPendingWheelZoom?.();
             state.handDrag.isSpaceDown = true;
+            window.pausePdfWorkForHandDrag?.();
             els.container.style.cursor = 'grab'; // 变成抓手图标
 
             // 仅在开启空格保存且有未保存修改时保存（IndexedDB 实时秒存，物理 PDF 写盘防抖解耦）；抓手始终零延迟可用。
@@ -770,22 +778,27 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('keyup', (e) => {
     if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
+        const wasSpaceDown = state.handDrag.isSpaceDown;
         state.handDrag.isSpaceDown = false;
         if (!state.isHandToolActive) {
             els.container.style.cursor = '';
         }
         endHandDrag();
+        if (wasSpaceDown) {
+            window.resumePdfWorkAfterHandDrag?.();
+        }
     }
 });
 
 // 解决因保存弹窗、Alt+Tab 切屏导致松开空格键的 keyup 事件丢失，从而引起抓手死锁的问题
 window.addEventListener('blur', () => {
-    if (state.handDrag.isSpaceDown) {
+    if (state.handDrag.isSpaceDown || state.handDrag.isDragging) {
         state.handDrag.isSpaceDown = false;
         if (!state.isHandToolActive) {
             els.container.style.cursor = '';
         }
         endHandDrag();
+        window.resumePdfWorkAfterHandDrag?.();
     }
 });
 
@@ -809,7 +822,10 @@ window.addEventListener('mousedown', (e) => {
 
         e.preventDefault(); // 防止选中文本
         e.stopPropagation();
+        window.flushPendingWheelZoom?.();
         state.handDrag.isDragging = true;
+        window.pausePdfWorkForHandDrag?.();
+        els.container.classList.add('pdf-hand-dragging');
         state.handDrag.startX = e.clientX;
         state.handDrag.startY = e.clientY;
         state.handDrag.scrollLeft = els.container.scrollLeft;
