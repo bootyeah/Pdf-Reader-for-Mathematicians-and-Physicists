@@ -1,4 +1,8 @@
 /* --- 页面布局样式 --- */
+        #pages-container {
+            isolation: isolate;
+        }
+
         .page-wrapper {
             position: relative;
             background-color: white;
@@ -8,7 +12,6 @@
             margin-right: auto;
             transition: filter 0.3s ease;
             contain: style;
-            isolation: isolate;
         }
 
         #page-hud {
