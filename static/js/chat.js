@@ -247,11 +247,14 @@
             return null;
         }
         try {
-            const rendered = window.katex.renderToString(inner, {
-                displayMode: displayMode,
-                throwOnError: false,
-                strict: false
-            });
+            const rendered = typeof window.renderCachedKatexHtml === 'function'
+                ? window.renderCachedKatexHtml(inner, displayMode)
+                : window.katex.renderToString(inner, {
+                    displayMode: displayMode,
+                    throwOnError: false,
+                    strict: false
+                });
+            if (!rendered) return null;
             if (CHAT_MATH_HTML_CACHE.size >= CHAT_MATH_HTML_CACHE_MAX) {
                 CHAT_MATH_HTML_CACHE.delete(CHAT_MATH_HTML_CACHE.keys().next().value);
             }
@@ -1229,14 +1232,29 @@
         }
     }
 
+    function renderReasoningBodyNow(reasoningEl, rawText) {
+        if (!reasoningEl) return;
+        const body = reasoningEl.querySelector('.ds-reasoning-body');
+        if (!body) return;
+        const src = String(rawText || '');
+        if (reasoningEl._renderedReasoningSrc === src && !reasoningEl._reasoningDirty) return;
+        // 思考过程只当速记本看：里面的 TikZ 不送去编译（真正要画的是正文里那份）
+        body.innerHTML = src ? markdownToHtml(src, { tikz: false }) : '';
+        reasoningEl._renderedReasoningSrc = src;
+        reasoningEl._reasoningDirty = false;
+    }
+
     // 把当前累积的文本铺进气泡：思考块（若有）在上，正文在下
     function paintStream(state) {
         if (state.headEl && state.reasoning && state.renderedReasoningLen !== state.reasoning.length) {
             state.renderedReasoningLen = state.reasoning.length;
             state.headEl.style.display = '';
-            // 思考过程只当速记本看：里面的 TikZ 不送去编译（真正要画的是正文里那份）
-            state.headEl.querySelector('.ds-reasoning-body').innerHTML =
-                markdownToHtml(state.reasoning, { tikz: false });
+            state.headEl._rawReasoning = state.reasoning;
+            if (state.headEl.classList.contains('collapsed')) {
+                state.headEl._reasoningDirty = true;
+            } else {
+                renderReasoningBodyNow(state.headEl, state.reasoning);
+            }
         }
         if (!state.text) return;
         const loading = state.bodyEl.querySelector('.ds-chat-loading');
@@ -1321,8 +1339,8 @@
                         '<div class="ds-reasoning-head"><i class="ph ph-brain"></i><span>思考过程</span>' +
                         '<i class="ph ph-caret-down ds-reasoning-caret"></i></div>' +
                         '<div class="ds-reasoning-body"></div>';
-                    reasoningEl.querySelector('.ds-reasoning-body').innerHTML =
-                        markdownToHtml(entry.reasoning_content, { tikz: false });
+                    reasoningEl._rawReasoning = entry.reasoning_content;
+                    reasoningEl._reasoningDirty = true;
                     el.bubble.appendChild(reasoningEl);
                 }
                 const content = document.createElement('div');
@@ -1585,7 +1603,13 @@
                 return;
             }
             const rHead = e.target.closest && e.target.closest('.ds-reasoning-head');
-            if (rHead) rHead.parentNode.classList.toggle('collapsed');
+            if (rHead) {
+                const box = rHead.parentNode;
+                const isCollapsed = box.classList.toggle('collapsed');
+                if (!isCollapsed && box._reasoningDirty) {
+                    renderReasoningBodyNow(box, box._rawReasoning || '');
+                }
+            }
         });
 
         // 只在对话区放行原生右键菜单；隔离滚轮；PDF 区域继续使用阅读器原来的行为。
@@ -2215,9 +2239,15 @@
         }
     }
 
+    const PDF_PICKER_VIRTUAL_THRESHOLD = 250;
+    const PDF_PICKER_ROW_BUFFER = 6;
+    const PDF_PICKER_EST_ROW_STRIDE = 250; // ~238px 卡片高度 + 12px grid gap
     let pdfCardMap = new Map();
     let pdfPaintedSelectedPages = new Set();
     let pdfCardProto = null;
+    let pdfPickerVirtual = null;
+    let pdfGridScrollRaf = 0;
+    let pdfGridScrollBound = null;
 
     function getPdfCardPrototype() {
         if (pdfCardProto) return pdfCardProto;
@@ -2247,8 +2277,163 @@
         return card;
     }
 
+    function createPdfPickerCard(p, rs, dims, curPage, orderMap) {
+        const proto = getPdfCardPrototype();
+        const dim = dims[p - 1];
+        const ratio = dim && dim.width && dim.height
+            ? (Math.max(1, Math.round(dim.width)) + ' / ' + Math.max(1, Math.round(dim.height)))
+            : '595 / 842';
+        const card = proto.cloneNode(true);
+        if (p === curPage) card.classList.add('is-current');
+        card.dataset.page = String(p);
+        const label = formatPdfPageLabel(p, rs, false);
+        card.title = label + ' · 单击选择，Shift+单击连选，双击快速添加';
+        const thumb = card.firstChild;
+        thumb.style.aspectRatio = ratio;
+        const img = thumb.firstChild;
+        img.alt = label;
+        const ph = img.nextSibling;
+        ph.textContent = label;
+        const ordEl = ph.nextSibling;
+        const selOrd = orderMap ? orderMap.get(p) : undefined;
+        if (selOrd) {
+            card.classList.add('is-selected');
+            ordEl.textContent = String(selOrd);
+        }
+        const foot = card.lastChild;
+        foot.firstChild.firstChild.textContent = label;
+        if (p === curPage) {
+            const curBadge = document.createElement('span');
+            curBadge.className = 'ds-pdf-card-cur';
+            curBadge.textContent = '当前页';
+            foot.appendChild(curBadge);
+        }
+        const cached = pdfThumbCache.get(p);
+        if (cached) applyCardThumb(card, cached);
+        return card;
+    }
+
+    function syncPdfPickerVirtualWindow() {
+        if (!pdfPickerOpen || !pdfGridEl || !pdfPickerVirtual) return;
+        const v = pdfPickerVirtual;
+        const firstCard = pdfGridEl.querySelector('.ds-pdf-card');
+        if (firstCard && firstCard.offsetHeight > 40) {
+            v.rowStride = firstCard.offsetHeight + 12;
+        }
+        const scrollTop = Math.max(0, pdfGridEl.scrollTop);
+        const viewH = Math.max(240, pdfGridEl.clientHeight || 420);
+        const totalRows = Math.ceil(v.totalPages / 2);
+        const startRow = Math.max(0, Math.floor(scrollTop / v.rowStride) - PDF_PICKER_ROW_BUFFER);
+        const endRow = Math.min(totalRows - 1, Math.ceil((scrollTop + viewH) / v.rowStride) + PDF_PICKER_ROW_BUFFER);
+        const nextStartPage = startRow * 2 + 1;
+        const nextEndPage = Math.min(v.totalPages, (endRow + 1) * 2);
+
+        if (nextStartPage !== v.startPage || nextEndPage !== v.endPage) {
+            const orderMap = new Map();
+            pdfSelectedPages.forEach(function (p, idx) { orderMap.set(p, idx + 1); });
+            const rs = getReaderState() || v.rs;
+
+            pdfCardMap.forEach(function (card, pageNum) {
+                if (pageNum < nextStartPage || pageNum > nextEndPage) {
+                    card.remove();
+                    pdfCardMap.delete(pageNum);
+                }
+            });
+
+            let anchor = v.bottomSpacer;
+            for (let p = nextEndPage; p >= nextStartPage; p--) {
+                let card = pdfCardMap.get(p);
+                if (!card) {
+                    card = createPdfPickerCard(p, rs, v.dims, pdfShownCurrentPage, orderMap);
+                    pdfCardMap.set(p, card);
+                    pdfGridEl.insertBefore(card, anchor);
+                }
+                anchor = card;
+            }
+            v.startPage = nextStartPage;
+            v.endPage = nextEndPage;
+            pdfPaintedSelectedPages = new Set(orderMap.keys());
+        }
+
+        if (startRow <= 0) {
+            v.topSpacer.hidden = true;
+            v.topSpacer.style.height = '0px';
+        } else {
+            v.topSpacer.hidden = false;
+            v.topSpacer.style.height = Math.max(0, startRow * v.rowStride - 12) + 'px';
+        }
+        const remainingRows = Math.max(0, totalRows - 1 - endRow);
+        if (remainingRows <= 0) {
+            v.bottomSpacer.hidden = true;
+            v.bottomSpacer.style.height = '0px';
+        } else {
+            v.bottomSpacer.hidden = false;
+            v.bottomSpacer.style.height = Math.max(0, remainingRows * v.rowStride - 12) + 'px';
+        }
+    }
+
+    function scanVisiblePdfPickerCards() {
+        if (!pdfPickerOpen || !pdfGridEl) return;
+        const rs = getReaderState();
+        const doc = rs && rs.pdfDoc;
+        if (!doc) return;
+        const token = rs.loadToken;
+        const gen = pdfPickerGen;
+        if (pdfPickerVirtual) syncPdfPickerVirtualWindow();
+
+        const gr = pdfGridEl.getBoundingClientRect();
+        if (!gr.height) return;
+        const topBound = gr.top - 280;
+        const bottomBound = gr.bottom + 280;
+
+        if (!pdfPickerVirtual && pdfCardMap.size > 40) {
+            const totalPages = doc.numPages;
+            const firstCard = pdfCardMap.get(1);
+            const stride = (firstCard && firstCard.offsetHeight > 40) ? (firstCard.offsetHeight + 12) : PDF_PICKER_EST_ROW_STRIDE;
+            const startRow = Math.max(0, Math.floor(Math.max(0, pdfGridEl.scrollTop - 320) / stride));
+            const endRow = Math.min(Math.ceil(totalPages / 2) - 1, Math.ceil((pdfGridEl.scrollTop + pdfGridEl.clientHeight + 320) / stride));
+            for (let p = startRow * 2 + 1; p <= Math.min(totalPages, (endRow + 1) * 2); p++) {
+                const card = pdfCardMap.get(p);
+                if (!card) continue;
+                const cr = card.getBoundingClientRect();
+                if (cr.bottom >= topBound && cr.top <= bottomBound) {
+                    enqueueThumbRender(p, card, doc, token, gen);
+                }
+            }
+            return;
+        }
+
+        pdfCardMap.forEach(function (card, p) {
+            const cr = card.getBoundingClientRect();
+            if (!cr.height || (cr.bottom >= topBound && cr.top <= bottomBound)) {
+                enqueueThumbRender(p, card, doc, token, gen);
+            }
+        });
+    }
+
+    function schedulePdfPickerViewportScan() {
+        if (pdfGridScrollRaf) return;
+        pdfGridScrollRaf = requestAnimationFrame(function () {
+            pdfGridScrollRaf = 0;
+            scanVisiblePdfPickerCards();
+        });
+    }
+
     function scrollPickerToPage(pageNum, instant) {
         if (!pdfGridEl) return;
+        if (pdfPickerVirtual) {
+            const row = Math.floor((Math.max(1, pageNum) - 1) / 2);
+            const stride = pdfPickerVirtual.rowStride || PDF_PICKER_EST_ROW_STRIDE;
+            const estTop = row * stride;
+            const targetTop = Math.max(0, estTop - Math.max(0, (pdfGridEl.clientHeight - (stride - 12)) / 2));
+            if (instant || typeof pdfGridEl.scrollTo !== 'function') {
+                pdfGridEl.scrollTop = targetTop;
+            } else {
+                pdfGridEl.scrollTo({ top: targetTop, behavior: 'smooth' });
+            }
+            syncPdfPickerVirtualWindow();
+            return;
+        }
         const card = pdfCardMap.get(pageNum) || pdfGridEl.querySelector('.ds-pdf-card[data-page="' + pageNum + '"]');
         if (!card) return;
         const targetTop = Math.max(0, card.offsetTop - Math.max(0, (pdfGridEl.clientHeight - card.offsetHeight) / 2));
@@ -2538,38 +2723,37 @@
         pdfLastClickedPage = pdfSelectedPages.length ? pdfSelectedPages[pdfSelectedPages.length - 1] : null;
 
         const dims = Array.isArray(rs.pageDimensions) ? rs.pageDimensions : [];
-        const frag = document.createDocumentFragment();
-        const proto = getPdfCardPrototype();
         pdfCardMap = new Map();
         pdfPaintedSelectedPages = new Set();
-        for (let p = 1; p <= totalPages; p++) {
-            const dim = dims[p - 1];
-            const ratio = dim && dim.width && dim.height
-                ? (Math.max(1, Math.round(dim.width)) + ' / ' + Math.max(1, Math.round(dim.height)))
-                : '595 / 842';
-            const card = proto.cloneNode(true);
-            if (p === curPage) card.classList.add('is-current');
-            card.dataset.page = String(p);
-            const label = formatPdfPageLabel(p, rs, false);
-            card.title = label + ' · 单击选择，Shift+单击连选，双击快速添加';
-            const thumb = card.firstChild;
-            thumb.style.aspectRatio = ratio;
-            const img = thumb.firstChild;
-            img.alt = label;
-            const ph = img.nextSibling;
-            ph.textContent = label;
-            const foot = card.lastChild;
-            foot.firstChild.firstChild.textContent = label;
-            if (p === curPage) {
-                const curBadge = document.createElement('span');
-                curBadge.className = 'ds-pdf-card-cur';
-                curBadge.textContent = '当前页';
-                foot.appendChild(curBadge);
+        pdfPickerVirtual = null;
+
+        if (totalPages > PDF_PICKER_VIRTUAL_THRESHOLD) {
+            const topSpacer = document.createElement('div');
+            topSpacer.style.cssText = 'grid-column:1 / -1;width:100%;pointer-events:none;';
+            topSpacer.hidden = true;
+            const bottomSpacer = document.createElement('div');
+            bottomSpacer.style.cssText = 'grid-column:1 / -1;width:100%;pointer-events:none;';
+            bottomSpacer.hidden = true;
+            pdfGridEl.replaceChildren(topSpacer, bottomSpacer);
+            pdfPickerVirtual = {
+                totalPages: totalPages,
+                dims: dims,
+                rs: rs,
+                topSpacer: topSpacer,
+                bottomSpacer: bottomSpacer,
+                rowStride: PDF_PICKER_EST_ROW_STRIDE,
+                startPage: 0,
+                endPage: -1
+            };
+        } else {
+            const frag = document.createDocumentFragment();
+            for (let p = 1; p <= totalPages; p++) {
+                const card = createPdfPickerCard(p, rs, dims, curPage, null);
+                pdfCardMap.set(p, card);
+                frag.appendChild(card);
             }
-            pdfCardMap.set(p, card);
-            frag.appendChild(card);
+            pdfGridEl.replaceChildren(frag);
         }
-        pdfGridEl.replaceChildren(frag);
 
         pdfShownCurrentPage = curPage;
         pdfPickerEl.hidden = false;
@@ -2578,7 +2762,16 @@
         modelMenu.classList.remove('show');
         const flashEl = panel.querySelector('.ds-chat-flash');
         if (flashEl) flashEl.classList.remove('show');
+        if (pdfPickerVirtual) syncPdfPickerVirtualWindow();
         updatePdfPickerUI();
+
+        if (pdfGridEl && !pdfGridScrollBound) {
+            pdfGridScrollBound = function () {
+                if (!pdfPickerOpen) return;
+                schedulePdfPickerViewportScan();
+            };
+            pdfGridEl.addEventListener('scroll', pdfGridScrollBound, { passive: true });
+        }
 
         const viewerEl = document.getElementById('viewer-container');
         if (viewerEl && !pdfViewerScrollBound) {
@@ -2598,23 +2791,7 @@
         requestAnimationFrame(function () {
             if (!pdfPickerOpen || gen !== pdfPickerGen) return;
             scrollPickerToPage(targetScrollPage, true);
-            if (typeof IntersectionObserver !== 'undefined') {
-                pdfThumbObserver = new IntersectionObserver(function (entries) {
-                    if (!pdfPickerOpen || gen !== pdfPickerGen) return;
-                    entries.forEach(function (entry) {
-                        if (!entry.isIntersecting) return;
-                        const card = entry.target;
-                        enqueueThumbRender(Number(card.dataset.page), card, doc, token, gen);
-                    });
-                }, { root: pdfGridEl, rootMargin: '280px 0px', threshold: 0.01 });
-                pdfCardMap.forEach(function (card) {
-                    pdfThumbObserver.observe(card);
-                });
-            } else {
-                pdfCardMap.forEach(function (card, p) {
-                    enqueueThumbRender(p, card, doc, token, gen);
-                });
-            }
+            scanVisiblePdfPickerCards();
         });
     }
 
@@ -2626,6 +2803,15 @@
         pdfShownCurrentPage = 0;
         pdfCardMap = new Map();
         pdfPaintedSelectedPages = new Set();
+        pdfPickerVirtual = null;
+        if (pdfGridScrollRaf) {
+            cancelAnimationFrame(pdfGridScrollRaf);
+            pdfGridScrollRaf = 0;
+        }
+        if (pdfGridEl && pdfGridScrollBound) {
+            pdfGridEl.removeEventListener('scroll', pdfGridScrollBound);
+            pdfGridScrollBound = null;
+        }
         if (pdfThumbObserver) {
             pdfThumbObserver.disconnect();
             pdfThumbObserver = null;
@@ -2804,6 +2990,14 @@
             setStreaming(false, failed);
             abortController = null;
             // 流式结束按「最终态」再画一次：半途截断的 TikZ 会从占位符换成可折叠的源码块
+            if (state.headEl && state.reasoning) {
+                state.headEl._rawReasoning = state.reasoning;
+                if (state.headEl.classList.contains('collapsed')) {
+                    state.headEl._reasoningDirty = true;
+                } else {
+                    renderReasoningBodyNow(state.headEl, state.reasoning);
+                }
+            }
             if (state.text && !settled) paintMessageBody(state.bodyEl, state.text, {});
             if (!failed && state.completed && state.text) {
                 const assistantEntry = { role: 'assistant', content: state.text,

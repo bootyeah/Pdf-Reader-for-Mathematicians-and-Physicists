@@ -15,18 +15,12 @@ _lock = threading.Lock()
 
 
 def pick_file(initial_dir):
-    import tkinter as tk
-    from tkinter import filedialog
-    root = tk.Tk()
-    try:
-        root.withdraw()
-        root.attributes('-topmost', True)
-        return filedialog.askopenfilename(
-            parent=root, title='选择视频（同时加载当前文件夹的视频）',
-            initialdir=initial_dir if os.path.isdir(initial_dir) else None,
-            filetypes=[('视频文件', ' '.join('*' + ext for ext in sorted(EXTENSIONS)))])
-    finally:
-        root.destroy()
+    from app.utils.native_dialog import pick_open_file
+    return pick_open_file(
+        title='选择视频（同时加载当前文件夹的视频）',
+        initial_dir=initial_dir if initial_dir and os.path.isdir(initial_dir) else None,
+        filetypes=[('视频文件', ' '.join('*' + ext for ext in sorted(EXTENSIONS)))],
+    )
 
 
 def playlist(selected):

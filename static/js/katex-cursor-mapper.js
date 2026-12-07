@@ -1553,7 +1553,125 @@
         }
     }
 
+    /**
+     * 纯文本区间内移动光标时直接原地迁移幻影节点，跳过 innerHTML 重写与 KaTeX 重编译。
+     * 仅在源码一字不差对齐（offset === source.length）且新旧位置均处于纯文本区间时返回 true；
+     * 任一不满足则返回 false，由调用方平滑回退至标准 innerHTML + renderLatex 路径。
+     */
+    function relocatePlainTextPhantom(container, source, cursorIndex, idPrefix = 'phantom-cursor') {
+        if (!container || typeof source !== 'string' || !source.length || source === '点击编辑文本') return false;
+        if (container.classList.contains('text-placeholder') || container.classList.contains('is-empty')) return false;
+        if (container.querySelector('#' + idPrefix + '-block')) return false;
+        if (cursorIndex < 0 || cursorIndex > source.length) return false;
+
+        const envs = (typeof LATEX_CONFIG !== 'undefined' && Array.isArray(LATEX_CONFIG.environments) && LATEX_CONFIG.environments.length)
+            ? LATEX_CONFIG.environments.join('|')
+            : 'tikzpicture';
+        const tikzRegex = new RegExp('\\\\begin\\{(' + envs + ')\\}[\\s\\S]*?\\\\end\\{\\1\\}', 'g');
+        let match;
+        while ((match = tikzRegex.exec(source)) !== null) {
+            if (cursorIndex >= match.index && cursorIndex <= tikzRegex.lastIndex) return false;
+        }
+        const phantomMathRegex = /(\$\$[\s\S]*?\$\$|\$[\s\S]*?\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\])/g;
+        while ((match = phantomMathRegex.exec(source)) !== null) {
+            if (cursorIndex >= match.index && cursorIndex <= phantomMathRegex.lastIndex) return false;
+        }
+
+        const existing = container.querySelector('#' + idPrefix);
+        if (existing) {
+            const parent = existing.parentNode;
+            existing.remove();
+            if (parent) parent.normalize();
+        }
+
+        const tikzBlocks = typeof scanTikzBlocks === 'function' ? scanTikzBlocks(source, false) : [];
+        const delimiters = [['$$', '$$'], ['$', '$'], ['\\(', '\\)'], ['\\[', '\\]']];
+        let offset = 0;
+        let aborted = false;
+        let found = false;
+        let targetNode = null;
+        let targetLocalOffset = 0;
+
+        const visit = (node) => {
+            if (aborted) return;
+            if (node.nodeType === Node.TEXT_NODE) {
+                const len = node.data.length;
+                if (source.slice(offset, offset + len) !== node.data) {
+                    aborted = true;
+                    return;
+                }
+                if (!found && cursorIndex >= offset && cursorIndex <= offset + len) {
+                    targetNode = node;
+                    targetLocalOffset = cursorIndex - offset;
+                    found = true;
+                }
+                offset += len;
+                return;
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE) return;
+            if (node.id === idPrefix || node.id === idPrefix + '-block') return;
+            if (node.classList.contains('ignored-by-katex')) {
+                const block = tikzBlocks.find(item => item.start === offset);
+                if (!block) {
+                    aborted = true;
+                    return;
+                }
+                offset = block.end;
+                return;
+            }
+            if (node.classList.contains('katex') || node.classList.contains('katex-error')) {
+                const tex = node.querySelector('annotation[encoding="application/x-tex"]')?.textContent ?? node.textContent;
+                let delimiter = delimiters.find(([left, right]) => source.startsWith(left + tex + right, offset));
+                let spanLength = delimiter ? delimiter[0].length + tex.length + delimiter[1].length : 0;
+                if (!delimiter && tex) {
+                    delimiter = delimiters.find(([left, right]) => {
+                        if (!source.startsWith(left, offset)) return false;
+                        const endIdx = source.indexOf(right, offset + left.length);
+                        if (endIdx === -1) return false;
+                        const inner = source.slice(offset + left.length, endIdx);
+                        if (inner.trim() === tex.trim()) {
+                            spanLength = (endIdx + right.length) - offset;
+                            return true;
+                        }
+                        return false;
+                    });
+                }
+                if (!delimiter || spanLength <= 0) {
+                    aborted = true;
+                    return;
+                }
+                offset += spanLength;
+                return;
+            }
+            for (let i = 0; i < node.childNodes.length; i++) {
+                visit(node.childNodes[i]);
+                if (aborted) return;
+            }
+        };
+
+        visit(container);
+        if (aborted || offset !== source.length || !found || !targetNode || !targetNode.parentNode) {
+            return false;
+        }
+
+        const phantom = document.createElement('span');
+        phantom.id = idPrefix;
+        phantom.style.cssText = 'display:inline-block;width:0px;height:1em;vertical-align:middle;';
+        phantom.textContent = '\u200b';
+
+        if (targetLocalOffset === 0) {
+            targetNode.parentNode.insertBefore(phantom, targetNode);
+        } else if (targetLocalOffset >= targetNode.data.length) {
+            targetNode.parentNode.insertBefore(phantom, targetNode.nextSibling);
+        } else {
+            const afterNode = targetNode.splitText(targetLocalOffset);
+            afterNode.parentNode.insertBefore(phantom, afterNode);
+        }
+        return true;
+    }
+
     window.considerKatexFormulaPoints = considerKatexFormulaPoints;
     window.textAnnotationOffsetAtPoint = textAnnotationOffsetAtPoint;
     window.formulaCursorRect = formulaCursorRect;
+    window.relocatePlainTextPhantom = relocatePlainTextPhantom;
 })();

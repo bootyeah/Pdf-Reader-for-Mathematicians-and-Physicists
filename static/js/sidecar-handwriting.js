@@ -92,6 +92,10 @@
 
     function strokeIntersectsRect(st, rect) {
         if (!st || st.k === 'eraser' || !st.p?.length) return false;
+        const bb = window.PhoneHandwriting?.getStrokeBBox?.(st);
+        if (bb && (bb.right < rect.left || bb.left > rect.right || bb.bottom < rect.top || bb.top > rect.bottom)) {
+            return false;
+        }
         const r = (st.w || 3) / 2;
         const left = rect.left - r, top = rect.top - r;
         const right = rect.right + r, bottom = rect.bottom + r;
@@ -512,7 +516,15 @@
             };
         };
 
+        let dragMoveFrame = 0;
+        let pendingMoveX = 0;
+        let pendingMoveY = 0;
+
         const resetDrag = () => {
+            if (dragMoveFrame) {
+                cancelAnimationFrame(dragMoveFrame);
+                dragMoveFrame = 0;
+            }
             drag = null;
             box.hidden = true;
             dragHighlightIndices = null;
@@ -543,20 +555,27 @@
             if (!(e.buttons & 1)) { resetDrag(); return; }
             e.preventDefault();
             e.stopPropagation();
-            const cssRect = getRect(e.clientX, e.clientY, drag.bounds);
-            box.hidden = false;
-            box.style.left = cssRect.left + 'px';
-            box.style.top = cssRect.top + 'px';
-            box.style.width = cssRect.width + 'px';
-            box.style.height = cssRect.height + 'px';
+            pendingMoveX = e.clientX;
+            pendingMoveY = e.clientY;
+            if (dragMoveFrame) return;
+            dragMoveFrame = requestAnimationFrame(() => {
+                dragMoveFrame = 0;
+                if (!drag) return;
+                const cssRect = getRect(pendingMoveX, pendingMoveY, drag.bounds);
+                box.hidden = false;
+                box.style.left = cssRect.left + 'px';
+                box.style.top = cssRect.top + 'px';
+                box.style.width = cssRect.width + 'px';
+                box.style.height = cssRect.height + 'px';
 
-            const doc = pageDocs.get(activePage);
-            const worldRect = toWorldRect(cssRect, drag.bounds, doc);
-            const matched = selectStrokesInWorldRect(doc, worldRect);
-            dragHighlightIndices = new Set(matched.indices);
-            badge.textContent = matched.indices.length > 0 ? `已选 ${matched.indices.length} 笔` : '无笔迹';
-            badge.dataset.empty = String(matched.indices.length === 0);
-            scheduleDrawPageInk(activePage);
+                const doc = pageDocs.get(activePage);
+                const worldRect = toWorldRect(cssRect, drag.bounds, doc);
+                const matched = selectStrokesInWorldRect(doc, worldRect);
+                dragHighlightIndices = new Set(matched.indices);
+                badge.textContent = matched.indices.length > 0 ? `已选 ${matched.indices.length} 笔` : '无笔迹';
+                badge.dataset.empty = String(matched.indices.length === 0);
+                scheduleDrawPageInk(activePage);
+            });
         });
 
         overlay.addEventListener('pointerup', e => {

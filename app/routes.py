@@ -642,23 +642,12 @@ def handle_pick_folder(handler):
             return
 
         def _pick():
-            import tkinter as tk
-            from tkinter import filedialog
-            root = None
             try:
-                root = tk.Tk()
-                root.withdraw()
-                root.attributes('-topmost', True)
-                return filedialog.askdirectory(title='选择教材所在文件夹', initialdir=initial_dir)
+                from app.utils.native_dialog import pick_directory
+                return pick_directory(title='选择教材所在文件夹', initial_dir=initial_dir)
             except Exception as err:
                 print("弹出文件夹选择器异常:", err)
                 return None
-            finally:
-                if root is not None:
-                    try:
-                        root.destroy()
-                    except Exception:
-                        pass
 
         try:
             chosen_dir = _pick()
@@ -691,28 +680,16 @@ def handle_pick_file(handler):
             return
 
         def _pick_file():
-            import tkinter as tk
-            from tkinter import filedialog
-            root = None
             try:
-                root = tk.Tk()
-                root.withdraw()
-                root.attributes('-topmost', True)
-                return filedialog.askopenfilename(
-                    parent=root,
+                from app.utils.native_dialog import pick_open_file
+                return pick_open_file(
                     title='选择要打开的 PDF 教材',
-                    initialdir=folder,
+                    initial_dir=folder,
                     filetypes=[('PDF 文档', '*.pdf'), ('所有文件', '*.*')]
                 )
             except Exception as err:
                 print("弹出文件选择器异常:", err)
                 return None
-            finally:
-                if root is not None:
-                    try:
-                        root.destroy()
-                    except Exception:
-                        pass
 
         try:
             chosen_file = _pick_file()

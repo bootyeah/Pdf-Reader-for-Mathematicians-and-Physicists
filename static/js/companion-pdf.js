@@ -98,8 +98,18 @@
     let effectiveScale = 1.0;
     let outlineItems = [];
 
-    // 渲染管理
+    // 渲染管理与虚拟窗口
+    const CP_PAGE_GAP = 16;
+    const CP_MOUNT_BUFFER = 6;
     let pageWrappers = new Map(); // pageNum -> { wrapper, canvas, textLayer, rendered, rendering, renderTask }
+    let cpPageOffsets = new Float64Array(1);
+    let cpPageHeights = new Float64Array(0);
+    let cpCustomSizePages = new Set();
+    let cpMaxBaseWidth = 595;
+    let cpTopSpacer = null;
+    let cpBottomSpacer = null;
+    let cpMountStart = 0;
+    let cpMountEnd = -1;
     let intersectionObserver = null;
     let resizeObserver = null;
     let scrollDebounceTimer = null;
@@ -1210,88 +1220,174 @@
         }
     }
 
-    // ---------- 构建页面骨架与 IntersectionObserver 调度 ----------
+    // ---------- 构建虚拟页面窗口与按需挂载调度 ----------
+    function recomputeCompanionOffsets() {
+        cpPageOffsets = new Float64Array(numPages + 1);
+        cpPageHeights = new Float64Array(numPages);
+        let acc = 0;
+        for (let i = 0; i < numPages; i++) {
+            cpPageOffsets[i] = acc;
+            const h = Math.round((pageDimensions[i]?.height || 842) * effectiveScale);
+            cpPageHeights[i] = h;
+            acc += h + (i + 1 < numPages ? CP_PAGE_GAP : 0);
+        }
+        cpPageOffsets[numPages] = acc;
+    }
+
+    function updateCompanionSpacers() {
+        if (!cpTopSpacer || !cpBottomSpacer) return;
+        if (!numPages || cpMountStart <= 1) {
+            cpTopSpacer.hidden = true;
+            cpTopSpacer.style.height = '0px';
+        } else {
+            cpTopSpacer.hidden = false;
+            cpTopSpacer.style.height = Math.max(0, cpPageOffsets[cpMountStart - 1] - CP_PAGE_GAP) + 'px';
+        }
+        if (!numPages || cpMountEnd < 1 || cpMountEnd >= numPages) {
+            cpBottomSpacer.hidden = true;
+            cpBottomSpacer.style.height = '0px';
+        } else {
+            cpBottomSpacer.hidden = false;
+            cpBottomSpacer.style.height = Math.max(0, cpPageOffsets[numPages] - cpPageOffsets[cpMountEnd]) + 'px';
+        }
+    }
+
+    function createCompanionPageInfo(pageNum) {
+        const dim = pageDimensions[pageNum - 1] || pageDimensions[0] || { width: 595, height: 842 };
+        const baseDefaultDim = pageDimensions[0] || { width: 595, height: 842 };
+        const wrapper = document.createElement('div');
+        wrapper.className = 'cp-page-card';
+        wrapper.dataset.pageNum = String(pageNum);
+        const isCustomSize = cpCustomSizePages.has(pageNum)
+            || Math.abs(dim.width - baseDefaultDim.width) > 0.5
+            || Math.abs(dim.height - baseDefaultDim.height) > 0.5;
+        if (isCustomSize) {
+            cpCustomSizePages.add(pageNum);
+            wrapper.style.width = Math.round(dim.width * effectiveScale) + 'px';
+            wrapper.style.height = Math.round(dim.height * effectiveScale) + 'px';
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.className = 'cp-page-canvas';
+        canvas.width = 1;
+        canvas.height = 1;
+        wrapper.appendChild(canvas);
+
+        const textLayer = document.createElement('div');
+        textLayer.className = 'cp-text-layer textLayer';
+        wrapper.appendChild(textLayer);
+
+        const pageNumTag = document.createElement('div');
+        pageNumTag.className = 'cp-page-badge';
+        pageNumTag.textContent = String(pageNum);
+        wrapper.appendChild(pageNumTag);
+
+        return {
+            wrapper,
+            canvas,
+            textLayer,
+            customSize: isCustomSize,
+            rendered: false,
+            rendering: false,
+            renderTask: null,
+            textTask: null,
+            version: 0
+        };
+    }
+
+    function unmountCompanionPage(pageNum) {
+        const info = pageWrappers.get(pageNum);
+        if (!info) return;
+        recyclePage(pageNum);
+        info.wrapper.remove();
+        pageWrappers.delete(pageNum);
+    }
+
+    function syncMountedPageWindow(hintStart = null, hintEnd = null) {
+        if (!pagesContainer || !numPages) return;
+        let nextStart, nextEnd;
+        if (numPages <= CP_MOUNT_BUFFER * 2 + 4) {
+            nextStart = 1;
+            nextEnd = numPages;
+        } else {
+            let vStart = hintStart;
+            let vEnd = hintEnd;
+            if (!Number.isInteger(vStart) || !Number.isInteger(vEnd)) {
+                const vis = getVisiblePages();
+                vStart = vis[0] || currentPage || 1;
+                vEnd = vis[vis.length - 1] || vStart;
+            }
+            nextStart = Math.max(1, vStart - CP_MOUNT_BUFFER);
+            nextEnd = Math.min(numPages, vEnd + CP_MOUNT_BUFFER);
+        }
+
+        if (nextStart === cpMountStart && nextEnd === cpMountEnd && pageWrappers.size === (nextEnd - nextStart + 1)) {
+            updateCompanionSpacers();
+            return;
+        }
+
+        for (const pageNum of Array.from(pageWrappers.keys())) {
+            if (pageNum < nextStart || pageNum > nextEnd) {
+                unmountCompanionPage(pageNum);
+            }
+        }
+
+        // 按页码升序挂载缺失卡片，保证 DOM 顺序与物理页序严格一致
+        let anchorNode = cpBottomSpacer;
+        for (let p = nextEnd; p >= nextStart; p--) {
+            let info = pageWrappers.get(p);
+            if (!info) {
+                info = createCompanionPageInfo(p);
+                pageWrappers.set(p, info);
+                pagesContainer.insertBefore(info.wrapper, anchorNode);
+            }
+            anchorNode = info.wrapper;
+        }
+
+        cpMountStart = nextStart;
+        cpMountEnd = nextEnd;
+        updateCompanionSpacers();
+    }
+
     function buildPageSkeletons() {
         pagesContainer.replaceChildren();
         pageWrappers.clear();
+        cpCustomSizePages.clear();
+        cpMountStart = 0;
+        cpMountEnd = -1;
 
         if (intersectionObserver) {
             intersectionObserver.disconnect();
+            intersectionObserver = null;
         }
 
-        intersectionObserver = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                const pageNum = Number(entry.target.dataset.pageNum);
-                const info = pageWrappers.get(pageNum);
-                if (!info || info.wrapper !== entry.target || !isOpen || isCollapsed) return;
-
-                if (entry.isIntersecting) {
-                    renderPage(pageNum);
-                } else {
-                    // 远离视口时回收 canvas 资源以节省显存
-                    const bounds = entry.boundingClientRect;
-                    const rootBounds = entry.rootBounds;
-                    if (rootBounds) {
-                        const distance = Math.min(
-                            Math.abs(bounds.top - rootBounds.bottom),
-                            Math.abs(bounds.bottom - rootBounds.top)
-                        );
-                        // 离开视口超过 1200px 时清空 Canvas 像素
-                        if (distance > 1200 && info.rendered) {
-                            recyclePage(pageNum);
-                        }
-                    }
-                }
-            });
-        }, {
-            root: viewportEl,
-            rootMargin: '400px 0px 400px 0px'
-        });
-
         const baseDefaultDim = pageDimensions[0] || { width: 595, height: 842 };
+        cpMaxBaseWidth = baseDefaultDim.width;
+        for (let i = 0; i < numPages; i++) {
+            const dim = pageDimensions[i];
+            if (!dim) continue;
+            if (dim.width > cpMaxBaseWidth) cpMaxBaseWidth = dim.width;
+            if (Math.abs(dim.width - baseDefaultDim.width) > 0.5 || Math.abs(dim.height - baseDefaultDim.height) > 0.5) {
+                cpCustomSizePages.add(i + 1);
+            }
+        }
+
         pagesContainer.style.setProperty('--cp-page-w', Math.round(baseDefaultDim.width * effectiveScale) + 'px');
         pagesContainer.style.setProperty('--cp-page-h', Math.round(baseDefaultDim.height * effectiveScale) + 'px');
 
-        for (let i = 1; i <= numPages; i++) {
-            const dim = pageDimensions[i - 1];
-            const wrapper = document.createElement('div');
-            wrapper.className = 'cp-page-card';
-            wrapper.dataset.pageNum = String(i);
-            const isCustomSize = Math.abs(dim.width - baseDefaultDim.width) > 0.5 || Math.abs(dim.height - baseDefaultDim.height) > 0.5;
-            if (isCustomSize) {
-                wrapper.style.width = Math.round(dim.width * effectiveScale) + 'px';
-                wrapper.style.height = Math.round(dim.height * effectiveScale) + 'px';
-            }
+        cpTopSpacer = document.createElement('div');
+        cpTopSpacer.className = 'cp-virtual-spacer';
+        cpTopSpacer.style.cssText = 'width:1px;flex-shrink:0;pointer-events:none;';
+        cpTopSpacer.hidden = true;
 
-            const canvas = document.createElement('canvas');
-            canvas.className = 'cp-page-canvas';
-            wrapper.appendChild(canvas);
+        cpBottomSpacer = document.createElement('div');
+        cpBottomSpacer.className = 'cp-virtual-spacer';
+        cpBottomSpacer.style.cssText = 'width:1px;flex-shrink:0;pointer-events:none;';
+        cpBottomSpacer.hidden = true;
 
-            const textLayer = document.createElement('div');
-            textLayer.className = 'cp-text-layer textLayer';
-            wrapper.appendChild(textLayer);
-
-            const pageNumTag = document.createElement('div');
-            pageNumTag.className = 'cp-page-badge';
-            pageNumTag.textContent = String(i);
-            wrapper.appendChild(pageNumTag);
-
-            pagesContainer.appendChild(wrapper);
-
-            pageWrappers.set(i, {
-                wrapper,
-                canvas,
-                textLayer,
-                customSize: isCustomSize,
-                rendered: false,
-                rendering: false,
-                renderTask: null,
-                textTask: null,
-                version: 0
-            });
-
-            intersectionObserver.observe(wrapper);
-        }
+        pagesContainer.append(cpTopSpacer, cpBottomSpacer);
+        recomputeCompanionOffsets();
+        syncMountedPageWindow(currentPage, currentPage);
     }
 
     // ---------- 渲染指定页面的 Canvas 和文本层 (支持 Retina 高清 + 异形页自适应) ----------
@@ -1312,7 +1408,9 @@
             const viewport = page.getViewport({ scale });
             const prevDim = pageDimensions[pageNum - 1];
             if (!prevDim || Math.abs(prevDim.width - baseVp.width) > 0.5 || Math.abs(prevDim.height - baseVp.height) > 0.5) {
+                const oldHeightPx = cpPageHeights[pageNum - 1] || Math.round((prevDim?.height || baseVp.height) * scale);
                 pageDimensions[pageNum - 1] = { width: baseVp.width, height: baseVp.height };
+                if (baseVp.width > cpMaxBaseWidth) cpMaxBaseWidth = baseVp.width;
                 const baseDefaultDim = pageDimensions[0] || { width: 595, height: 842 };
                 if (pageNum === 1) {
                     pagesContainer.style.setProperty('--cp-page-w', Math.round(baseDefaultDim.width * scale) + 'px');
@@ -1321,15 +1419,23 @@
                 const isCustomSize = Math.abs(baseVp.width - baseDefaultDim.width) > 0.5 || Math.abs(baseVp.height - baseDefaultDim.height) > 0.5;
                 info.customSize = isCustomSize;
                 if (isCustomSize) {
+                    cpCustomSizePages.add(pageNum);
                     info.wrapper.style.width = Math.round(viewport.width) + 'px';
                     info.wrapper.style.height = Math.round(viewport.height) + 'px';
                 } else {
+                    cpCustomSizePages.delete(pageNum);
                     info.wrapper.style.removeProperty('width');
                     info.wrapper.style.removeProperty('height');
                 }
+                recomputeCompanionOffsets();
+                updateCompanionSpacers();
+                const heightDiff = (cpPageHeights[pageNum - 1] || 0) - oldHeightPx;
+                if (heightDiff && viewportEl && pageNum < currentPage) {
+                    viewportEl.scrollTop += heightDiff;
+                }
                 if (pagesContainer && viewportEl) {
                     const currentMax = parseFloat(pagesContainer.style.width) || 0;
-                    const neededWidth = Math.max(viewportEl.clientWidth - 24, Math.round(viewport.width));
+                    const neededWidth = Math.max(viewportEl.clientWidth - 24, Math.round(cpMaxBaseWidth * scale));
                     if (neededWidth > currentMax) pagesContainer.style.width = neededWidth + 'px';
                 }
                 if (pageNum === currentPage && (currentScaleMode === 'fit-width' || currentScaleMode === 'fit-page')) {
@@ -1446,9 +1552,26 @@
         return Number.isFinite(value) && value > 0 ? Math.max(0.25, Math.min(4, value)) : 'fit-width';
     }
 
+    function getCompanionPageViewportBox(pageNum, delta) {
+        const mounted = pageWrappers.get(pageNum);
+        if (mounted && mounted.wrapper.isConnected) {
+            const r = mounted.wrapper.getBoundingClientRect();
+            if (r.width && r.height) return r;
+        }
+        if (!pagesContainer || delta === null || pageNum < 1 || pageNum > numPages) return null;
+        const containerRect = pagesContainer.getBoundingClientRect();
+        const dim = pageDimensions[pageNum - 1] || pageDimensions[0] || { width: 595, height: 842 };
+        const w = Math.round(dim.width * effectiveScale);
+        const h = cpPageHeights[pageNum - 1] || Math.round(dim.height * effectiveScale);
+        const left = containerRect.left + Math.max(0, (containerRect.width - w) / 2);
+        const top = delta + (cpPageOffsets[pageNum - 1] || 0);
+        return { left, top, right: left + w, bottom: top + h, width: w, height: h };
+    }
+
     function capturePosition(point) {
-        if (!viewportEl || !pageWrappers.size) return null;
+        if (!viewportEl || !numPages) return null;
         const view = viewportEl.getBoundingClientRect();
+        if (!view.width || !view.height) return null;
         const x = point?.x ?? view.left + view.width / 2;
         const y = point?.y ?? view.top + 14;
         let page = currentPage;
@@ -1456,30 +1579,29 @@
         if (delta !== null) {
             let found = findFirstPageBottomAfter(y, delta);
             if (found !== -1) {
-                const fInfo = pageWrappers.get(found);
-                if (fInfo && fInfo.wrapper.offsetTop + delta + fInfo.wrapper.offsetHeight <= y && found < numPages) {
+                const bottom = delta + (cpPageOffsets[found - 1] || 0) + (cpPageHeights[found - 1] || 0);
+                if (bottom <= y && found < numPages) {
                     found++;
                 }
                 page = found;
             }
-        } else {
-            for (const [pageNum, info] of pageWrappers) {
-                if (info.wrapper.getBoundingClientRect().bottom > y) { page = pageNum; break; }
-            }
         }
-        const rect = pageWrappers.get(page)?.wrapper.getBoundingClientRect();
+        const rect = getCompanionPageViewportBox(page, delta);
         if (!rect?.width || !rect.height) return null;
         return { page, x: (x - rect.left) / rect.width, y: (y - rect.top) / rect.height, offsetX: x - view.left, offsetY: y - view.top };
     }
 
     function restorePosition(position) {
         if (!position || !['page', 'x', 'y', 'offsetX', 'offsetY'].every(key => Number.isFinite(position[key]))) return;
-        const info = pageWrappers.get(position.page);
-        if (!info) return;
+        const page = Math.max(1, Math.min(numPages, Math.round(position.page)));
+        syncMountedPageWindow(page, page);
         const view = viewportEl.getBoundingClientRect();
-        const rect = info.wrapper.getBoundingClientRect();
+        const delta = getLayoutViewportDelta();
+        const rect = getCompanionPageViewportBox(page, delta);
+        if (!rect) return;
         viewportEl.scrollLeft += rect.left + position.x * rect.width - view.left - Math.min(view.width, Math.max(0, position.offsetX));
         viewportEl.scrollTop += rect.top + position.y * rect.height - view.top - Math.min(view.height, Math.max(0, position.offsetY));
+        syncMountedPageWindow();
     }
 
     function queueZoom() {
@@ -1516,21 +1638,17 @@
         pagesContainer.style.setProperty('--cp-page-w', defaultW + 'px');
         pagesContainer.style.setProperty('--cp-page-h', defaultH + 'px');
 
-        let maxWidth = defaultW;
-        for (let i = 1; i <= numPages; i++) {
-            const dim = pageDimensions[i - 1];
-            const info = pageWrappers.get(i);
-            if (!info) continue;
+        recomputeCompanionOffsets();
 
-            const isCustomSize = info.customSize || Math.abs(dim.width - baseDefaultDim.width) > 0.5 || Math.abs(dim.height - baseDefaultDim.height) > 0.5;
+        const maxWidth = Math.max(defaultW, Math.round(cpMaxBaseWidth * effectiveScale));
+        for (const [pageNum, info] of pageWrappers) {
+            const dim = pageDimensions[pageNum - 1];
+            if (!dim) continue;
+            const isCustomSize = info.customSize || cpCustomSizePages.has(pageNum);
             if (isCustomSize) {
-                const w = Math.round(dim.width * effectiveScale);
-                const h = Math.round(dim.height * effectiveScale);
-                if (w > maxWidth) maxWidth = w;
-                info.wrapper.style.width = w + 'px';
-                info.wrapper.style.height = h + 'px';
+                info.wrapper.style.width = Math.round(dim.width * effectiveScale) + 'px';
+                info.wrapper.style.height = Math.round(dim.height * effectiveScale) + 'px';
             }
-
             if (changed && (info.rendered || info.rendering || info.wrapper.dataset.renderedScale)) {
                 info.version++;
                 info.rendered = false;
@@ -1540,6 +1658,7 @@
                 if (layerScale) info.textLayer.style.transform = `scale(${effectiveScale / layerScale})`;
             }
         }
+        updateCompanionSpacers();
         pagesContainer.style.width = Math.max(viewportEl.clientWidth - 24, maxWidth) + 'px';
         restorePosition(position);
         scheduleVisiblePages();
@@ -1577,12 +1696,15 @@
         if (renderFrame !== null) return;
         renderFrame = requestAnimationFrame(() => {
             renderFrame = null;
-            if (!isOpen || isCollapsed || !companionDoc) return;
+            if (!isOpen || isCollapsed || !companionDoc || !numPages) return;
+            const visibleList = getVisiblePages();
+            syncMountedPageWindow(visibleList[0], visibleList[visibleList.length - 1]);
             const view = viewportEl.getBoundingClientRect();
-            const visible = new Set(getVisiblePages());
+            const visible = new Set(visibleList);
             for (const [pageNum, info] of pageWrappers) {
-                if (visible.has(pageNum)) renderPage(pageNum);
-                else {
+                if (visible.has(pageNum)) {
+                    renderPage(pageNum);
+                } else {
                     if (!info.rendered && !info.rendering && info.canvas.width <= 1) continue;
                     const rect = info.wrapper.getBoundingClientRect();
                     if (rect.bottom < view.top - 1200 || rect.top > view.bottom + 1200) recyclePage(pageNum);
@@ -1591,22 +1713,20 @@
         });
     }
 
-    // ---------- 获取当前进入视口的页码 ----------
+    // ---------- 获取当前进入视口的页码（基于前缀和数组 O(log N) 二分，无需挂载全量 DOM） ----------
     function getLayoutViewportDelta() {
-        const firstInfo = pageWrappers.get(1);
-        if (!firstInfo) return null;
-        return firstInfo.wrapper.getBoundingClientRect().top - firstInfo.wrapper.offsetTop;
+        if (!pagesContainer || !numPages) return null;
+        return pagesContainer.getBoundingClientRect().top;
     }
 
     function findFirstPageBottomAfter(targetY, delta) {
+        if (!numPages || cpPageHeights.length < numPages) return -1;
         let lo = 1;
         let hi = numPages;
         let ans = -1;
         while (lo <= hi) {
             const mid = (lo + hi) >> 1;
-            const info = pageWrappers.get(mid);
-            if (!info) break;
-            const bottom = info.wrapper.offsetTop + delta + info.wrapper.offsetHeight;
+            const bottom = delta + cpPageOffsets[mid - 1] + cpPageHeights[mid - 1];
             if (bottom >= targetY) {
                 ans = mid;
                 hi = mid - 1;
@@ -1618,7 +1738,7 @@
     }
 
     function getVisiblePages() {
-        if (!viewportEl || !numPages || !pageWrappers.size || panel?.hidden) return [currentPage];
+        if (!viewportEl || !numPages || panel?.hidden) return [currentPage];
         const delta = getLayoutViewportDelta();
         if (delta === null) return [currentPage];
         const viewRect = viewportEl.getBoundingClientRect();
@@ -1626,9 +1746,7 @@
         const startPage = findFirstPageBottomAfter(viewRect.top - 100, delta);
         if (startPage !== -1) {
             for (let p = startPage; p <= numPages; p++) {
-                const info = pageWrappers.get(p);
-                if (!info) break;
-                const top = info.wrapper.offsetTop + delta;
+                const top = delta + cpPageOffsets[p - 1];
                 if (top > viewRect.bottom + 100) break;
                 visible.push(p);
             }
@@ -1642,7 +1760,7 @@
         if (isNavigating) return;
         if (scrollDebounceTimer) clearTimeout(scrollDebounceTimer);
         scrollDebounceTimer = setTimeout(() => {
-            if (isNavigating || !viewportEl || !numPages || !pageWrappers.size) return;
+            if (isNavigating || !viewportEl || !numPages) return;
             const delta = getLayoutViewportDelta();
             if (delta === null) return;
             const viewRect = viewportEl.getBoundingClientRect();
@@ -1671,12 +1789,16 @@
         clearTimeout(navigatingTimer);
         navigatingTimer = setTimeout(() => { isNavigating = false; }, 350);
 
-        const info = pageWrappers.get(targetPage);
-        if (info) {
-            const nearby = Math.abs(info.wrapper.offsetTop - viewportEl.scrollTop) < viewportEl.clientHeight * 1.5;
-            viewportEl.scrollTo({ top: info.wrapper.offsetTop, left: 0, behavior: smooth && nearby && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant' });
-            renderPage(targetPage);
-        }
+        syncMountedPageWindow(targetPage, targetPage);
+        const targetTop = cpPageOffsets[targetPage - 1] || 0;
+        const nearby = Math.abs(targetTop - viewportEl.scrollTop) < viewportEl.clientHeight * 1.5;
+        viewportEl.scrollTo({
+            top: targetTop,
+            left: 0,
+            behavior: smooth && nearby && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant'
+        });
+        syncMountedPageWindow(targetPage, targetPage);
+        renderPage(targetPage);
         saveState();
     }
 

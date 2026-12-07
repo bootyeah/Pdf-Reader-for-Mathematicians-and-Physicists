@@ -175,24 +175,91 @@
         const r = canvas.getBoundingClientRect(), s = Math.max(0.01, Math.min(r.width / bw, r.height / bh));
         return { r, s, x: (r.width - bw * s) / 2, y: (r.height - bh * s) / 2 };
     }
+    const padStaticCache = new WeakMap();
+    let padDrawRaf = 0;
+    function drawPadStroke(ctx, st) {
+        if (!st?.p?.length) return;
+        ctx.strokeStyle = ctx.fillStyle = st.k === 'eraser' ? 'white' : '#172033';
+        ctx.lineWidth = st.w; ctx.lineCap = ctx.lineJoin = 'round';
+        ctx.beginPath(); ctx.moveTo(...st.p[0]);
+        for (let i = 1; i < st.p.length; i++) ctx.lineTo(...st.p[i]);
+        ctx.stroke();
+        ctx.beginPath(); ctx.arc(...st.p[0], st.w / 2, 0, Math.PI * 2); ctx.fill();
+    }
     function draw(canvas, board, view = null) {
         const frame = view || { x: 0, y: 0, w: board.w, h: board.h };
         const { r, s, x, y } = mapping(canvas, frame); if (!r.width || !r.height) return;
         const dpr = devicePixelRatio || 1;
-        canvas.width = Math.round(r.width * dpr); canvas.height = Math.round(r.height * dpr);
-        const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
-        ctx.fillStyle = view ? 'white' : '#f1f5f9'; ctx.fillRect(0, 0, r.width, r.height);
-        ctx.translate(x, y); ctx.scale(s, s); ctx.translate(-frame.x, -frame.y);
-        ctx.fillStyle = 'white'; ctx.fillRect(0, 0, board.w, board.h);
-        ctx.beginPath(); ctx.rect(0, 0, board.w, board.h); ctx.clip();
-        for (const st of board.strokes || []) {
-            if (!st.p?.length) continue;
-            ctx.strokeStyle = ctx.fillStyle = st.k === 'eraser' ? 'white' : '#172033';
-            ctx.lineWidth = st.w; ctx.lineCap = ctx.lineJoin = 'round';
-            ctx.beginPath(); ctx.moveTo(...st.p[0]);
-            for (let i = 1; i < st.p.length; i++) ctx.lineTo(...st.p[i]);
-            ctx.stroke();
-            ctx.beginPath(); ctx.arc(...st.p[0], st.w / 2, 0, Math.PI * 2); ctx.fill();
+        const targetW = Math.round(r.width * dpr), targetH = Math.round(r.height * dpr);
+        if (canvas.width !== targetW) canvas.width = targetW;
+        if (canvas.height !== targetH) canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        const strokes = board.strokes || [];
+        const applyBoardTransform = (tctx) => {
+            tctx.scale(dpr, dpr);
+            tctx.translate(x, y); tctx.scale(s, s); tctx.translate(-frame.x, -frame.y);
+            tctx.beginPath(); tctx.rect(0, 0, board.w, board.h); tctx.clip();
+        };
+        const paintBase = (tctx) => {
+            tctx.save();
+            tctx.scale(dpr, dpr);
+            tctx.fillStyle = view ? 'white' : '#f1f5f9'; tctx.fillRect(0, 0, r.width, r.height);
+            tctx.translate(x, y); tctx.scale(s, s); tctx.translate(-frame.x, -frame.y);
+            tctx.fillStyle = 'white'; tctx.fillRect(0, 0, board.w, board.h);
+            tctx.restore();
+        };
+        if (!view && strokes.length > 1) {
+            const completedCount = strokes.length - 1;
+            const geomKey = `${targetW}x${targetH}|${dpr}|${board.w}x${board.h}|${x.toFixed(2)},${y.toFixed(2)},${s.toFixed(5)}`;
+            const firstRef = strokes[0], lastDoneRef = strokes[completedCount - 1];
+            let cache = padStaticCache.get(canvas);
+            if (!cache) {
+                cache = { layer: document.createElement('canvas'), geomKey: '', count: 0, firstRef: null, lastRef: null };
+                padStaticCache.set(canvas, cache);
+            }
+            const layer = cache.layer;
+            if (layer.width !== targetW) layer.width = targetW;
+            if (layer.height !== targetH) layer.height = targetH;
+            const lctx = layer.getContext('2d');
+            if (cache.geomKey === geomKey && cache.count === completedCount && cache.firstRef === firstRef && cache.lastRef === lastDoneRef) {
+                // Static completed strokes unchanged
+            } else if (cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.firstRef === firstRef && cache.lastRef === strokes[completedCount - 2]) {
+                lctx.save();
+                lctx.setTransform(1, 0, 0, 1, 0, 0);
+                applyBoardTransform(lctx);
+                drawPadStroke(lctx, lastDoneRef);
+                lctx.restore();
+                cache.count = completedCount;
+                cache.lastRef = lastDoneRef;
+            } else {
+                lctx.setTransform(1, 0, 0, 1, 0, 0);
+                lctx.clearRect(0, 0, targetW, targetH);
+                paintBase(lctx);
+                lctx.save();
+                applyBoardTransform(lctx);
+                for (let i = 0; i < completedCount; i++) drawPadStroke(lctx, strokes[i]);
+                lctx.restore();
+                cache.geomKey = geomKey;
+                cache.count = completedCount;
+                cache.firstRef = firstRef;
+                cache.lastRef = lastDoneRef;
+            }
+            ctx.clearRect(0, 0, targetW, targetH);
+            ctx.drawImage(layer, 0, 0);
+            ctx.save();
+            applyBoardTransform(ctx);
+            drawPadStroke(ctx, strokes[completedCount]);
+            ctx.restore();
+            return;
+        }
+        ctx.clearRect(0, 0, targetW, targetH);
+        paintBase(ctx);
+        if (strokes.length > 0) {
+            ctx.save();
+            applyBoardTransform(ctx);
+            for (const st of strokes) drawPadStroke(ctx, st);
+            ctx.restore();
         }
     }
     function drawPhone() {
@@ -212,25 +279,44 @@
         drawPhone();
     };
     const pad = $('pad');
+    function schedulePadDraw() {
+        if (padDrawRaf) return;
+        padDrawRaf = requestAnimationFrame(() => {
+            padDrawRaf = 0;
+            if (activeMode === 'handwriting') draw(pad, doc);
+        });
+    }
+    function flushPadDraw() {
+        if (padDrawRaf) {
+            cancelAnimationFrame(padDrawRaf);
+            padDrawRaf = 0;
+        }
+        draw(pad, doc);
+    }
     function point(e) { const m = mapping(pad, doc); return [Math.max(0, Math.min(doc.w, (e.clientX - m.r.left - m.x) / m.s)), Math.max(0, Math.min(doc.h, (e.clientY - m.r.top - m.y) / m.s))]; }
     pad.addEventListener('pointerdown', e => {
         if (e.button !== 0 || stroke) return; e.preventDefault(); cancelRequest(); clearResult(); status();
         pad.focus({ preventScroll: true });
         if (!doc.strokes.length) { const r = pad.getBoundingClientRect(); doc.w = Math.max(1, r.width * 2); doc.h = Math.max(1, r.height * 2); }
         stroke = { k: eraser ? 'eraser' : 'pen', w: eraser ? 28 : 5, p: [point(e)], pointer: e.pointerId };
-        doc.strokes.push(stroke); pad.setPointerCapture(e.pointerId); draw(pad, doc);
+        doc.strokes.push(stroke); pad.setPointerCapture(e.pointerId); flushPadDraw();
     });
     pad.addEventListener('pointermove', e => {
         if (!stroke || stroke.pointer !== e.pointerId) return;
         const points = e.getCoalescedEvents?.();
         for (const p of (points?.length ? points : [e])) stroke.p.push(point(p));
-        draw(pad, doc);
+        schedulePadDraw();
     });
-    for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(event, e => { if (stroke?.pointer === e.pointerId) stroke = null; });
-    new ResizeObserver(() => { if (activeMode === 'handwriting') draw(pad, doc); }).observe(pad);
+    for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(event, e => {
+        if (stroke?.pointer === e.pointerId) {
+            stroke = null;
+            flushPadDraw();
+        }
+    });
+    new ResizeObserver(() => { if (activeMode === 'handwriting') flushPadDraw(); }).observe(pad);
     new ResizeObserver(() => { if (activeMode === 'phone') drawPhone(); }).observe($('phone-pad'));
-    $('undo').onclick = () => { cancelRequest(); doc.strokes.pop(); clearResult(); draw(pad, doc); };
-    $('clear').onclick = () => { cancelRequest(); doc.strokes = []; clearResult(); status(); draw(pad, doc); };
+    $('undo').onclick = () => { cancelRequest(); doc.strokes.pop(); clearResult(); flushPadDraw(); };
+    $('clear').onclick = () => { cancelRequest(); doc.strokes = []; clearResult(); status(); flushPadDraw(); };
     function updatePen() {
         $('pen').setAttribute('aria-pressed', String(eraser));
         $('pen').innerHTML = eraser ? '<i class="ph ph-pencil-simple text-xs"></i><span>画笔</span>' : '<i class="ph ph-eraser text-xs"></i><span>橡皮</span>';

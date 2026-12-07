@@ -30,6 +30,12 @@ SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+WM_GETTEXT = 0x000D
+SMTO_BLOCK = 0x0001
+SMTO_ABORTIFHUNG = 0x0002
+_TITLE_TIMEOUT_MS = 40
+_WIN32_APIS_LOCK = threading.Lock()
+_CACHED_WIN32_APIS = None
 
 _EXCLUDED_CLASSES = frozenset({
     'Progman',
@@ -82,15 +88,16 @@ _TRAY_IM_TITLES = frozenset({
 })
 
 
-def _win32_apis():
-    if os.name != 'nt':
-        return None
+def _init_real_win32_apis():
     import ctypes
     from ctypes import wintypes
 
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    dwmapi = getattr(ctypes.windll, 'dwmapi', None)
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    try:
+        dwmapi = ctypes.WinDLL('dwmapi', use_last_error=True)
+    except Exception:
+        dwmapi = None
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
@@ -104,6 +111,15 @@ def _win32_apis():
     user32.GetWindowTextLengthW.restype = ctypes.c_int
     user32.GetWindowTextW.argtypes = [ctypes.c_ssize_t, wintypes.LPWSTR, ctypes.c_int]
     user32.GetWindowTextW.restype = ctypes.c_int
+    user32.InternalGetWindowText.argtypes = [ctypes.c_ssize_t, wintypes.LPWSTR, ctypes.c_int]
+    user32.InternalGetWindowText.restype = ctypes.c_int
+    user32.IsHungAppWindow.argtypes = [ctypes.c_ssize_t]
+    user32.IsHungAppWindow.restype = wintypes.BOOL
+    user32.SendMessageTimeoutW.argtypes = [
+        ctypes.c_ssize_t, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
     user32.GetClassNameW.argtypes = [ctypes.c_ssize_t, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClassNameW.restype = ctypes.c_int
     user32.GetWindowLongW.argtypes = [ctypes.c_ssize_t, ctypes.c_int]
@@ -134,6 +150,7 @@ def _win32_apis():
         wintypes.UINT, wintypes.UINT, wintypes.UINT,
     ]
     user32.PeekMessageW.restype = wintypes.BOOL
+    user32._is_real_win32 = True
 
     kernel32.GetConsoleWindow.restype = wintypes.HWND
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
@@ -155,12 +172,58 @@ def _win32_apis():
     return ctypes, wintypes, user32, kernel32, dwmapi, WNDENUMPROC
 
 
-def _process_app_name(ctypes, wintypes, user32, kernel32, hwnd):
-    pid = wintypes.DWORD(0)
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    if not pid.value:
+def _win32_apis():
+    if os.name != 'nt':
+        return None
+    global _CACHED_WIN32_APIS
+    if _CACHED_WIN32_APIS is not None:
+        return _CACHED_WIN32_APIS
+    with _WIN32_APIS_LOCK:
+        if _CACHED_WIN32_APIS is None:
+            _CACHED_WIN32_APIS = _init_real_win32_apis()
+    return _CACHED_WIN32_APIS
+
+
+def _read_window_title_nonblocking(ctypes, wintypes, user32, hwnd):
+    if getattr(user32, '_is_real_win32', None) is True:
+        buf = ctypes.create_unicode_buffer(512)
+        try:
+            n = user32.InternalGetWindowText(hwnd, buf, 512)
+            if n > 0:
+                return (buf.value or '').strip()
+        except Exception:
+            pass
+        try:
+            if user32.IsHungAppWindow(hwnd):
+                return ''
+            result = ctypes.c_size_t(0)
+            ok = user32.SendMessageTimeoutW(
+                hwnd,
+                WM_GETTEXT,
+                512,
+                ctypes.cast(buf, ctypes.c_void_p).value or 0,
+                SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                _TITLE_TIMEOUT_MS,
+                ctypes.byref(result),
+            )
+            if ok and result.value > 0:
+                return (buf.value or '').strip()
+        except Exception:
+            pass
         return ''
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ''
+    title_buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, title_buf, length + 1)
+    return (title_buf.value or '').strip()
+
+
+def _query_process_name_by_pid(ctypes, wintypes, kernel32, pid_val):
+    if not pid_val:
+        return ''
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
     if not handle:
         return ''
     try:
@@ -175,6 +238,15 @@ def _process_app_name(ctypes, wintypes, user32, kernel32, hwnd):
     finally:
         kernel32.CloseHandle(handle)
     return ''
+
+
+def _process_app_name(ctypes, wintypes, user32, kernel32, hwnd):
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _query_process_name_by_pid(ctypes, wintypes, kernel32, pid.value)
+
+
+_DEFAULT_PROCESS_APP_NAME = _process_app_name
 
 
 def _is_cloaked(ctypes, dwmapi, hwnd):
@@ -226,26 +298,22 @@ def list_windows():
 
     visible_items = []
     tray_candidates = []
+    pid_app_cache = {}
+    use_pid_cache = (_process_app_name is _DEFAULT_PROCESS_APP_NAME)
 
     def _visit(raw_hwnd, _):
         hwnd = int(raw_hwnd or 0)
         if not hwnd or hwnd == console_hwnd:
             return True
 
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-
-        title_buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, title_buf, length + 1)
-        title = (title_buf.value or '').strip()
-        if not title or any(marker in title for marker in _READER_TITLE_MARKERS):
-            return True
-
         cls_buf = ctypes.create_unicode_buffer(128)
         user32.GetClassNameW(hwnd, cls_buf, 128)
         class_name = cls_buf.value or ''
         if class_name in _EXCLUDED_CLASSES:
+            return True
+
+        title = _read_window_title_nonblocking(ctypes, wintypes, user32, hwnd)
+        if not title or any(marker in title for marker in _READER_TITLE_MARKERS):
             return True
 
         if _is_cloaked(ctypes, dwmapi, hwnd):
@@ -276,7 +344,17 @@ def list_windows():
                 _PINNED_HWNDS.discard(hwnd)
             pinned_snapshot.discard(hwnd)
 
-        app_name = _process_app_name(ctypes, wintypes, user32, kernel32, hwnd)
+        if use_pid_cache:
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pid_val = int(pid.value or 0)
+            if pid_val in pid_app_cache:
+                app_name = pid_app_cache[pid_val]
+            else:
+                app_name = _query_process_name_by_pid(ctypes, wintypes, kernel32, pid_val)
+                pid_app_cache[pid_val] = app_name
+        else:
+            app_name = _process_app_name(ctypes, wintypes, user32, kernel32, hwnd)
 
         if not visible:
             w, h = _window_dimensions(ctypes, wintypes, user32, hwnd)

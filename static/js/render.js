@@ -518,6 +518,9 @@
         // ==============================================================================
         const TIKZ_CACHE_LIMIT = 60;          // 最多缓存多少张矢量图（每张几十 KB 量级）
         const TIKZ_CACHE = new Map();         // key -> {status, dataUrl, error, settleHandlers}
+        const TIKZ_MAX_CONCURRENT_FETCH = 2;  // 限制前端并发编译请求数，避免占满同源 HTTP 连接池
+        let tikzActiveFetches = 0;
+        const tikzFetchQueue = [];
 
         function tikzEnvPattern() {
             const envs = (typeof LATEX_CONFIG !== 'undefined' && LATEX_CONFIG.environments && LATEX_CONFIG.environments.length)
@@ -614,21 +617,12 @@
             }
         }
 
-        // 编译一段 TikZ（带按内容缓存 + 进行中请求合并）。
-        // 返回 entry：{status:'pending'|'done'|'error', dataUrl, error, key}；
-        // onSettle 只在这次编译真正出结果时回调一次（重复传入同一个函数会被忽略）。
-        function requestTikzSvg(tikzCode, opts, onSettle) {
-            const tex = buildStandaloneTex(tikzCode, opts);
-            if (!tex) return { status: 'error', error: '空的 TikZ 代码', key: '' };
-
-            const key = tikzCacheKey(tex);
-            let entry = TIKZ_CACHE.get(key);
-            if (!entry) {
-                entry = { key: key, status: 'pending', dataUrl: '', error: '', settleHandlers: [] };
-                TIKZ_CACHE.set(key, entry);
-                trimTikzCache();
-
-                fetch('/api/render-tikz', { method: 'POST', body: tex })
+        function pumpTikzFetchQueue() {
+            while (tikzActiveFetches < TIKZ_MAX_CONCURRENT_FETCH && tikzFetchQueue.length > 0) {
+                const task = tikzFetchQueue.shift();
+                const entry = task.entry;
+                tikzActiveFetches++;
+                fetch('/api/render-tikz', { method: 'POST', body: task.tex })
                     .then(function (response) {
                         if (response.ok) return response.text();
                         return response.text().then(function (detail) {
@@ -645,12 +639,32 @@
                         console.error('Local TikZ Render Error:', e);
                     })
                     .then(function () {
+                        tikzActiveFetches = Math.max(0, tikzActiveFetches - 1);
+                        pumpTikzFetchQueue();
                         const handlers = entry.settleHandlers.slice();
                         entry.settleHandlers.length = 0;
                         handlers.forEach(function (fn) {
                             try { fn(entry); } catch (err) { console.warn(err); }
                         });
                     });
+            }
+        }
+
+        // 编译一段 TikZ（带按内容缓存 + 进行中请求合并 + 客户端并发排队）。
+        // 返回 entry：{status:'pending'|'done'|'error', dataUrl, error, key}；
+        // onSettle 只在这次编译真正出结果时回调一次（重复传入同一个函数会被忽略）。
+        function requestTikzSvg(tikzCode, opts, onSettle) {
+            const tex = buildStandaloneTex(tikzCode, opts);
+            if (!tex) return { status: 'error', error: '空的 TikZ 代码', key: '' };
+
+            const key = tikzCacheKey(tex);
+            let entry = TIKZ_CACHE.get(key);
+            if (!entry) {
+                entry = { key: key, status: 'pending', dataUrl: '', error: '', settleHandlers: [] };
+                TIKZ_CACHE.set(key, entry);
+                trimTikzCache();
+                tikzFetchQueue.push({ tex: tex, entry: entry });
+                pumpTikzFetchQueue();
             }
             if (onSettle && entry.status === 'pending' && entry.settleHandlers.indexOf(onSettle) === -1) {
                 entry.settleHandlers.push(onSettle);
@@ -755,6 +769,161 @@
             if (data) applyTextAnnotationSize(div, anno, data.w, data.h);
         }
 
+        // 全局共享 KaTeX 公式 HTML LRU 缓存（供批注、旁侧预览、思维导图、AI 对话复用）
+        const SHARED_KATEX_CACHE_LIMIT = 1600;
+        const SHARED_KATEX_HTML_CACHE = new Map();
+        const DEFAULT_KATEX_DELIMITERS = [
+            { left: '$$', right: '$$', display: true },
+            { left: '$', right: '$', display: false },
+            { left: '\\(', right: '\\)', display: false },
+            { left: '\\[', right: '\\]', display: true }
+        ];
+        const DEFAULT_KATEX_IGNORED_TAGS = new Set(['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option']);
+
+        function renderCachedKatexHtml(tex, displayMode) {
+            const src = String(tex == null ? '' : tex);
+            const key = (displayMode ? 'D:' : 'I:') + src;
+            const cached = SHARED_KATEX_HTML_CACHE.get(key);
+            if (cached !== undefined) {
+                SHARED_KATEX_HTML_CACHE.delete(key);
+                SHARED_KATEX_HTML_CACHE.set(key, cached);
+                return cached;
+            }
+            if (typeof window.katex === 'undefined' || typeof window.katex.renderToString !== 'function') {
+                return '';
+            }
+            const html = window.katex.renderToString(src, {
+                displayMode: Boolean(displayMode),
+                throwOnError: false,
+                strict: false
+            });
+            if (SHARED_KATEX_HTML_CACHE.size >= SHARED_KATEX_CACHE_LIMIT) {
+                SHARED_KATEX_HTML_CACHE.delete(SHARED_KATEX_HTML_CACHE.keys().next().value);
+            }
+            SHARED_KATEX_HTML_CACHE.set(key, html);
+            return html;
+        }
+
+        function findKatexClosingDelimiter(delimiter, text, startIndex) {
+            let index = startIndex;
+            let braceLevel = 0;
+            const delimLength = delimiter.length;
+            while (index < text.length) {
+                const ch = text[index];
+                if (braceLevel <= 0 && text.slice(index, index + delimLength) === delimiter) {
+                    return index;
+                }
+                if (ch === '\\') {
+                    index++;
+                } else if (ch === '{') {
+                    braceLevel++;
+                } else if (ch === '}') {
+                    braceLevel--;
+                }
+                index++;
+            }
+            return -1;
+        }
+
+        function splitTextByKatexDelimiters(text, delimiters) {
+            const segments = [];
+            const leftPattern = new RegExp('(' + delimiters.map(d => d.left.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')).join('|') + ')');
+            let remaining = text;
+            let pos;
+            while ((pos = remaining.search(leftPattern)) !== -1) {
+                if (pos > 0) {
+                    segments.push({ type: 'text', data: remaining.slice(0, pos) });
+                    remaining = remaining.slice(pos);
+                }
+                const delimIdx = delimiters.findIndex(d => remaining.startsWith(d.left));
+                if (delimIdx === -1) break;
+                const delim = delimiters[delimIdx];
+                const endIdx = findKatexClosingDelimiter(delim.right, remaining, delim.left.length);
+                if (endIdx === -1) break;
+                const rawData = remaining.slice(0, endIdx + delim.right.length);
+                const mathData = /^\\begin\{/.test(rawData) ? rawData : remaining.slice(delim.left.length, endIdx);
+                segments.push({ type: 'math', data: mathData, rawData, display: Boolean(delim.display) });
+                remaining = remaining.slice(endIdx + delim.right.length);
+            }
+            if (remaining !== '') {
+                segments.push({ type: 'text', data: remaining });
+            }
+            return segments;
+        }
+
+        function renderMathInElementCached(element, opts) {
+            if (!element) return;
+            const options = opts || {};
+            if (typeof window.katex === 'undefined' || typeof window.katex.renderToString !== 'function'
+                || options.throwOnError === true || typeof options.preProcess === 'function'
+                || (options.macros && Object.keys(options.macros).length > 0)) {
+                if (typeof window.renderMathInElement === 'function') {
+                    window.renderMathInElement(element, options);
+                }
+                return;
+            }
+            const delimiters = options.delimiters || DEFAULT_KATEX_DELIMITERS;
+            const ignoredTags = options.ignoredTags
+                ? new Set(options.ignoredTags.map(t => String(t).toLowerCase()))
+                : DEFAULT_KATEX_IGNORED_TAGS;
+            const ignoredClasses = Array.isArray(options.ignoredClasses) ? options.ignoredClasses : [];
+
+            const walkNode = (parent) => {
+                for (let i = 0; i < parent.childNodes.length; i++) {
+                    const child = parent.childNodes[i];
+                    if (child.nodeType === Node.TEXT_NODE) {
+                        let combined = child.textContent;
+                        let sibling = child.nextSibling;
+                        let extraCount = 0;
+                        while (sibling && sibling.nodeType === Node.TEXT_NODE) {
+                            combined += sibling.textContent;
+                            sibling = sibling.nextSibling;
+                            extraCount++;
+                        }
+                        if (!combined || (!combined.includes('$') && !combined.includes('\\'))) {
+                            i += extraCount;
+                            continue;
+                        }
+                        const segments = splitTextByKatexDelimiters(combined, delimiters);
+                        if (segments.length === 1 && segments[0].type === 'text') {
+                            i += extraCount;
+                            continue;
+                        }
+                        const fragment = document.createDocumentFragment();
+                        for (let s = 0; s < segments.length; s++) {
+                            const seg = segments[s];
+                            if (seg.type === 'text') {
+                                fragment.appendChild(document.createTextNode(seg.data));
+                            } else {
+                                const html = renderCachedKatexHtml(seg.data, seg.display);
+                                if (html) {
+                                    const span = document.createElement('span');
+                                    span.innerHTML = html;
+                                    fragment.appendChild(span);
+                                } else {
+                                    fragment.appendChild(document.createTextNode(seg.rawData));
+                                }
+                            }
+                        }
+                        for (let k = 0; k < extraCount; k++) {
+                            if (child.nextSibling) child.nextSibling.remove();
+                        }
+                        const addedCount = fragment.childNodes.length;
+                        parent.replaceChild(fragment, child);
+                        i += addedCount - 1;
+                    } else if (child.nodeType === Node.ELEMENT_NODE) {
+                        if (ignoredTags.has(child.nodeName.toLowerCase())) continue;
+                        if (ignoredClasses.length > 0 && ignoredClasses.some(cls => child.classList.contains(cls))) continue;
+                        walkNode(child);
+                    }
+                }
+            };
+            walkNode(element);
+        }
+
+        window.renderCachedKatexHtml = renderCachedKatexHtml;
+        window.renderMathInElementCached = renderMathInElementCached;
+
         function renderLatex(element, anno = null, pageNum = null) {
             if (element.classList.contains('text-annotation')) {
                 textAnnotationSources.set(element, (anno?.text || '').replace(/\r\n?/g, '\n'));
@@ -801,10 +970,10 @@
                 }
             }
 
-            if (window.renderMathInElement) {
+            if (window.renderMathInElementCached || window.renderMathInElement) {
                 try {
-                    renderMathInElement(element, { 
-                        delimiters: [ {left: '$$', right: '$$', display: true}, {left: '$', right: '$', display: false}, {left: '\\(', right: '\\)', display: false}, {left: '\\[', right: '\\]', display: true} ],
+                    (window.renderMathInElementCached || window.renderMathInElement)(element, { 
+                        delimiters: DEFAULT_KATEX_DELIMITERS,
                         throwOnError: false, strict: false, ignoredClasses: ["ignored-by-katex"]
                     });
                 } catch(e) { console.warn("KaTeX render error", e); }

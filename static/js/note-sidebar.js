@@ -492,10 +492,17 @@
             if (phantomMemo.div === div && div.isConnected
                 && phantomMemo.annotationId === annotationId && phantomMemo.pageNum === pageNum
                 && phantomMemo.version === textAnnotationRenderVersion
-                && phantomMemo.text === source && phantomMemo.injectedHtml === nextHtml
-                && phantomCursorIn(div)) {
-                phantomMemo.cursor = index;
-                return;
+                && phantomMemo.text === source) {
+                if (phantomMemo.injectedHtml === nextHtml && phantomCursorIn(div)) {
+                    phantomMemo.cursor = index;
+                    return;
+                }
+                if (!isPlaceholder && typeof window.relocatePlainTextPhantom === 'function'
+                    && window.relocatePlainTextPhantom(div, source, index, 'phantom-cursor')) {
+                    phantomMemo.cursor = index;
+                    phantomMemo.injectedHtml = nextHtml;
+                    return;
+                }
             }
 
             if (isPlaceholder) {
@@ -678,12 +685,15 @@
                     const nextHtml = isPlaceholder
                         ? `<span id="phantom-cursor" style="display:inline-block;width:0px;height:1em;vertical-align:middle;">&#8203;</span><span style="color:#9ca3af;">点击编辑文本</span>`
                         : (injectPhantomCursor(newText, cursorPos) || '');
-                    const sameDom = !contentChanged && phantomMemo.div === textDiv && textDiv.isConnected
+                    const sameText = !contentChanged && phantomMemo.div === textDiv && textDiv.isConnected
                         && phantomMemo.annotationId === targetId && phantomMemo.pageNum === targetPage
                         && phantomMemo.version === textAnnotationRenderVersion
-                        && phantomMemo.text === newText && phantomMemo.injectedHtml === nextHtml
-                        && phantomCursorIn(textDiv);
-                    if (!sameDom) {
+                        && phantomMemo.text === newText;
+                    const sameDom = sameText && phantomMemo.injectedHtml === nextHtml && phantomCursorIn(textDiv);
+                    const relocatedPlain = !sameDom && sameText && !isPlaceholder
+                        && typeof window.relocatePlainTextPhantom === 'function'
+                        && window.relocatePlainTextPhantom(textDiv, newText, cursorPos, 'phantom-cursor');
+                    if (!sameDom && !relocatedPlain) {
                         if (isPlaceholder) {
                             textDiv.innerHTML = nextHtml;
                             textDiv.style.color = '#9ca3af';

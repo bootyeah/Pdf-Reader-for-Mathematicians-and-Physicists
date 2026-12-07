@@ -85,11 +85,15 @@
             if (closed || (input.value === lastText && index === lastCursor)) return;
             const nextText = input.value;
             const nextInjectedHtml = injectPhantomCursor(nextText, index, 'latex-preview-phantom');
-            const sameDom = nextText === lastText && nextInjectedHtml === lastInjectedHtml && body.childNodes.length > 0;
+            const sameText = nextText === lastText && body.childNodes.length > 0;
+            const sameDom = sameText && nextInjectedHtml === lastInjectedHtml;
+            const relocatedPlain = !sameDom && sameText && Boolean(nextText)
+                && typeof window.relocatePlainTextPhantom === 'function'
+                && window.relocatePlainTextPhantom(body, nextText, index, 'latex-preview-phantom');
             lastText = nextText;
             lastCursor = index;
-            if (!sameDom) {
-                lastInjectedHtml = nextInjectedHtml;
+            lastInjectedHtml = nextInjectedHtml;
+            if (!sameDom && !relocatedPlain) {
                 body.classList.toggle('is-empty', !lastText.trim());
                 // 独立的幻影节点命名，避免与正文红标的清理、定位相互干扰。
                 body.innerHTML = nextInjectedHtml;

@@ -331,22 +331,92 @@
             if (label) label.textContent = info.status === 'error' ? '连接未就绪' : '生成配对码…';
         }
     }
+    const drawStaticCache = new WeakMap();
+    const mappedStaticCache = new WeakMap();
+
+    function getStrokeBBox(st) {
+        const pts = st?.p;
+        if (!Array.isArray(pts) || !pts.length) return null;
+        const len = pts.length;
+        const w = Number(st.w) || 3;
+        const p0 = pts[0], pLast = pts[len - 1];
+        const cached = st._bbox;
+        if (cached && cached.len === len && cached.w === w
+            && cached.x0 === p0[0] && cached.y0 === p0[1]
+            && cached.x1 === pLast[0] && cached.y1 === pLast[1]) {
+            return cached;
+        }
+        const radius = Math.max(0.5, w / 2);
+        let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+        for (let i = 0; i < len; i++) {
+            const x = pts[i][0], y = pts[i][1];
+            if (x - radius < left) left = x - radius;
+            if (y - radius < top) top = y - radius;
+            if (x + radius > right) right = x + radius;
+            if (y + radius > bottom) bottom = y + radius;
+        }
+        const box = { left, top, right, bottom, len, w, x0: p0[0], y0: p0[1], x1: pLast[0], y1: pLast[1] };
+        st._bbox = box;
+        return box;
+    }
+
+    function hashStrokeStep(h, st) {
+        const b = getStrokeBBox(st);
+        let v = h >>> 0;
+        const mix = (n) => {
+            v ^= (n | 0);
+            v = Math.imul(v, 16777619) >>> 0;
+        };
+        if (!b) {
+            mix(0);
+            return v;
+        }
+        mix(b.len);
+        mix(Math.round(b.w * 100));
+        mix(Math.round(b.x0 * 10));
+        mix(Math.round(b.y0 * 10));
+        mix(Math.round(b.x1 * 10));
+        mix(Math.round(b.y1 * 10));
+        mix(st.k === 'eraser' ? 1 : 2);
+        const c = st.c || '';
+        for (let i = 0; i < c.length; i++) mix(c.charCodeAt(i));
+        return v;
+    }
+
+    function drawSingleBoardStroke(ctx, st) {
+        if (!st?.p?.length) return;
+        ctx.strokeStyle = ctx.fillStyle = st.k === 'eraser' ? 'white' : (st.c || '#172033');
+        ctx.lineWidth = st.w;
+        ctx.lineCap = ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(...st.p[0]);
+        for (let i = 1; i < st.p.length; i++) ctx.lineTo(...st.p[i]);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(...st.p[0], st.w / 2, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
     function draw(canvas, board, whole = false, fitPadding = null) {
+        if (!canvas) return;
         board ||= { w: 900, h: 400, strokes: [] };
         const boardW = Math.max(1, Number(board.w) || 900);
         const boardH = Math.max(1, Number(board.h) || 400);
         let frame = { x: 0, y: 0, w: boardW, h: boardH };
         const tightFit = !whole && Number.isFinite(fitPadding);
         let padding = 0;
+        const strokes = board.strokes || [];
         if (!whole || board.infinite) {
             let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-            for (const st of board.strokes || []) {
+            for (let i = 0; i < strokes.length; i++) {
+                const st = strokes[i];
                 if (st.k === 'eraser') continue;
-                const radius = Math.max(0.5, (Number(st.w) || 3) / 2);
-                for (const [x, y] of st.p || []) {
-                    left = Math.min(left, x - radius); top = Math.min(top, y - radius);
-                    right = Math.max(right, x + radius); bottom = Math.max(bottom, y + radius);
-                }
+                const b = getStrokeBBox(st);
+                if (!b) continue;
+                if (b.left < left) left = b.left;
+                if (b.top < top) top = b.top;
+                if (b.right > right) right = b.right;
+                if (b.bottom > bottom) bottom = b.bottom;
             }
             if (Number.isFinite(left)) {
                 const margin = tightFit ? 0 : Math.max(24, Math.max(right - left, bottom - top) * .12);
@@ -367,35 +437,110 @@
         const dpr = devicePixelRatio || 1;
         const rawScale = Math.min((r.width - padding * 2) / Math.max(1, frame.w), (r.height - padding * 2) / Math.max(1, frame.h));
         const scale = Math.max(0.01, Math.min(4, Number.isFinite(rawScale) ? rawScale : 1));
-        canvas.width = Math.round(r.width * dpr); canvas.height = Math.round(r.height * dpr);
-        const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
-        ctx.fillStyle = whole && !board.infinite ? '#f1f5f9' : 'white'; ctx.fillRect(0, 0, r.width, r.height);
-        ctx.translate((r.width - frame.w * scale) / 2, (r.height - frame.h * scale) / 2);
-        ctx.scale(scale, scale); ctx.translate(-frame.x, -frame.y);
-        ctx.fillStyle = 'white'; ctx.fillRect(0, 0, boardW, boardH);
-        if (!board.infinite) { ctx.beginPath(); ctx.rect(0, 0, boardW, boardH); ctx.clip(); }
-        for (const st of board.strokes || []) {
-            if (!st.p?.length) continue;
-            ctx.strokeStyle = ctx.fillStyle = st.k === 'eraser' ? 'white' : (st.c || '#172033');
-            ctx.lineWidth = st.w; ctx.lineCap = ctx.lineJoin = 'round';
-            ctx.beginPath(); ctx.moveTo(...st.p[0]);
-            for (let i = 1; i < st.p.length; i++) ctx.lineTo(...st.p[i]);
-            ctx.stroke(); ctx.beginPath(); ctx.arc(...st.p[0], st.w / 2, 0, Math.PI * 2); ctx.fill();
+        const targetW = Math.round(r.width * dpr), targetH = Math.round(r.height * dpr);
+        if (canvas.width !== targetW) canvas.width = targetW;
+        if (canvas.height !== targetH) canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        const tx = (r.width - frame.w * scale) / 2;
+        const ty = (r.height - frame.h * scale) / 2;
+        const bgOuter = whole && !board.infinite ? '#f1f5f9' : 'white';
+
+        const applyBoardTransform = (targetCtx) => {
+            targetCtx.scale(dpr, dpr);
+            targetCtx.translate(tx, ty);
+            targetCtx.scale(scale, scale);
+            targetCtx.translate(-frame.x, -frame.y);
+            if (!board.infinite) {
+                targetCtx.beginPath();
+                targetCtx.rect(0, 0, boardW, boardH);
+                targetCtx.clip();
+            }
+        };
+
+        const paintBaseBackground = (targetCtx) => {
+            targetCtx.save();
+            targetCtx.scale(dpr, dpr);
+            targetCtx.fillStyle = bgOuter;
+            targetCtx.fillRect(0, 0, r.width, r.height);
+            targetCtx.translate(tx, ty);
+            targetCtx.scale(scale, scale);
+            targetCtx.translate(-frame.x, -frame.y);
+            targetCtx.fillStyle = 'white';
+            targetCtx.fillRect(0, 0, boardW, boardH);
+            targetCtx.restore();
+        };
+
+        if (strokes.length > 1) {
+            const completedCount = strokes.length - 1;
+            const geomKey = `${targetW}x${targetH}|${dpr}|${bgOuter}|${board.infinite ? 1 : 0}|${boardW}x${boardH}|${tx.toFixed(2)},${ty.toFixed(2)},${frame.x.toFixed(2)},${frame.y.toFixed(2)},${scale.toFixed(5)}`;
+            let prevHash = 2166136261;
+            for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
+            const fullHash = hashStrokeStep(prevHash, strokes[completedCount - 1]);
+
+            let cache = drawStaticCache.get(canvas);
+            if (!cache) {
+                cache = { layer: document.createElement('canvas'), geomKey: '', count: 0, hash: 0 };
+                drawStaticCache.set(canvas, cache);
+            }
+            const layer = cache.layer;
+            if (layer.width !== targetW) layer.width = targetW;
+            if (layer.height !== targetH) layer.height = targetH;
+            const lctx = layer.getContext('2d');
+
+            if (cache.geomKey === geomKey && cache.count === completedCount && cache.hash === fullHash) {
+                // Static completed strokes unchanged
+            } else if (cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.hash === prevHash) {
+                lctx.save();
+                lctx.setTransform(1, 0, 0, 1, 0, 0);
+                applyBoardTransform(lctx);
+                drawSingleBoardStroke(lctx, strokes[completedCount - 1]);
+                lctx.restore();
+                cache.count = completedCount;
+                cache.hash = fullHash;
+            } else {
+                lctx.setTransform(1, 0, 0, 1, 0, 0);
+                lctx.clearRect(0, 0, targetW, targetH);
+                paintBaseBackground(lctx);
+                lctx.save();
+                applyBoardTransform(lctx);
+                for (let i = 0; i < completedCount; i++) drawSingleBoardStroke(lctx, strokes[i]);
+                lctx.restore();
+                cache.geomKey = geomKey;
+                cache.count = completedCount;
+                cache.hash = fullHash;
+            }
+
+            ctx.clearRect(0, 0, targetW, targetH);
+            ctx.drawImage(layer, 0, 0);
+            ctx.save();
+            applyBoardTransform(ctx);
+            drawSingleBoardStroke(ctx, strokes[completedCount]);
+            ctx.restore();
+            return;
+        }
+
+        ctx.clearRect(0, 0, targetW, targetH);
+        paintBaseBackground(ctx);
+        if (strokes.length === 1) {
+            ctx.save();
+            applyBoardTransform(ctx);
+            drawSingleBoardStroke(ctx, strokes[0]);
+            ctx.restore();
         }
     }
     function getContentBounds(board) {
         let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
         let hasContent = false;
         for (const st of board?.strokes || []) {
-            if (st.k === 'eraser' || !st.p?.length) continue;
-            const radius = (st.w || 3) / 2;
-            for (const [x, y] of st.p) {
-                left = Math.min(left, x - radius);
-                top = Math.min(top, y - radius);
-                right = Math.max(right, x + radius);
-                bottom = Math.max(bottom, y + radius);
-                hasContent = true;
-            }
+            if (st.k === 'eraser') continue;
+            const b = getStrokeBBox(st);
+            if (!b) continue;
+            if (b.left < left) left = b.left;
+            if (b.top < top) top = b.top;
+            if (b.right > right) right = b.right;
+            if (b.bottom > bottom) bottom = b.bottom;
+            hasContent = true;
         }
         if (!hasContent || !Number.isFinite(left)) return null;
         return { left, top, right, bottom, width: right - left, height: bottom - top };
@@ -481,6 +626,40 @@
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
         return { ok: true, width: canvas.width, height: canvas.height };
     }
+    function drawSingleMappedStroke(ctx, st, sx, sy, highlightSet, idx) {
+        if (!st?.p?.length) return;
+        const isEraser = st.k === 'eraser';
+        const isHighlighted = highlightSet ? highlightSet.has(idx) : false;
+        ctx.save();
+        if (isEraser) ctx.globalCompositeOperation = 'destination-out';
+        else if (highlightSet && !isHighlighted) ctx.globalAlpha = 0.28;
+        const color = isEraser ? '#000000' : (st.c || '#172033');
+        const lw = Math.max(0.75, (st.w || 3) * sx);
+        ctx.lineCap = ctx.lineJoin = 'round';
+        if (highlightSet && isHighlighted && !isEraser) {
+            ctx.strokeStyle = 'rgba(79, 70, 229, 0.28)';
+            ctx.lineWidth = lw + 4;
+            ctx.beginPath();
+            ctx.moveTo(st.p[0][0] * sx, st.p[0][1] * sy);
+            for (let i = 1; i < st.p.length; i++) {
+                ctx.lineTo(st.p[i][0] * sx, st.p[i][1] * sy);
+            }
+            ctx.stroke();
+        }
+        ctx.strokeStyle = ctx.fillStyle = color;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(st.p[0][0] * sx, st.p[0][1] * sy);
+        for (let i = 1; i < st.p.length; i++) {
+            ctx.lineTo(st.p[i][0] * sx, st.p[i][1] * sy);
+        }
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(st.p[0][0] * sx, st.p[0][1] * sy, lw / 2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+    }
+
     function drawMapped(canvas, board, options = null) {
         if (!canvas) return;
         const r = canvas.getBoundingClientRect();
@@ -495,41 +674,62 @@
         if (!board?.strokes?.length) return;
         const bw = board.w || 1000, bh = board.h || 1414;
         const sx = r.width / bw, sy = r.height / bh;
-        ctx.scale(dpr, dpr);
         const highlightSet = options?.highlightIndices instanceof Set ? options.highlightIndices : null;
-        for (let idx = 0; idx < board.strokes.length; idx++) {
-            const st = board.strokes[idx];
-            if (!st.p?.length) continue;
-            const isEraser = st.k === 'eraser';
-            const isHighlighted = highlightSet ? highlightSet.has(idx) : false;
-            ctx.save();
-            if (isEraser) ctx.globalCompositeOperation = 'destination-out';
-            else if (highlightSet && !isHighlighted) ctx.globalAlpha = 0.28;
-            const color = isEraser ? '#000000' : (st.c || '#172033');
-            const lw = Math.max(0.75, (st.w || 3) * sx);
-            ctx.lineCap = ctx.lineJoin = 'round';
-            if (highlightSet && isHighlighted && !isEraser) {
-                ctx.strokeStyle = 'rgba(79, 70, 229, 0.28)';
-                ctx.lineWidth = lw + 4;
-                ctx.beginPath();
-                ctx.moveTo(st.p[0][0] * sx, st.p[0][1] * sy);
-                for (let i = 1; i < st.p.length; i++) {
-                    ctx.lineTo(st.p[i][0] * sx, st.p[i][1] * sy);
+
+        if (!highlightSet && !options?.highlightBounds && board.strokes.length > 1) {
+            const strokes = board.strokes;
+            const completedCount = strokes.length - 1;
+            const geomKey = `${targetW}x${targetH}|${dpr}|${bw}x${bh}`;
+            let prevHash = 2166136261;
+            for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
+            const fullHash = hashStrokeStep(prevHash, strokes[completedCount - 1]);
+
+            let cache = mappedStaticCache.get(canvas);
+            if (!cache) {
+                cache = { layer: document.createElement('canvas'), geomKey: '', count: 0, hash: 0 };
+                mappedStaticCache.set(canvas, cache);
+            }
+            const layer = cache.layer;
+            if (layer.width !== targetW) layer.width = targetW;
+            if (layer.height !== targetH) layer.height = targetH;
+            const lctx = layer.getContext('2d');
+
+            if (cache.geomKey === geomKey && cache.count === completedCount && cache.hash === fullHash) {
+                // Static completed strokes unchanged
+            } else if (cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.hash === prevHash) {
+                lctx.save();
+                lctx.setTransform(1, 0, 0, 1, 0, 0);
+                lctx.scale(dpr, dpr);
+                drawSingleMappedStroke(lctx, strokes[completedCount - 1], sx, sy, null, completedCount - 1);
+                lctx.restore();
+                cache.count = completedCount;
+                cache.hash = fullHash;
+            } else {
+                lctx.setTransform(1, 0, 0, 1, 0, 0);
+                lctx.clearRect(0, 0, targetW, targetH);
+                lctx.save();
+                lctx.scale(dpr, dpr);
+                for (let idx = 0; idx < completedCount; idx++) {
+                    drawSingleMappedStroke(lctx, strokes[idx], sx, sy, null, idx);
                 }
-                ctx.stroke();
+                lctx.restore();
+                cache.geomKey = geomKey;
+                cache.count = completedCount;
+                cache.hash = fullHash;
             }
-            ctx.strokeStyle = ctx.fillStyle = color;
-            ctx.lineWidth = lw;
-            ctx.beginPath();
-            ctx.moveTo(st.p[0][0] * sx, st.p[0][1] * sy);
-            for (let i = 1; i < st.p.length; i++) {
-                ctx.lineTo(st.p[i][0] * sx, st.p[i][1] * sy);
-            }
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.arc(st.p[0][0] * sx, st.p[0][1] * sy, lw / 2, 0, Math.PI * 2);
-            ctx.fill();
+
+            ctx.drawImage(layer, 0, 0);
+            ctx.save();
+            ctx.scale(dpr, dpr);
+            drawSingleMappedStroke(ctx, strokes[completedCount], sx, sy, null, completedCount);
             ctx.restore();
+            return;
+        }
+
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        for (let idx = 0; idx < board.strokes.length; idx++) {
+            drawSingleMappedStroke(ctx, board.strokes[idx], sx, sy, highlightSet, idx);
         }
         if (options?.highlightBounds) {
             const b = options.highlightBounds;
@@ -547,9 +747,10 @@
             ctx.strokeRect(x, y, w, h);
             ctx.restore();
         }
+        ctx.restore();
     }
     function stop() {
         for (const s of sessions) s.close();
     }
-    window.PhoneHandwriting = { Session, connect, draw, drawMapped, renderPairing, getContentBounds, renderCroppedCanvas, copyBoardImage, stop };
+    window.PhoneHandwriting = { Session, connect, draw, drawMapped, renderPairing, getStrokeBBox, getContentBounds, renderCroppedCanvas, copyBoardImage, stop };
 })();

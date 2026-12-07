@@ -3428,7 +3428,8 @@
         const hasMath = source.includes('$') || source.includes('\\(') || source.includes('\\[');
 
         if (blocks.length === 0) {
-            if (!hasMath || !window.renderMathInElement) {
+            const renderMathFn = window.renderMathInElementCached || window.renderMathInElement;
+            if (!hasMath || !renderMathFn) {
                 targetEl.textContent = source;
                 return;
             }
@@ -3442,7 +3443,7 @@
             }
             targetEl.textContent = source;
             try {
-                window.renderMathInElement(targetEl, {
+                renderMathFn(targetEl, {
                     delimiters: [
                         { left: '$$', right: '$$', display: true },
                         { left: '$', right: '$', display: false },
@@ -3472,9 +3473,10 @@
         });
         targetEl.appendChild(document.createTextNode(source.slice(offset)));
 
-        if (hasMath && window.renderMathInElement) {
+        const renderMixedMathFn = window.renderMathInElementCached || window.renderMathInElement;
+        if (hasMath && renderMixedMathFn) {
             try {
-                window.renderMathInElement(targetEl, {
+                renderMixedMathFn(targetEl, {
                     delimiters: [
                         { left: '$$', right: '$$', display: true },
                         { left: '$', right: '$', display: false },
@@ -5618,7 +5620,7 @@
             window.addEventListener('mousedown', (e) => {
                 suppressPanClick = false;
                 const panel = getEls().panel;
-                if (!panel || panel.contains(e.target)) return;
+                if (!panel || panel.contains(e.target) || e.target?.closest?.('.latex-live-preview')) return;
                 if (mergingSourceNodeId) {
                     stopInteractiveMergeMode();
                 }

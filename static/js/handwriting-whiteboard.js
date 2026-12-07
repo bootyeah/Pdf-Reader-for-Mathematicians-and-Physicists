@@ -342,7 +342,7 @@
                 else if (!data.online) { wasOnline = false; }
                 updateRecognizeButton(myRecognizing);
                 $('recognize').disabled = !!data.recognizing;
-                if (data.scene !== 'sidecar' && data.doc && data.doc !== board) { board = data.doc; draw(); }
+                if (data.scene !== 'sidecar' && data.doc && data.doc !== board) { board = data.doc; scheduleDraw(); }
                 const isFormulaEditingPhone = () => {
                     const m = document.getElementById('note-modal');
                     const p = document.getElementById('formula-input-panel');
