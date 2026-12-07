@@ -130,6 +130,20 @@
         counter: { label: '反例', color: 'rose', icon: 'ph-warning' }
     };
 
+    const MINDMAP_PLACEHOLDER_TEXTS = new Set([
+        '新节点', '新建子节点', '新建同级', '进一步子节点', '推演结论', '未命名节点',
+        '主逻辑分支 1', '主逻辑分支 2', '论证细节 / 辅助引理', '汇合定理 / 综合结论',
+        '并行支线 1', '并行支线 2', '核心主题 / 总定理体系', '§1 核心概念与起点'
+    ]);
+
+    function isMindMapPlaceholderText(text) {
+        if (!text) return true;
+        return MINDMAP_PLACEHOLDER_TEXTS.has(text) ||
+            /^§\d+\s+主干推演阶段/.test(text) ||
+            /^并行分支\s+[A-Z]$/.test(text) ||
+            /^主链\s+[IVX\d]+：/.test(text);
+    }
+
     function createDefaultRootNode(customText = null) {
         const now = Date.now();
         const rand = Math.random().toString(36).slice(2, 6);
@@ -166,6 +180,96 @@
         };
     }
 
+    // 将旧版非主干节点的横向并行分支 (branches / convergeChildren) 一次性规范化迁移至统一的 children + convergeTo 模型
+    function migrateLegacyLateralNode(node) {
+        if (!node || typeof node !== 'object') return node;
+        if (Array.isArray(node.children)) {
+            node.children.forEach(ch => migrateLegacyLateralNode(ch));
+        }
+        const tracks = Array.isArray(node.branches)
+            ? node.branches.filter(t => Array.isArray(t) && t.length > 0)
+            : [];
+        const convList = Array.isArray(node.convergeChildren)
+            ? node.convergeChildren.filter(Boolean)
+            : [];
+        if (!tracks.length && !convList.length) {
+            if ('convergeChildren' in node) delete node.convergeChildren;
+            return node;
+        }
+        if (!Array.isArray(node.children)) node.children = [];
+        const trackTails = [];
+        for (const track of tracks) {
+            let prevTail = null;
+            for (let i = 0; i < track.length; i++) {
+                const step = track[i];
+                if (!step) continue;
+                const stepTail = migrateLegacyLateralNode(step);
+                if (i === 0) {
+                    if (!node.children.some(c => c && c.id === step.id)) node.children.push(step);
+                } else if (prevTail) {
+                    if (!Array.isArray(prevTail.children)) prevTail.children = [];
+                    if (!prevTail.children.some(c => c && c.id === step.id)) prevTail.children.push(step);
+                }
+                prevTail = stepTail || step;
+            }
+            if (prevTail) trackTails.push(prevTail);
+        }
+        let effectiveTail = trackTails.length === 1 ? trackTails[0] : node;
+        if (convList.length > 0) {
+            let convTail = null;
+            for (let i = 0; i < convList.length; i++) {
+                const cNode = convList[i];
+                const tail = migrateLegacyLateralNode(cNode);
+                if (i > 0 && convTail) {
+                    if (!Array.isArray(convTail.children)) convTail.children = [];
+                    if (!convTail.children.some(c => c && c.id === cNode.id)) convTail.children.push(cNode);
+                }
+                convTail = tail || cNode;
+            }
+            const convHead = convList[0];
+            if (trackTails.length > 0 && node.forkConverge !== false) {
+                const leadTail = trackTails[0];
+                if (!Array.isArray(leadTail.children)) leadTail.children = [];
+                if (!leadTail.children.some(c => c && c.id === convHead.id)) leadTail.children.push(convHead);
+                for (let t = 1; t < trackTails.length; t++) {
+                    const otherTail = trackTails[t];
+                    if (otherTail.id === convHead.id) continue;
+                    if (!Array.isArray(otherTail.convergeTo)) otherTail.convergeTo = [];
+                    if (!otherTail.convergeTo.includes(convHead.id)) otherTail.convergeTo.push(convHead.id);
+                }
+            } else if (!node.children.some(c => c && c.id === convHead.id)) {
+                node.children.push(convHead);
+            }
+            effectiveTail = convTail || convHead;
+        }
+        node.branches = [];
+        delete node.convergeChildren;
+        delete node.forkConverge;
+        return effectiveTail;
+    }
+
+    function migrateLegacySpineNode(node, isChainRoot) {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node.convergeChildren) && node.convergeChildren.length > 0) {
+            if (!Array.isArray(node.children)) node.children = [];
+            node.convergeChildren.forEach(c => {
+                if (c && !node.children.some(ex => ex && ex.id === c.id)) node.children.push(c);
+            });
+        }
+        if ('convergeChildren' in node) delete node.convergeChildren;
+        if (Array.isArray(node.branches)) {
+            node.branches.forEach(track => {
+                if (Array.isArray(track)) track.forEach(bn => migrateLegacySpineNode(bn, false));
+            });
+        }
+        if (Array.isArray(node.children)) {
+            node.children.forEach(ch => {
+                if (isChainRoot) migrateLegacySpineNode(ch, false);
+                else migrateLegacyLateralNode(ch);
+            });
+        }
+    }
+
     function normalizeChainNodes(container) {
         if (!container || typeof container !== 'object') return;
         if (!Array.isArray(container.nodes) || container.nodes.length === 0) {
@@ -187,6 +291,7 @@
         if (container.nodes.length === 0) {
             container.nodes.push(createDefaultRootNode());
         }
+        container.nodes.forEach(chainRoot => migrateLegacySpineNode(chainRoot, true));
         container.root = container.nodes[0];
     }
 
@@ -396,7 +501,7 @@
         if (options.render !== false) renderTree();
     }
 
-    // 在单棵树（含并行分支 branches、合流节点 convergeChildren 与侧向子节点 children）内递归查找节点
+    // 在单棵树（含纵向主干并行分支 branches 与子节点 children）内递归查找节点
     function findNodeInSingleRoot(node, id) {
         if (!node) return null;
         if (node.id === id) return node;
@@ -408,12 +513,6 @@
                         if (found) return found;
                     }
                 }
-            }
-        }
-        if (Array.isArray(node.convergeChildren)) {
-            for (const cNode of node.convergeChildren) {
-                const found = findNodeInSingleRoot(cNode, id);
-                if (found) return found;
             }
         }
         if (Array.isArray(node.children)) {
@@ -483,23 +582,6 @@
                     const subRes = findParentAndListInNode(track[sIdx], id, curr);
                     if (subRes) return subRes;
                 }
-            }
-        }
-        // 搜索侧向并行分支合流节点 convergeChildren
-        if (Array.isArray(curr.convergeChildren)) {
-            for (let i = 0; i < curr.convergeChildren.length; i++) {
-                if (curr.convergeChildren[i].id === id) {
-                    return {
-                        parent: curr,
-                        list: curr.convergeChildren,
-                        index: i,
-                        node: curr.convergeChildren[i],
-                        containerType: 'converge',
-                        isConvergeList: true
-                    };
-                }
-                const res = findParentAndListInNode(curr.convergeChildren[i], id, curr);
-                if (res) return res;
             }
         }
         // 搜索常规子节点 children
@@ -586,9 +668,6 @@
                 }
             }
         }
-        if (Array.isArray(node.convergeChildren)) {
-            for (const cNode of node.convergeChildren) c += countNodesInSingle(cNode);
-        }
         if (Array.isArray(node.children)) {
             for (const ch of node.children) c += countNodesInSingle(ch);
         }
@@ -635,9 +714,6 @@
                     }
                 });
             }
-            if (Array.isArray(node.convergeChildren)) {
-                node.convergeChildren.forEach(cNode => visit(cNode, depth + 1, chainIdx));
-            }
             if (Array.isArray(node.children)) {
                 node.children.forEach(ch => visit(ch, depth + 1, chainIdx));
             }
@@ -645,8 +721,11 @@
         chains.forEach((chainRoot, cIdx) => visit(chainRoot, 0, cIdx));
     }
 
-    // 查询所有汇入 targetNodeId 的上游合并/合流源节点
+    // 查询所有汇入 targetNodeId 的上游合并/合流源节点（优先命中 _lastRenderIndex 避免全树重复扫描）
     function getIncomingMergeSources(data, targetNodeId) {
+        if (_lastRenderIndex && _lastRenderIndex.dataRef === data) {
+            return _lastRenderIndex.incomingMergeSources.get(targetNodeId) || [];
+        }
         const sources = [];
         walkAllNodes(data, (n) => {
             if ((Array.isArray(n.mergeTo) && n.mergeTo.includes(targetNodeId)) ||
@@ -657,58 +736,16 @@
         return sources;
     }
 
-    // 判断一个节点是否为紧跟在分叉节点之后的自动合流节点
-    function getForkConvergenceSources(data, nodeId) {
-        const res = findParentAndList(data.root, nodeId);
-        if (!res || !res.list) return [];
-        // 情形 A：侧向子节点并行分支的右侧合流节点
-        if (res.containerType === 'converge' && res.index === 0 && res.parent) {
-            const owner = res.parent;
-            if (Array.isArray(owner.branches) && owner.branches.length > 0 && owner.forkConverge !== false) {
-                const tips = [];
-                owner.branches.forEach(track => {
-                    if (Array.isArray(track) && track.length > 0) {
-                        tips.push(track[track.length - 1]);
-                    }
-                });
-                return tips;
-            }
-            return [];
-        }
-        // 情形 B：纵向主干分叉汇入下一主干阶段节点（仅限纵向主干节点，避免侧向同级子节点误判）
-        if (res.index <= 0) return [];
-        if (!isVerticalSpineNode(data, nodeId)) return [];
-        const prevNode = res.list[res.index - 1];
-        if (prevNode && Array.isArray(prevNode.branches) && prevNode.branches.length > 0 && prevNode.forkConverge !== false) {
-            const tips = [];
-            prevNode.branches.forEach(track => {
-                if (Array.isArray(track) && track.length > 0) {
-                    tips.push(track[track.length - 1]);
-                }
-            });
-            return tips;
-        }
-        return [];
-    }
-
-    // 单次 O(N) 预扫描：收集节点总数、节点表、入向连线数、自动合流来源数、主干节点集合及同级移动能力，消除 O(N^2) 渲染遍历
+    // 单次 O(N) 预扫描：收集节点表、入向连线、入向实线计数、主干集合与同级移动能力，供渲染、操作台与 SVG 复用
     function buildRenderIndex(data) {
         const chains = getAllMainChains(data);
         const nodeMap = new Map();
         const incomingMergeCount = new Map();
-        const forkConvergenceCount = new Map();
+        const incomingMergeSources = new Map();
+        const incomingSolidCount = new Map();
         const verticalSpineIds = new Set();
         const moveStepFlags = new Map();
         let total = 0;
-
-        function countNonEmptyTracks(branches) {
-            if (!Array.isArray(branches) || !branches.length) return 0;
-            let count = 0;
-            for (let i = 0; i < branches.length; i++) {
-                if (Array.isArray(branches[i]) && branches[i].length > 0) count++;
-            }
-            return count;
-        }
 
         function visit(node, isVerticalSpine, listInfo) {
             if (!node) return;
@@ -730,14 +767,19 @@
                     for (let i = 0; i < node.mergeTo.length; i++) seenTargets.add(node.mergeTo[i]);
                 }
                 if (Array.isArray(node.convergeTo)) {
-                    for (let i = 0; i < node.convergeTo.length; i++) seenTargets.add(node.convergeTo[i]);
+                    for (let i = 0; i < node.convergeTo.length; i++) {
+                        const tId = node.convergeTo[i];
+                        seenTargets.add(tId);
+                        incomingSolidCount.set(tId, (incomingSolidCount.get(tId) || 0) + 1);
+                    }
                 }
                 seenTargets.forEach(tId => {
                     incomingMergeCount.set(tId, (incomingMergeCount.get(tId) || 0) + 1);
+                    let list = incomingMergeSources.get(tId);
+                    if (!list) { list = []; incomingMergeSources.set(tId, list); }
+                    list.push(node);
                 });
             }
-
-            const nonEmptyTracks = (node.forkConverge !== false) ? countNonEmptyTracks(node.branches) : 0;
 
             if (Array.isArray(node.branches)) {
                 const trackCount = node.branches.length;
@@ -746,15 +788,7 @@
                     if (!Array.isArray(track)) continue;
                     const tLen = track.length;
                     for (let sIdx = 0; sIdx < tLen; sIdx++) {
-                        const bNode = track[sIdx];
-                        if (isVerticalSpine && sIdx > 0) {
-                            const prevB = track[sIdx - 1];
-                            if (prevB && prevB.forkConverge !== false) {
-                                const prevTracks = countNonEmptyTracks(prevB.branches);
-                                if (prevTracks > 0) forkConvergenceCount.set(bNode.id, prevTracks);
-                            }
-                        }
-                        visit(bNode, isVerticalSpine, {
+                        visit(track[sIdx], isVerticalSpine, {
                             index: sIdx,
                             length: tLen,
                             isForkTrack: true,
@@ -765,34 +799,12 @@
                 }
             }
 
-            if (Array.isArray(node.convergeChildren) && node.convergeChildren.length) {
-                const cLen = node.convergeChildren.length;
-                if (nonEmptyTracks > 0 && node.convergeChildren[0]) {
-                    forkConvergenceCount.set(node.convergeChildren[0].id, nonEmptyTracks);
-                }
-                for (let i = 0; i < cLen; i++) {
-                    visit(node.convergeChildren[i], false, {
-                        index: i,
-                        length: cLen,
-                        isForkTrack: false,
-                        trackIndex: 0,
-                        trackCount: 0
-                    });
-                }
-            }
-
             if (Array.isArray(node.children) && node.children.length) {
                 const chLen = node.children.length;
                 const childIsSpine = Boolean(listInfo && listInfo.isChainRoot);
                 for (let i = 0; i < chLen; i++) {
                     const ch = node.children[i];
-                    if (childIsSpine && i > 0) {
-                        const prevCh = node.children[i - 1];
-                        if (prevCh && prevCh.forkConverge !== false) {
-                            const prevTracks = countNonEmptyTracks(prevCh.branches);
-                            if (prevTracks > 0) forkConvergenceCount.set(ch.id, prevTracks);
-                        }
-                    }
+                    if (ch) incomingSolidCount.set(ch.id, (incomingSolidCount.get(ch.id) || 0) + 1);
                     visit(ch, childIsSpine, {
                         index: i,
                         length: chLen,
@@ -818,7 +830,7 @@
             }
         }
 
-        return { total, nodeMap, incomingMergeCount, forkConvergenceCount, verticalSpineIds, moveStepFlags };
+        return { dataRef: data, total, nodeMap, incomingMergeCount, incomingMergeSources, incomingSolidCount, verticalSpineIds, moveStepFlags };
     }
 
     function isNodeInSubtree(parent, searchId) {
@@ -831,11 +843,6 @@
                         if (isNodeInSubtree(bNode, searchId)) return true;
                     }
                 }
-            }
-        }
-        if (Array.isArray(parent.convergeChildren)) {
-            for (const cNode of parent.convergeChildren) {
-                if (isNodeInSubtree(cNode, searchId)) return true;
             }
         }
         if (Array.isArray(parent.children)) {
@@ -1099,7 +1106,6 @@
             (n.branches || []).forEach(track => {
                 if (Array.isArray(track)) track.forEach(bn => addEdge(n.id, bn?.id));
             });
-            (n.convergeChildren || []).forEach(cn => addEdge(n.id, cn?.id));
             (n.convergeTo || []).forEach(cid => addEdge(n.id, cid));
         });
         const visited = new Set([targetId]);
@@ -1309,27 +1315,6 @@
                             mergeTo: []
                         });
                     }
-                } else {
-                    // 侧向子节点：在并行支线右侧创建或聚焦专属合流结论节点
-                    if (!Array.isArray(ownerRes.node.convergeChildren)) {
-                        ownerRes.node.convergeChildren = [];
-                    }
-                    if (ownerRes.node.convergeChildren.length > 0) {
-                        convergedNodeId = ownerRes.node.convergeChildren[0].id;
-                    } else {
-                        convergedNodeId = 'mm_conv_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
-                        isNewlyCreated = true;
-                        ownerRes.node.convergeChildren.push({
-                            id: convergedNodeId,
-                            text: '汇合结论',
-                            tag: 'thm',
-                            page: null,
-                            collapsed: false,
-                            children: [],
-                            branches: [],
-                            mergeTo: []
-                        });
-                    }
                 }
             });
 
@@ -1352,28 +1337,36 @@
         startInteractiveMergeMode(targetId);
     }
 
-    // 自由连线合并（切换 sourceId -> targetId 的汇合连线）
-    function toggleMergeLink(sourceId, targetId) {
-        if (!sourceId || !targetId || sourceId === targetId) return false;
-        let actionType = 'added';
+    // 批量切换多源到同一目标的自由虚线合并连线（合并为单次撤销记录与单次渲染）
+    function toggleMergeLinks(sourceIds, targetId) {
+        const list = [...new Set((Array.isArray(sourceIds) ? sourceIds : [sourceIds]).filter(id => id && id !== targetId))];
+        if (!list.length || !targetId) return false;
+        let anyAdded = false;
 
         commitMindMapChange((d) => {
-            const src = findNodeInTree(d.root, sourceId);
             const tgt = findNodeInTree(d.root, targetId);
-            if (!src || !tgt) return;
-            if (!Array.isArray(src.mergeTo)) src.mergeTo = [];
-
-            const existingIdx = src.mergeTo.indexOf(targetId);
-            if (existingIdx !== -1) {
-                src.mergeTo.splice(existingIdx, 1);
-                actionType = 'removed';
-            } else {
-                src.mergeTo.push(targetId);
-                actionType = 'added';
+            if (!tgt) return;
+            for (const sourceId of list) {
+                const src = findNodeInTree(d.root, sourceId);
+                if (!src) continue;
+                if (!Array.isArray(src.mergeTo)) src.mergeTo = [];
+                const existingIdx = src.mergeTo.indexOf(targetId);
+                if (existingIdx !== -1) {
+                    src.mergeTo.splice(existingIdx, 1);
+                } else {
+                    src.mergeTo.push(targetId);
+                    anyAdded = true;
+                }
             }
         });
 
-        return actionType === 'added';
+        return anyAdded;
+    }
+
+    // 自由连线合并（切换 sourceId -> targetId 的汇合连线）
+    function toggleMergeLink(sourceId, targetId) {
+        if (!sourceId || !targetId || sourceId === targetId) return false;
+        return toggleMergeLinks([sourceId], targetId);
     }
 
     // 双节点融合合并（将 sourceId 的文本内容、子分支、页码与连线并入 targetId）
@@ -1418,10 +1411,7 @@
             if (Array.isArray(srcNode.branches) && srcNode.branches.length > 0) {
                 if (!Array.isArray(tgt.branches)) tgt.branches = [];
                 tgt.branches.push(...srcNode.branches);
-            }
-            if (Array.isArray(srcNode.convergeChildren) && srcNode.convergeChildren.length > 0) {
-                if (!Array.isArray(tgt.convergeChildren)) tgt.convergeChildren = [];
-                tgt.convergeChildren.push(...srcNode.convergeChildren);
+                if (!isVerticalSpineNode(d, targetId)) migrateLegacyLateralNode(tgt);
             }
             if (Array.isArray(srcNode.convergeTo) && srcNode.convergeTo.length > 0) {
                 if (!Array.isArray(tgt.convergeTo)) tgt.convergeTo = [];
@@ -1488,7 +1478,6 @@
                         d.root.page = null;
                         d.root.children = [];
                         d.root.branches = [];
-                        d.root.convergeChildren = [];
                         d.root.convergeTo = [];
                         d.root.mergeTo = [];
                         d.nodes = [d.root];
@@ -1507,13 +1496,12 @@
                     if (!n) return;
                     deletingIds.add(n.id);
                     (n.children || []).forEach(collectSubIds);
-                    (n.convergeChildren || []).forEach(collectSubIds);
                     (n.branches || []).forEach(t => (t || []).forEach(collectSubIds));
                 };
                 collectSubIds(delNode);
 
                 // 若被删节点的直接子节点被外部存活节点通过 convergeTo 共享引用，则将该共享结论过户给存活来源节点
-                const directOwned = [...(delNode.children || []), ...(delNode.convergeChildren || [])];
+                const directOwned = [...(delNode.children || [])];
                 directOwned.forEach(ch => {
                     let survivingOwner = null;
                     walkAllNodes(d, n => {
@@ -1534,11 +1522,6 @@
                 // 若并行分叉中的某条轨道已空，自动移除空轨道
                 if (r.containerType === 'fork-track' && r.list.length === 0 && r.branchesList) {
                     r.branchesList.splice(r.trackIndex, 1);
-                    if (r.branchesList.length === 0 && r.parent && Array.isArray(r.parent.convergeChildren) && r.parent.convergeChildren.length > 0) {
-                        if (!Array.isArray(r.parent.children)) r.parent.children = [];
-                        r.parent.children.push(...r.parent.convergeChildren);
-                        r.parent.convergeChildren = [];
-                    }
                 }
             }
             // 同步清理指向已删除节点的 mergeTo 与 convergeTo 引用
@@ -1792,10 +1775,19 @@
     }
 
     function toggleNodeCollapse(nodeId) {
+        const els = getEls();
+        const existingBranch = isMindmapOpen && els.treeRoot
+            ? els.treeRoot.querySelector(`.mm-tree-branch[data-id="${nodeId}"]`)
+            : null;
+        let mutatedNode = null;
+        let toggledChainRoot = false;
+        let hasConvergenceAround = false;
+
         commitMindMapChange((data) => {
             const chains = getAllMainChains(data);
             const isChainRoot = chains.some(c => c.id === nodeId);
             if (isChainRoot) {
+                toggledChainRoot = true;
                 const chainRoot = chains.find(c => c.id === nodeId);
                 if (!chainRoot) return;
                 chainRoot.collapsed = false;
@@ -1822,8 +1814,68 @@
             const node = findNodeInTree(data.root, nodeId);
             if (node) {
                 node.collapsed = !node.collapsed;
+                mutatedNode = node;
+                // 若子树内存在 convergeTo 或外部有 convergeTo 指向子树内节点，则需重新计算合流分层布局
+                const subIds = new Set();
+                const scanSub = (n) => {
+                    if (!n) return;
+                    subIds.add(n.id);
+                    if (Array.isArray(n.convergeTo) && n.convergeTo.length > 0) hasConvergenceAround = true;
+                    if (Array.isArray(n.children)) n.children.forEach(scanSub);
+                };
+                (node.children || []).forEach(scanSub);
+                if (!hasConvergenceAround && subIds.size > 0) {
+                    walkAllNodes(data, (other) => {
+                        if (!hasConvergenceAround && Array.isArray(other.convergeTo) && other.convergeTo.some(tid => subIds.has(tid))) {
+                            hasConvergenceAround = true;
+                        }
+                    });
+                }
             }
-        });
+        }, { render: false });
+
+        // 常规单节点折叠/展开且不涉入合流分层布局时，仅局部更新该节点子树 DOM 与 SVG 连线，避免整树重建
+        const inConvLayout = !!(existingBranch && (existingBranch.closest('.mm-convergence-layout') || existingBranch.querySelector('.mm-convergence-layout')));
+        if (!toggledChainRoot && mutatedNode && existingBranch && !inConvLayout && !hasConvergenceAround) {
+            const level = Number(existingBranch.dataset.level) || 1;
+            const isSpine = level === 1;
+            const rootBranch = existingBranch.closest('.mm-root-branch');
+            const chainIdx = rootBranch ? Number(rootBranch.dataset.chainTheme || 0) : 0;
+            const data = peekMindMapData();
+            const hasChildren = Array.isArray(mutatedNode.children) && mutatedNode.children.length > 0;
+            existingBranch.classList.toggle('has-children', hasChildren && !mutatedNode.collapsed);
+            const oldChildrenRow = existingBranch.querySelector(':scope > .mm-children-row');
+            if (mutatedNode.collapsed) {
+                if (oldChildrenRow) oldChildrenRow.remove();
+            } else if (hasChildren && !oldChildrenRow) {
+                const childrenRow = document.createElement('div');
+                childrenRow.className = 'mm-children-row mm-lateral-column';
+                mutatedNode.children.forEach(child => {
+                    childrenRow.appendChild(createBranchDOM(child, mutatedNode, level + 1, null, { chainIdx, data, renderIndex: _lastRenderIndex }));
+                });
+                const forkRowEl = existingBranch.querySelector(':scope > .mm-fork-branches-row');
+                if (forkRowEl) existingBranch.insertBefore(childrenRow, forkRowEl);
+                else existingBranch.appendChild(childrenRow);
+            }
+            const toggleBtn = existingBranch.querySelector(':scope > .mm-card-wrapper > .mm-branch-toggle');
+            if (toggleBtn) {
+                toggleBtn.classList.toggle('is-collapsed', !!mutatedNode.collapsed);
+                toggleBtn.setAttribute('aria-expanded', String(!mutatedNode.collapsed));
+                const childCount = mutatedNode.collapsed ? Math.max(1, countCollapsedDescendants(mutatedNode, isSpine)) : 0;
+                toggleBtn.title = mutatedNode.collapsed ? `已折叠 ${childCount} 个下属节点，点击展开` : '折叠右侧分支';
+                toggleBtn.innerHTML = mutatedNode.collapsed
+                    ? `<i class="ph ph-caret-right text-xs"></i><span>${childCount}</span>`
+                    : `<i class="ph ph-caret-left text-xs"></i>`;
+            }
+            _mindmapDomDirty = false;
+            _lastRenderedMindmapRef = state.annotations['mindmap'];
+            _lastRenderIndex = buildRenderIndex(data);
+            _svgLayoutCache = null;
+            renderCommandDock();
+            scheduleSvgConnectionsUpdate();
+        } else if (isMindmapOpen) {
+            renderTree();
+        }
     }
 
     function toggleAllNodes(expand = null) {
@@ -2505,7 +2557,8 @@
         }
 
         const leadId = mergingSourceNodeId || reparentingSourceNodeId || selectedNodeId || [...selectedNodeIds][0] || null;
-        const node = leadId ? findNodeInTree(data, leadId) : null;
+        const idx = (_lastRenderIndex && _lastRenderIndex.dataRef === data) ? _lastRenderIndex : null;
+        const node = leadId ? (idx?.nodeMap.get(leadId) || findNodeInTree(data, leadId)) : null;
         if (!node) {
             activeDockTray = null;
             tray.hidden = true;
@@ -2620,7 +2673,7 @@
                 : (selectedNodeIds.has(node.id) ? [...selectedNodeIds] : [node.id]);
             const sources = new Set(initialSources);
             sources.add(node.id);
-            const canConvergeFork = isVerticalSpineNode(data, node.id)
+            const canConvergeFork = (idx ? idx.verticalSpineIds.has(node.id) : isVerticalSpineNode(data, node.id))
                 && (node.branches?.length || res?.containerType === 'fork-track');
             let mode = dockConnectMode || (sources.size > 1 ? 'converge' : 'link');
 
@@ -2693,7 +2746,7 @@
                             if (mode === 'fuse') {
                                 fuseNodeInto(node.id, cand.id);
                             } else if (activeSources.length > 1) {
-                                activeSources.forEach(sId => toggleMergeLink(sId, cand.id));
+                                toggleMergeLinks(activeSources, cand.id);
                             } else {
                                 toggleMergeLink(node.id, cand.id);
                             }
@@ -2799,7 +2852,7 @@
             }));
             [['convergeTo', true], ['mergeTo', false]].forEach(([key, solid]) => {
                 (node[key] || []).forEach(id => {
-                    const target = findNodeInTree(data, id);
+                    const target = idx?.nodeMap.get(id) || findNodeInTree(data, id);
                     if (target) links.push({ source: node.id, target: id, solid, text: `→ ${target.text || '节点'}` });
                 });
             });
@@ -2996,12 +3049,13 @@
 
         // 2. 单节点选中态：纯图标紧凑上下文操作栏
         const singleId = selectedNodeId || (count === 1 ? [...selectedNodeIds][0] : null);
-        const node = singleId ? findNodeInTree(data, singleId) : null;
+        const dockIdx = (_lastRenderIndex && _lastRenderIndex.dataRef === data) ? _lastRenderIndex : null;
+        const node = singleId ? (dockIdx?.nodeMap.get(singleId) || findNodeInTree(data, singleId)) : null;
         if (node) {
             const res = findParentAndList(data, node.id);
             const isChainRoot = Boolean(res && res.containerType === 'chains');
             const isPrimaryRoot = Boolean(data.root && data.root.id === node.id && chains.length <= 1);
-            const isVerticalMain = isVerticalSpineNode(data, node.id);
+            const isVerticalMain = dockIdx ? dockIdx.verticalSpineIds.has(node.id) : isVerticalSpineNode(data, node.id);
             const hasForkTracks = Array.isArray(node.branches) && node.branches.some(t => Array.isArray(t) && t.length > 0);
             const forkOwner = hasForkTracks ? node : (res?.containerType === 'fork-track' ? res.parent : null);
             let needsForkConverge = false;
@@ -3015,10 +3069,11 @@
             }
             const hasTag = Boolean(node.tag && MATH_TAGS[node.tag]);
             const hasPage = Boolean(node.page && node.page > 0);
+            const incomingCount = dockIdx ? (dockIdx.incomingMergeCount.get(node.id) || 0) : getIncomingMergeSources(data, node.id).length;
             const hasLinks = Boolean(
                 (Array.isArray(node.mergeTo) && node.mergeTo.length > 0) ||
                 (Array.isArray(node.convergeTo) && node.convergeTo.length > 0) ||
-                getIncomingMergeSources(data, node.id).length > 0
+                incomingCount > 0
             );
 
             const downTitle = isChainRoot
@@ -3241,14 +3296,7 @@
         textarea.focus({ preventScroll: true });
         // 新建节点（占位文字）自动全选，方便直接覆盖输入；已有内容则把光标放到末尾，避免误删
         const originalText = node.text || '';
-        const PLACEHOLDER_TEXTS = [
-            '新建子节点', '新建同级', '进一步子节点', '推演结论', '未命名节点', '主逻辑分支 1', '主逻辑分支 2',
-            '论证细节 / 辅助引理', '汇合定理 / 综合结论', '并行支线 1', '并行支线 2'
-        ];
-        const isPlaceholder = !originalText || PLACEHOLDER_TEXTS.includes(originalText) ||
-            /^§\d+\s+主干推演阶段/.test(originalText) ||
-            /^并行分支\s+[A-Z]$/.test(originalText) ||
-            /^主链\s+[IVX\d]+：/.test(originalText);
+        const isPlaceholder = isMindMapPlaceholderText(originalText);
 
         if (isPlaceholder) {
             textarea.select();
@@ -3502,13 +3550,11 @@
         const isSpine = (level === 1);
         const chainIdx = options.chainIdx || 0;
         const forkLabel = options.forkLabel || null;
-        const isLateralFork = !!options.isLateralFork;
-        const hasForkBranches = Array.isArray(node.branches) && node.branches.some(t => Array.isArray(t) && t.length > 0);
+        const hasForkBranches = (isRoot || isSpine) && Array.isArray(node.branches) && node.branches.some(t => Array.isArray(t) && t.length > 0);
         const hasChildren = node.children && node.children.length > 0;
         const ownForkHasDownstream = isRoot
             ? (!node.collapsed && hasChildren)
             : Boolean(options.hasDownstream);
-        const ownForkNeedsConverge = (isRoot || isSpine) && hasForkBranches && (node.forkConverge === false || !ownForkHasDownstream);
         const data = options.data || getMindMapData();
         const renderIndex = options.renderIndex || null;
 
@@ -3648,7 +3694,7 @@
                     stopInteractiveMergeMode();
                 } else {
                     stopInteractiveMergeMode();
-                    sources.forEach(srcId => toggleMergeLink(srcId, node.id));
+                    toggleMergeLinks(sources, node.id);
                 }
                 return;
             }
@@ -3768,8 +3814,7 @@
         cardWrapper.appendChild(card);
 
         // 折叠/展开胶囊按钮（仅在非根节点确有下属分支时安静显现）
-        const hasLateralForkSub = !isRoot && !isSpine && hasForkBranches;
-        if ((hasChildren || hasLateralForkSub) && !isRoot) {
+        if (hasChildren && !isRoot) {
             cardWrapper.classList.add('has-children', 'has-toggle');
             const toggleBtn = document.createElement('button');
             toggleBtn.type = 'button';
@@ -3815,9 +3860,7 @@
             branchContainer.appendChild(childrenRow);
         }
 
-        // 并行分叉支线渲染：
-        // - 纵向主干节点 (isRoot || isSpine)：在节点下方横向并列排布多条纵向推演支线
-        // - 侧向子节点 (!isRoot && !isSpine)：在节点右侧纵向并列排布多条横向推演支线，并支持右侧合流节点
+        // 并行分叉支线渲染（仅纵向主干节点支持下方横向并列的多条纵向推演支线）
         if (hasForkBranches && (isRoot || isSpine)) {
             const forkRow = document.createElement('div');
             forkRow.className = 'mm-fork-branches-row';
@@ -3838,8 +3881,7 @@
                         forkLabel: label,
                         data,
                         renderIndex,
-                        hasDownstream: (bIdx < track.length - 1) || forkDownstreamActive,
-                        parentForkNeedsConverge: ownForkNeedsConverge
+                        hasDownstream: (bIdx < track.length - 1) || forkDownstreamActive
                     }));
                 });
 
@@ -3852,47 +3894,6 @@
             } else {
                 branchContainer.appendChild(forkRow);
             }
-        } else if (hasForkBranches && !isRoot && !isSpine && !node.collapsed) {
-            const forkRow = document.createElement('div');
-            forkRow.className = 'mm-fork-branches-row mm-lateral-fork-row';
-            forkRow.dataset.forkOwnerId = node.id;
-
-            const tracksWrap = document.createElement('div');
-            tracksWrap.className = 'mm-lateral-fork-tracks';
-
-            node.branches.forEach((track, tIdx) => {
-                if (!Array.isArray(track) || track.length === 0) return;
-                const trackCol = document.createElement('div');
-                trackCol.className = 'mm-fork-column mm-lateral-fork-column';
-                trackCol.dataset.trackIndex = String(tIdx);
-
-                const trackLetter = String.fromCharCode(65 + (tIdx % 26));
-                track.forEach((branchNode, bIdx) => {
-                    const label = track.length > 1 ? `${trackLetter}${bIdx + 1}` : `支线 ${trackLetter}`;
-                    trackCol.appendChild(createBranchDOM(branchNode, node, level + 1, bIdx, {
-                        chainIdx,
-                        forkLabel: label,
-                        isLateralFork: true,
-                        data,
-                        renderIndex
-                    }));
-                });
-
-                tracksWrap.appendChild(trackCol);
-            });
-
-            forkRow.appendChild(tracksWrap);
-
-            if (node.forkConverge !== false && Array.isArray(node.convergeChildren) && node.convergeChildren.length > 0) {
-                const convCol = document.createElement('div');
-                convCol.className = 'mm-lateral-converge-col';
-                node.convergeChildren.forEach((convNode, cIdx) => {
-                    convCol.appendChild(createBranchDOM(convNode, node, level + 1, cIdx, { chainIdx, data, renderIndex }));
-                });
-                forkRow.appendChild(convCol);
-            }
-
-            branchContainer.appendChild(forkRow);
         }
 
         return branchContainer;
@@ -3902,13 +3903,16 @@
     // 6. SVG 贝塞尔流线引擎：多主链、并行分叉合流与自由合并连线
     // ==========================================
 
-    function prepareConvergenceLayouts(data) {
+    function prepareConvergenceLayouts(data, renderIndex = null) {
         convergenceLayouts = [];
         // 同一个横向论证区域改用分层排布，共享结论不再占据首个来源的子树高度。
         // 保留复杂并行轨道原有排布；它们的跨区域连接仍由 SVG 独立处理。
         const rows = [...getEls().treeRoot.querySelectorAll('.mm-lateral-column')];
-        const nodes = new Map();
-        walkAllNodes(data, node => nodes.set(node.id, node));
+        let nodes = renderIndex?.nodeMap || (_lastRenderIndex?.dataRef === data ? _lastRenderIndex.nodeMap : null);
+        if (!nodes) {
+            nodes = new Map();
+            walkAllNodes(data, node => nodes.set(node.id, node));
+        }
         for (const row of rows) {
             if (!row.isConnected || row.closest('.mm-convergence-layout') || row.querySelector('.has-fork')) continue;
             const branches = [...row.querySelectorAll('.mm-tree-branch')];
@@ -4094,27 +4098,16 @@
             return getCardEl(id)?.closest('.mm-tree-branch')?.querySelector(':scope > .mm-fork-branches-row');
         }
 
-        // O(N) 预收集纵向主干集合与入向实线来源数，避免绘制过程中 O(N^2) 重复查找
-        const incomingCountMap = new Map();
-        const verticalSpineIds = new Set();
-        (function markSpines(list, isRootLevel) {
-            if (!Array.isArray(list)) return;
-            for (let i = 0; i < list.length; i++) {
-                const n = list[i];
-                if (!n) continue;
-                verticalSpineIds.add(n.id);
-                if (isRootLevel && Array.isArray(n.children)) markSpines(n.children, false);
-                if (Array.isArray(n.branches)) {
-                    for (let t = 0; t < n.branches.length; t++) {
-                        markSpines(n.branches[t], false);
-                    }
-                }
-            }
-        })(chains, true);
-        walkAllNodes(data, n => {
-            (n.children || []).forEach(c => incomingCountMap.set(c.id, (incomingCountMap.get(c.id) || 0) + 1));
-            (n.convergeTo || []).forEach(tId => incomingCountMap.set(tId, (incomingCountMap.get(tId) || 0) + 1));
-        });
+        // 优先复用 renderIndex 中单次扫描已生成的入向实线计数，避免每轮 SVG 绘制重复全树遍历
+        const activeRenderIndex = options.renderIndex || (_lastRenderIndex && _lastRenderIndex.dataRef === data ? _lastRenderIndex : null);
+        let incomingCountMap = activeRenderIndex?.incomingSolidCount || null;
+        if (!incomingCountMap) {
+            incomingCountMap = new Map();
+            walkAllNodes(data, n => {
+                (n.children || []).forEach(c => incomingCountMap.set(c.id, (incomingCountMap.get(c.id) || 0) + 1));
+                (n.convergeTo || []).forEach(tId => incomingCountMap.set(tId, (incomingCountMap.get(tId) || 0) + 1));
+            });
+        }
 
         // 垂直通道去重记录：不同来源且不同汇合目标的竖线段若在同列间隙发生 Y 区间重叠，自动错开车道 X 坐标
         const usedVerticalLanes = [];
@@ -4211,6 +4204,31 @@
             }
         }
 
+        function detourHorizontalObstacles(points, f, t, lane, fromId, toId) {
+            const obstacles = routeHitsObstacles(points, fromId, toId);
+            if (!obstacles.length) return points;
+            const startX = f.right + 2;
+            const exitX = Math.min(f.right + 18, lane);
+            const entryX = Math.min(lane, t.left - 14);
+            const minObsTop = Math.min(...obstacles.map(o => o.top));
+            const maxObsBottom = Math.max(...obstacles.map(o => o.bottom));
+            const corridorAbove = minObsTop - 16;
+            const corridorBelow = maxObsBottom + 16;
+            const midY = Math.abs(f.cy - corridorAbove) + Math.abs(t.cy - corridorAbove) <=
+                         Math.abs(f.cy - corridorBelow) + Math.abs(t.cy - corridorBelow)
+                ? corridorAbove
+                : corridorBelow;
+            const detourPts = [
+                [startX, f.cy],
+                [exitX, f.cy],
+                [exitX, midY],
+                [entryX, midY],
+                [entryX, t.cy],
+                [t.left - 5, t.cy]
+            ];
+            return routeHitsObstacles(detourPts, fromId, toId).length < obstacles.length ? detourPts : points;
+        }
+
         function appendFlow(fromId, toId, axis, lane = null, detail = false) {
             const f = cardBounds(fromId), t = cardBounds(toId);
             if (!f || !t) return;
@@ -4224,6 +4242,9 @@
                 const baseX = inConvLayout ? t.left - 28 : (lane ?? (t.left - 20));
                 const x = allocateVerticalLane(baseX, f.cy, t.cy, fromId, toId, start + 10, t.left - 12);
                 points = [[start, f.cy], [x, f.cy], [x, t.cy], [t.left - 5, t.cy]];
+                if (inConvLayout && t.left > f.right + 10) {
+                    points = detourHorizontalObstacles(points, f, t, x, fromId, toId);
+                }
             }
             recordSolidRoute(fromId, toId, points);
             const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
@@ -4246,37 +4267,6 @@
             children.forEach(child => {
                 appendFlow(node.id, child.id, 'horizontal', first ? first.left - 20 : null, true);
                 drawLateralConnections(child);
-            });
-            if (!verticalSpineIds.has(node.id)) drawHorizontalFork(node);
-        }
-        function drawHorizontalFork(node, nextId = null, exitLane = null) {
-            if (node.collapsed) return false;
-            const tracks = tracksOf(node);
-            if (!tracks.length) return false;
-            const row = forkRow(node.id);
-            const tracksEl = row?.querySelector(':scope > .mm-lateral-fork-tracks');
-            const rowBounds = tracksEl && bounds(tracksEl);
-            const convergence = node.forkConverge !== false ? (node.convergeChildren || []) : [];
-            const target = convergence[0]?.id || (node.forkConverge !== false ? nextId : null);
-            const targetLane = convergence.length ? rowBounds?.right + 20 : exitLane;
-            tracks.forEach(track => drawHorizontalSequence(track, node.id, target,
-                rowBounds ? rowBounds.left - 20 : null, targetLane));
-            if (convergence.length) drawHorizontalSequence(convergence, null, nextId, null, exitLane);
-            return !!target;
-        }
-        function drawHorizontalSequence(sequence, upstreamId = null, downstreamId = null, entryLane = null, exitLane = null) {
-            if (!sequence.length) return;
-            if (upstreamId) appendFlow(upstreamId, sequence[0].id, 'horizontal', entryLane);
-            sequence.forEach((node, i) => {
-                // 子细节与推演轨道分别遍历，嵌套分叉仅在此处绘制一次。
-                if (!node.collapsed) (node.children || []).forEach(child => {
-                    appendFlow(node.id, child.id, 'horizontal', null, true);
-                    drawLateralConnections(child);
-                });
-                const nextId = sequence[i + 1]?.id || downstreamId;
-                const lane = sequence[i + 1] ? null : exitLane;
-                const converged = drawHorizontalFork(node, nextId, lane);
-                if (nextId && !converged) appendFlow(node.id, nextId, 'horizontal', lane);
             });
         }
         function drawSpineSequence(sequence, upstreamId = null, downstreamId = null, entryLane = null, exitLane = null) {
@@ -4325,33 +4315,7 @@
                 const inConvLayout = Boolean(toCard.closest('.mm-convergence-layout'));
                 const baseLane = inConvLayout ? t.left - 28 : t.left - 20;
                 const lane = allocateVerticalLane(baseLane, f.cy, t.cy, fromId, toId, f.right + 10, t.left - 12);
-                points = [[startX, f.cy], [lane, f.cy], [lane, t.cy], [t.left - 5, t.cy]];
-
-                // 若跨多列合流折线穿过中间列的卡片，自动借道上下行间走廊绕行，保持末端水平正向进入目标
-                const obstacles = routeHitsObstacles(points, fromId, toId);
-                if (obstacles.length > 0) {
-                    const exitX = Math.min(f.right + 18, lane);
-                    const entryX = Math.min(lane, t.left - 14);
-                    const minObsTop = Math.min(...obstacles.map(o => o.top));
-                    const maxObsBottom = Math.max(...obstacles.map(o => o.bottom));
-                    const corridorAbove = minObsTop - 16;
-                    const corridorBelow = maxObsBottom + 16;
-                    const midY = Math.abs(f.cy - corridorAbove) + Math.abs(t.cy - corridorAbove) <=
-                                 Math.abs(f.cy - corridorBelow) + Math.abs(t.cy - corridorBelow)
-                        ? corridorAbove
-                        : corridorBelow;
-                    const detourPts = [
-                        [startX, f.cy],
-                        [exitX, f.cy],
-                        [exitX, midY],
-                        [entryX, midY],
-                        [entryX, t.cy],
-                        [t.left - 5, t.cy]
-                    ];
-                    if (routeHitsObstacles(detourPts, fromId, toId).length < obstacles.length) {
-                        points = detourPts;
-                    }
-                }
+                points = detourHorizontalObstacles([[startX, f.cy], [lane, f.cy], [lane, t.cy], [t.left - 5, t.cy]], f, t, lane, fromId, toId);
             } else if (Math.abs(t.cx - f.cx) < 50) {
                 // 同列或上下相邻节点（如连入同级兄弟）：走右侧呼吸留白
                 const baseLane = Math.max(f.right, t.right) + 24;
@@ -5023,7 +4987,7 @@
             }
         });
         els.treeRoot.replaceChildren(treeFrag);
-        prepareConvergenceLayouts(data);
+        prepareConvergenceLayouts(data, renderIndex);
         updateSelectionTools();
 
         // 新导图只有根节点时给出轻量上手引导，添加首个节点后自动消失
@@ -5047,10 +5011,10 @@
         _lastRenderedMindmapRef = data;
         _lastRenderedActivePageId = data.activePageId;
 
-        // 同步应用当前画布变换并单次绘制 SVG 流线
+        // 同步应用当前画布变换并单次绘制 SVG 流线（复用刚完成的合流定位与索引）
         applyTransform(data);
         if (!options.skipSvg) {
-            updateSvgConnections({ data });
+            updateSvgConnections({ data, renderIndex, skipConvergencePosition: true });
         }
     }
 
@@ -5209,16 +5173,9 @@
         if (!currNode) return false;
 
         const res = findParentAndList(data, selectedNodeId);
-        const isLateralForkTrack = !!(res && res.isForkTrack && res.parent && !isVerticalSpineNode(data, res.parent.id));
 
         if (key === 'ArrowUp') {
-            if (isLateralForkTrack && res.trackIndex > 0 && res.parent.branches[res.trackIndex - 1].length > 0) {
-                const prevTrack = res.parent.branches[res.trackIndex - 1];
-                const targetIdx = Math.min(res.index, prevTrack.length - 1);
-                selectNode(prevTrack[targetIdx].id, true);
-                return true;
-            }
-            if (res && res.list && res.index > 0 && !isLateralForkTrack) {
+            if (res && res.list && res.index > 0) {
                 selectNode(res.list[res.index - 1].id, true);
                 return true;
             }
@@ -5227,13 +5184,7 @@
                 return true;
             }
         } else if (key === 'ArrowDown') {
-            if (isLateralForkTrack && res.trackIndex < res.parent.branches.length - 1 && res.parent.branches[res.trackIndex + 1].length > 0) {
-                const nextTrack = res.parent.branches[res.trackIndex + 1];
-                const targetIdx = Math.min(res.index, nextTrack.length - 1);
-                selectNode(nextTrack[targetIdx].id, true);
-                return true;
-            }
-            if (res && res.list && res.index < res.list.length - 1 && !isLateralForkTrack) {
+            if (res && res.list && res.index < res.list.length - 1) {
                 selectNode(res.list[res.index + 1].id, true);
                 return true;
             }
@@ -5251,23 +5202,6 @@
                 selectNode(chains[rootIdx - 1].id, true);
                 return true;
             }
-            if (isLateralForkTrack) {
-                if (res.index > 0) {
-                    selectNode(res.list[res.index - 1].id, true);
-                    return true;
-                }
-                if (res.parent) {
-                    selectNode(res.parent.id, true);
-                    return true;
-                }
-            }
-            if (res && res.isConvergeList && res.parent && Array.isArray(res.parent.branches) && res.parent.branches.length > 0) {
-                const firstTrack = res.parent.branches[0];
-                if (firstTrack && firstTrack.length > 0) {
-                    selectNode(firstTrack[firstTrack.length - 1].id, true);
-                    return true;
-                }
-            }
             if (res && res.isForkTrack && res.parent && Array.isArray(res.parent.branches)) {
                 if (res.trackIndex > 0 && res.parent.branches[res.trackIndex - 1].length > 0) {
                     selectNode(res.parent.branches[res.trackIndex - 1][0].id, true);
@@ -5284,17 +5218,7 @@
                 selectNode(chains[rootIdx + 1].id, true);
                 return true;
             }
-            if (isLateralForkTrack) {
-                if (res.index < res.list.length - 1) {
-                    selectNode(res.list[res.index + 1].id, true);
-                    return true;
-                }
-                if (res.parent && Array.isArray(res.parent.convergeChildren) && res.parent.convergeChildren.length > 0) {
-                    selectNode(res.parent.convergeChildren[0].id, true);
-                    return true;
-                }
-            }
-            if (res && res.isForkTrack && !isLateralForkTrack && res.parent && Array.isArray(res.parent.branches)) {
+            if (res && res.isForkTrack && res.parent && Array.isArray(res.parent.branches)) {
                 if (res.trackIndex < res.parent.branches.length - 1 && res.parent.branches[res.trackIndex + 1].length > 0) {
                     selectNode(res.parent.branches[res.trackIndex + 1][0].id, true);
                     return true;
@@ -5302,10 +5226,6 @@
             }
             if (currNode.children && currNode.children.length > 0 && !currNode.collapsed) {
                 selectNode(currNode.children[0].id, true);
-                return true;
-            }
-            if (!isVerticalSpineNode(data, selectedNodeId) && Array.isArray(currNode.branches) && currNode.branches.length > 0 && currNode.branches[0].length > 0 && !currNode.collapsed) {
-                selectNode(currNode.branches[0][0].id, true);
                 return true;
             }
         }
@@ -6320,7 +6240,8 @@
         promoteNode: promoteNode,
         demoteNode: demoteNode,
         startInteractiveReparentMode: startInteractiveReparentMode,
-        countCollapsedDescendants: countCollapsedDescendants
+        countCollapsedDescendants: countCollapsedDescendants,
+        isPlaceholderText: isMindMapPlaceholderText
     };
 })();
 

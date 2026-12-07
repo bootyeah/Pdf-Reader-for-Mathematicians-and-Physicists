@@ -86,59 +86,62 @@ def _tikz_error_detail(log_path, limit=300):
     return ' '.join(' '.join(picked).split())[:limit]
 
 
+def _clean_tikz_segment(seg):
+    return _ANCHOR_RE.sub(
+        lambda m: f"({m.group(1)}.{(m.group(2) or m.group(3)).strip()})"
+        if (m.group(2) or m.group(3)) else f"({m.group(1)})",
+        seg,
+    )
+
+
+def normalize_tikz_anchors(src):
+    """清理 TikZ 节点括号内的首尾误输入空格（如 (c6 ) / (c6 .north) -> (c6) / (c6.north)），跳过数学公式与普通文本大括号。"""
+    out, buf, i, n = [], [], 0, len(src)
+    while i < n:
+        ch = src[i]
+        if ch == '\\' and i + 1 < n and src[i + 1] in '{}$\\':
+            buf.append(src[i:i + 2]); i += 2; continue
+        if ch == '$':
+            out.append(_clean_tikz_segment(''.join(buf))); buf.clear()
+            delim = '$$' if src.startswith('$$', i) else '$'
+            j = i + len(delim)
+            while j < n:
+                if src[j] == '\\' and j + 1 < n:
+                    j += 2; continue
+                if src.startswith(delim, j):
+                    j += len(delim); break
+                j += 1
+            out.append(src[i:j]); i = j; continue
+        if ch == '{':
+            prev = ''.join(buf)
+            is_env = bool(_BEGIN_END_RE.search(prev))
+            depth, j = 1, i + 1
+            while j < n and depth > 0:
+                if src[j] == '\\' and j + 1 < n:
+                    j += 2; continue
+                if src[j] == '{':
+                    depth += 1
+                elif src[j] == '}':
+                    depth -= 1
+                j += 1
+            inner = src[i + 1:j - 1] if depth == 0 else src[i + 1:j]
+            end_ch = '}' if depth == 0 else ''
+            out.append(_clean_tikz_segment(prev)); buf.clear()
+            if not is_env and _PATH_CMD_RE.search(inner):
+                out.append('{' + normalize_tikz_anchors(inner) + end_ch)
+            else:
+                out.append('{' + inner + end_ch)
+            i = j; continue
+        buf.append(ch); i += 1
+    if buf:
+        out.append(_clean_tikz_segment(''.join(buf)))
+    return ''.join(out)
+
+
 def render_latex_to_svg(tex_code):
     """编译一段完整 LaTeX 文档并转成 SVG。
     返回 (svg_base64, error_text)：成功时 error_text 为空字符串。"""
-    def _clean_segment(seg):
-        return _ANCHOR_RE.sub(
-            lambda m: f"({m.group(1)}.{(m.group(2) or m.group(3)).strip()})"
-            if (m.group(2) or m.group(3)) else f"({m.group(1)})",
-            seg,
-        )
-
-    def _walk_tikz(src):
-        out, buf, i, n = [], [], 0, len(src)
-        while i < n:
-            ch = src[i]
-            if ch == '\\' and i + 1 < n and src[i + 1] in '{}$\\':
-                buf.append(src[i:i + 2]); i += 2; continue
-            if ch == '$':
-                out.append(_clean_segment(''.join(buf))); buf.clear()
-                delim = '$$' if src.startswith('$$', i) else '$'
-                j = i + len(delim)
-                while j < n:
-                    if src[j] == '\\' and j + 1 < n:
-                        j += 2; continue
-                    if src.startswith(delim, j):
-                        j += len(delim); break
-                    j += 1
-                out.append(src[i:j]); i = j; continue
-            if ch == '{':
-                prev = ''.join(buf)
-                is_env = bool(_BEGIN_END_RE.search(prev))
-                depth, j = 1, i + 1
-                while j < n and depth > 0:
-                    if src[j] == '\\' and j + 1 < n:
-                        j += 2; continue
-                    if src[j] == '{':
-                        depth += 1
-                    elif src[j] == '}':
-                        depth -= 1
-                    j += 1
-                inner = src[i + 1:j - 1] if depth == 0 else src[i + 1:j]
-                end_ch = '}' if depth == 0 else ''
-                out.append(_clean_segment(prev)); buf.clear()
-                if not is_env and _PATH_CMD_RE.search(inner):
-                    out.append('{' + _walk_tikz(inner) + end_ch)
-                else:
-                    out.append('{' + inner + end_ch)
-                i = j; continue
-            buf.append(ch); i += 1
-        if buf:
-            out.append(_clean_segment(''.join(buf)))
-        return ''.join(out)
-
-    tex_code = _walk_tikz(tex_code)
+    tex_code = normalize_tikz_anchors(tex_code)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tempdir:
         tex_path = os.path.join(tempdir, 'temp.tex')
         svg_path = os.path.join(tempdir, 'temp.svg')
@@ -190,6 +193,8 @@ def render_latex_to_svg(tex_code):
 def render_tikz_cached(tex_code, compiler=None):
     """带内存与磁盘二级缓存的 TikZ 编译：同一段源码跨进程重启也只编译一次。"""
     use_disk_cache = (compiler is None or compiler is render_latex_to_svg)
+    if use_disk_cache:
+        tex_code = normalize_tikz_anchors(tex_code)
     if compiler is None:
         compiler = render_latex_to_svg
     key_material = f'{_TIKZ_DISK_CACHE_VERSION}:{tex_code}' if use_disk_cache else tex_code

@@ -49,6 +49,7 @@ PROTOCOL_VERSION = 7              # 无限画布；旧版有限画板仍兼容
 
 
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
 # 笔迹指纹与包围盒辅助（用于选区识别定位与精准清除已识别笔迹）
 # --------------------------------------------------------------------------
 
@@ -1464,18 +1465,21 @@ def _quiet_server_error(request, client_address):
     ThreadingHTTPServer.handle_error(request, client_address)
 
 
+class _AirtexHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = (os.name != "nt")
+
+
 class AirtexServer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.app = AppCore(cfg)
         host = str(cfg.get("host", "0.0.0.0"))
         port = int(cfg.get("port", 8765))
-        self.httpd = ThreadingHTTPServer((host, port), Handler)
-        self.httpd.daemon_threads = True
+        self.httpd = _AirtexHTTPServer((host, port), Handler)
         # 关标签页/切后台导致的断连不打印堆栈（默认会刷一屏）
         self.httpd.handle_error = _quiet_server_error
         self.httpd.app = self.app
-        self.httpd.allow_reuse_address = True
         self.port = self.httpd.server_address[1]
         self.thread = None
 

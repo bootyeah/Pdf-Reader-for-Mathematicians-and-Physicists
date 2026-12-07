@@ -774,6 +774,7 @@ GET_ROUTES = {
     '/api/bilibili/manifest': handle_bilibili_manifest,
     '/api/bilibili/media': handle_bilibili_media,
     '/api/video': handle_video,
+    '/api/read-file': handle_read_file,
     '/api/pdf-meta': handle_pdf_meta_get,
     '/api/ai-config': handle_ai_config,
     '/api/windows': window_service.handle_get,
@@ -795,9 +796,13 @@ POST_ROUTES = {
     '/api/pick-file': handle_pick_file,
     '/api/pdf-meta': handle_pdf_meta_post,
     '/api/save-pdf-meta': handle_save_pdf_meta,
+    '/api/save-file': handle_save_file,
+    '/api/cloud-anno': handle_cloud_anno_post,
     '/api/windows': window_service.handle_post,
     '/api/shutdown': handle_shutdown,
 }
+
+_BLOCKED_PATH_PARTS = frozenset(('airtex', 'tex', '.api-manager', '.latex-manager', '.snippet-manager'))
 
 
 def dispatch_get(handler):
@@ -806,16 +811,12 @@ def dispatch_get(handler):
 
     path = urllib.parse.urlsplit(handler.path).path
     parts = urllib.parse.unquote(path).replace('\\', '/').split('/')
-    if any(p.lower() in ('airtex', 'tex', '.api-manager') for p in parts):
+    if any(p.lower() in _BLOCKED_PATH_PARTS for p in parts):
         handler.send_error(403)
         return True
 
     if path in GET_ROUTES:
         GET_ROUTES[path](handler)
-        return True
-
-    if path == '/api/read-file' or handler.path.startswith('/api/read-file?'):
-        handle_read_file(handler)
         return True
 
     if path == '/api/cloud-anno' or path.startswith('/api/cloud-anno/'):
@@ -843,14 +844,6 @@ def dispatch_post(handler):
 
     if path.startswith('/api/formula/'):
         handle_formula(handler)
-        return True
-
-    if path == '/api/cloud-anno' or path.startswith('/api/cloud-anno?'):
-        handle_cloud_anno_post(handler)
-        return True
-
-    if path == '/api/save-file' or handler.path.startswith('/api/save-file?'):
-        handle_save_file(handler)
         return True
 
     handler.send_response(404)

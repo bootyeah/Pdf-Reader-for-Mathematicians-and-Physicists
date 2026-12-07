@@ -1,3 +1,4 @@
+(() => {
         function rollbackLivePreview() {
             if (state.originalAnnoSnapshot && state.activeAnnotationId && state.isEditingNote) {
                 const pNum = state.activePageNum;
@@ -598,11 +599,25 @@
                 return;
             }
 
-            // 4. 找到了节点，开始绘制物理光标
+            // 4. 找到了节点，开始绘制物理光标（若文本块已滚出正文视口则隐藏，避免浮盖顶栏或侧栏）
+            const phantomRect = phantom.getBoundingClientRect();
+            const viewerRect = els.container?.getBoundingClientRect();
+            const outsideViewer = viewerRect && (
+                phantomRect.bottom <= viewerRect.top ||
+                phantomRect.top >= viewerRect.bottom ||
+                phantomRect.right <= viewerRect.left ||
+                phantomRect.left >= viewerRect.right
+            );
+            if (outsideViewer) {
+                if (vCursor) vCursor.style.display = 'none';
+                if (vInnerCursor) vInnerCursor.style.display = 'none';
+                virtualCursorVisible = false;
+                return;
+            }
             if (!vCursor) {
                 vCursor = document.createElement('div');
                 vCursor.id = 'virtual-cursor';
-                vCursor.className = 'fixed pointer-events-none z-[100]';
+                vCursor.className = 'fixed pointer-events-none virtual-cursor-layer';
                 document.body.appendChild(vCursor);
                 cachedVCursor = vCursor;
             }
@@ -610,7 +625,7 @@
             const isBlock = phantom.id === 'phantom-cursor-block';
             vCursor.style.display = 'block';
             virtualCursorVisible = true;
-            paintVirtualCursor(vCursor, phantom.getBoundingClientRect(), !isBlock);
+            paintVirtualCursor(vCursor, phantomRect, !isBlock);
 
             if (!isBlock) {
                 if (vInnerCursor) vInnerCursor.style.display = 'none';
@@ -622,7 +637,7 @@
                     if (!vInnerCursor) {
                         vInnerCursor = document.createElement('div');
                         vInnerCursor.id = 'virtual-inner-cursor';
-                        vInnerCursor.className = 'fixed pointer-events-none z-[100]';
+                        vInnerCursor.className = 'fixed pointer-events-none virtual-cursor-layer';
                         document.body.appendChild(vInnerCursor);
                         cachedVInnerCursor = vInnerCursor;
                     }
@@ -769,28 +784,8 @@
             index = Math.max(0, Math.min(index, current.length));
             els.noteInput.focus({ preventScroll: true });
             els.noteInput.setSelectionRange(index, index);
-            // setSelectionRange 不会自动滚动 textarea；镜像排版兼顾自动折行，只滚动输入框。
-            if (els.noteInput.scrollHeight > els.noteInput.clientHeight) {
-                const style = getComputedStyle(els.noteInput);
-                const mirror = document.createElement('div');
-                mirror.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;box-sizing:border-box;';
-                for (const property of ['font', 'letterSpacing', 'wordSpacing', 'textIndent', 'tabSize', 'padding', 'direction']) {
-                    mirror.style[property] = style[property];
-                }
-                mirror.style.width = els.noteInput.clientWidth + 'px';
-                mirror.textContent = current.slice(0, index);
-                const caret = document.createElement('span');
-                caret.textContent = current.slice(index) || '\u200b';
-                mirror.appendChild(caret);
-                document.body.appendChild(mirror);
-                const top = caret.offsetTop;
-                const height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
-                if (top < els.noteInput.scrollTop) els.noteInput.scrollTop = top;
-                else if (top + height > els.noteInput.scrollTop + els.noteInput.clientHeight) {
-                    els.noteInput.scrollTop = top + height - els.noteInput.clientHeight;
-                }
-                mirror.remove();
-            }
+            // setSelectionRange 不会自动滚动 textarea；复用公共镜像排版滚动逻辑。
+            window.scrollTextareaToCaret?.(els.noteInput, index);
             // 立即把画面上的光标挪到新位置，不等 30ms 防抖，避免红光标先停在旧文本块上。
             refreshActiveTextCursor();
             if (typeof window.syncVirtualCursor === 'function') window.syncVirtualCursor();
@@ -799,28 +794,8 @@
         const copyNoteBtn = document.getElementById('copy-note-btn');
         if (copyNoteBtn) {
             copyNoteBtn.addEventListener('click', async () => {
-                const textToCopy = els.noteInput.value;
-                let success = false;
-                try {
-                    if (navigator.clipboard && navigator.clipboard.writeText) {
-                        await navigator.clipboard.writeText(textToCopy);
-                        success = true;
-                    }
-                } catch (e) {}
-                if (!success) {
-                    try {
-                        const ta = document.createElement('textarea');
-                        ta.value = textToCopy;
-                        ta.style.position = 'fixed';
-                        ta.style.opacity = '0';
-                        document.body.appendChild(ta);
-                        ta.focus();
-                        ta.select();
-                        success = document.execCommand('copy');
-                        document.body.removeChild(ta);
-                        els.noteInput.focus();
-                    } catch (e) {}
-                }
+                await window.copyPlainText?.(els.noteInput.value, document.body);
+                els.noteInput.focus({ preventScroll: true });
                 const origText = copyNoteBtn.textContent;
                 copyNoteBtn.textContent = '已复制';
                 copyNoteBtn.classList.add('text-green-600');
@@ -851,8 +826,9 @@
                 }
             }
 
-            const inSidecar = anno.x >= 0.98;
-            const zoneMinX = inSidecar ? 0.98 : 0.01;
+            const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
+            const inSidecar = anno.x >= sidecarMin;
+            const zoneMinX = inSidecar ? sidecarMin : 0.01;
             const zoneMaxX = inSidecar ? 1.96 : 0.97;
             const zoneMinY = 0.01;
             const zoneMaxY = 0.96;
@@ -1165,9 +1141,10 @@
                 const wrapper = scrollPdfPageIntoView(Number(pageNum), 'center');
                 if (!wrapper) return;
 
+                const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
                 let isOutOfBounds = false;
-                if (anno.x !== undefined && anno.x > 0.95) isOutOfBounds = true;
-                else if (anno.start && anno.end && Math.max(anno.start.x, anno.end.x) > 0.95) isOutOfBounds = true;
+                if (anno.x !== undefined && anno.x >= sidecarMin) isOutOfBounds = true;
+                else if (anno.start && anno.end && Math.max(anno.start.x, anno.end.x) >= sidecarMin) isOutOfBounds = true;
                 
                 if (isOutOfBounds && typeof toggleSidecar === 'function') {
                     toggleSidecar(true, true); 
@@ -1381,4 +1358,23 @@
                 list.scrollTo({ top: pageHeader.offsetTop - 8, behavior: 'smooth' });
             }
         }
+
+        Object.assign(window, {
+            rollbackLivePreview,
+            closeAnnoColorPopover,
+            openNoteModal,
+            commitNoteEdit,
+            setNoteMode,
+            renderNotePreview,
+            injectPhantomCursor,
+            paintVirtualCursor,
+            endCursorTracking,
+            clearPhantomCursor,
+            scheduleVirtualCursorSync,
+            moveNoteCursorFromPreview,
+            createSidebarAnnoDom,
+            escapeHtmlText,
+            updateSidebar
+        });
+})();
 

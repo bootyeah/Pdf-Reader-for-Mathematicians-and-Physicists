@@ -5,10 +5,14 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
+import sys
 import threading
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools.common_manager import atomic_write_text
+
 LOCK = threading.RLock()
 LIST_FIELDS = ('packages', 'tikzLibraries', 'pgfplotsLibraries', 'environments')
 
@@ -26,16 +30,7 @@ def storage_dir():
 
 
 def atomic_write(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    name = None
-    try:
-        with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='', dir=path.parent, delete=False) as file:
-            name = file.name
-            file.write(text)
-        os.replace(name, path)
-    finally:
-        if name and os.path.exists(name):
-            os.unlink(name)
+    atomic_write_text(path, text, prefix='.latex-', newline='')
 
 
 class LiteralParser:

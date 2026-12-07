@@ -81,14 +81,7 @@
 
     const STORAGE_KEY = 'pdf_reader_video_companion_state';
 
-    // 顶部工具栏高度（与 LOCALPdfReader.html 里 header 的 h-[72px] 保持一致）：
-    // 悬浮播放器首次居中显示时的 top 下限，避免初始打开时压住顶栏
-    const HEADER_HEIGHT = 72;
-    function getHeaderHeight() {
-        if (document.body.classList.contains('toolbar-collapsed')) return 12;
-        const h = document.getElementById('main-toolbar') || document.querySelector('header');
-        return (h && h.offsetHeight) ? h.offsetHeight : HEADER_HEIGHT;
-    }
+    const getHeaderHeight = () => (typeof window.getReaderHeaderHeight === 'function' ? window.getReaderHeaderHeight() : 72);
 
     // 倍速边界（以 0.1 为步进的十分位整数表示，避免浮点误差累积）
     const RATE_MIN_TENTHS = 5;    // 0.5x

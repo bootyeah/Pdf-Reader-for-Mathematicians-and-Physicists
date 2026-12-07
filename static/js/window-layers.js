@@ -1,7 +1,12 @@
 // 悬浮小窗层级：点击（或打开）哪个小窗，就把它提到所有小窗的最上层。
 // 只在 BASE 起的一小段连续层级里重排，不会越过截图遮罩、划词气泡等更高层的界面。
 (() => {
-    const BASE = 2040;
+    function getBaseZ() {
+        const raw = getComputedStyle(document.documentElement).getPropertyValue('--z-floating-base').trim();
+        const parsed = parseInt(raw, 10);
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : 2040;
+    }
+    const BASE = getBaseZ();
     // 从下到上；初始顺序沿用原来的固定层级（与 style.css 中的默认值一致）。
     const order = ['note-modal', 'companion-pdf-panel', 'handwriting-whiteboard', 'video-panel', 'ds-chat-panel', 'dict-panel'];
     // 跟随某个小窗同层升降的附属浮层（如文本编辑框旁的 LaTeX 预览）：element -> 所属小窗 id
@@ -37,12 +42,23 @@
         apply();
     }
 
-    // 让 follower 与 anchor 所在的小窗保持同一层级；anchor 不属于任何小窗时不做处理。
+    // 让 follower 与 anchor 所在的小窗保持同一层级；anchor 在思维导图等侧栏内时保持于侧栏层级，不压盖悬浮小窗。
     function attach(follower, anchor) {
+        if (!follower) return;
         const id = ownerOf(anchor);
-        if (!id) return;
+        if (!id) {
+            followers.delete(follower);
+            follower.style.zIndex = '';
+            return;
+        }
         followers.set(follower, id);
         follower.style.zIndex = String(BASE + order.indexOf(id));
+    }
+
+    function getHeaderHeight() {
+        return typeof window.getReaderHeaderHeight === 'function'
+            ? window.getReaderHeaderHeight()
+            : 72;
     }
 
     // 捕获阶段监听：各小窗内部会 stopPropagation，这里仍能先收到点击。
@@ -212,6 +228,7 @@
     window.FloatingWindowLayers = {
         bringToFront,
         attach,
+        getHeaderHeight,
         normalizeCollapseDirection,
         collapseDirectionHtml,
         syncCollapseDirectionControl,

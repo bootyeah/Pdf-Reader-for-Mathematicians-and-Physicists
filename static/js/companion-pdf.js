@@ -30,12 +30,7 @@
     const STORAGE_KEY = 'pdf_reader_companion_pdf_state';
     const MIN_W = 340;
     const MIN_H = 240;
-    const HEADER_HEIGHT = 72; // 与主界面顶栏保持安全间距
-    function getHeaderHeight() {
-        if (document.body.classList.contains('toolbar-collapsed')) return 12;
-        const h = document.getElementById('main-toolbar') || document.querySelector('header');
-        return (h && h.offsetHeight) ? h.offsetHeight : HEADER_HEIGHT;
-    }
+    const getHeaderHeight = () => (typeof window.getReaderHeaderHeight === 'function' ? window.getReaderHeaderHeight() : 72);
 
     // 内部 DOM 引用
     let panel = null;

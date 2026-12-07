@@ -28,12 +28,7 @@
     const PDF_HIGHRES_SCALE = 2.5;
     const PDF_HIGHRES_MAX_PX = 2400;
     const PDF_THUMB_CACHE_MAX = 150;
-    const HEADER_HEIGHT = 72;          // 顶栏高度（与 LOCALPdfReader.html 的 h-[72px] 一致）
-    function getHeaderHeight() {
-        if (document.body.classList.contains('toolbar-collapsed')) return 12;
-        const h = document.getElementById('main-toolbar') || document.querySelector('header');
-        return (h && h.offsetHeight) ? h.offsetHeight : HEADER_HEIGHT;
-    }
+    const getHeaderHeight = () => (typeof window.getReaderHeaderHeight === 'function' ? window.getReaderHeaderHeight() : 72);
 
     // TikZ：公共渲染层由 render.js 暴露（动态获取，确保脚本加载时序稳健）
     function getTikz() { return window.TikzRender || null; }

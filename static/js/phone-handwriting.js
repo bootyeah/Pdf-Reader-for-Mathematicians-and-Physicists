@@ -34,15 +34,29 @@
                 if (keys.some(k => localStorage.getItem(k) === 'internet')) this.connection = 'internet';
             } catch (_) {}
             this.pollGeneration = null; this.refreshPending = false; this.failures = 0;
-            document.addEventListener('visibilitychange', () => {
+            this._lifecycleBound = false;
+            this._onVisibilityChange = () => {
                 if (!this.id) return;
                 if (!document.hidden) this.refresh();
                 else this.schedule();
-            });
-            window.addEventListener('pagehide', e => {
+            };
+            this._onPageHide = e => {
                 if (!e.persisted && this.id) navigator.sendBeacon('/api/formula/phone',
                     new Blob([JSON.stringify({ action: 'close', session: this.id })], { type: 'application/json' }));
-            });
+            };
+            this._bindLifecycle();
+        }
+        _bindLifecycle() {
+            if (this._lifecycleBound) return;
+            this._lifecycleBound = true;
+            document.addEventListener('visibilitychange', this._onVisibilityChange);
+            window.addEventListener('pagehide', this._onPageHide);
+        }
+        _unbindLifecycle() {
+            if (!this._lifecycleBound) return;
+            this._lifecycleBound = false;
+            document.removeEventListener('visibilitychange', this._onVisibilityChange);
+            window.removeEventListener('pagehide', this._onPageHide);
         }
         closeWs() {
             clearTimeout(this.wsRetryTimer); this.wsRetryTimer = null;
@@ -107,6 +121,7 @@
         close() {
             ++this.generation; clearTimeout(this.timer); this.timer = null;
             this.closeWs();
+            this._unbindLifecycle();
             if (this.id) api({ action: 'close', session: this.id }).catch(() => {});
             this.id = ''; this.state = {}; this.pairing = null; this.starting = null;
             this.sidecarDocSeq = 0;
@@ -129,6 +144,7 @@
         }
         async start(replace = false) {
             if (replace) this.close();
+            this._bindLifecycle();
             if (this.id) { this.change(this.state, this.pairing); this.refresh(); return; }
             if (this.starting) return this.starting;
             const generation = this.generation;
@@ -246,6 +262,12 @@
         return consumers.get(lastActiveConsumerId) || consumers.values().next().value || null;
     }
 
+    function resolveEventTarget(explicitTarget, scene) {
+        if (explicitTarget && consumers.has(explicitTarget)) return explicitTarget;
+        if (scene === 'sidecar' && consumers.has('sidecar')) return 'sidecar';
+        return pickActiveConsumer()?.id || lastActiveConsumerId;
+    }
+
     function ensureSharedSession() {
         if (sharedSession) return sharedSession;
         sharedSession = new Session({
@@ -261,12 +283,31 @@
                 return c ? { activePurpose: c.purpose, activeTarget: c.id } : {};
             },
             change: (state, pairing) => {
+                const recognizingOwner = state?.recognizing
+                    ? resolveEventTarget(state.recognizingTarget, state.scene)
+                    : '';
+                const errorOwner = state?.error
+                    ? resolveEventTarget(state.errorTarget, state.scene)
+                    : '';
+                const resultOwner = state?.result?.latex
+                    ? resolveEventTarget(state.result.target, state.scene)
+                    : '';
                 for (const c of consumers.values()) {
-                    try { c.change?.(state, pairing); } catch (err) { console.error(err); }
+                    try {
+                        const scoped = {
+                            ...state,
+                            isMyRecognizing: recognizingOwner === c.id,
+                            myError: errorOwner === c.id ? state.error : '',
+                            myResult: resultOwner === c.id ? state.result : null
+                        };
+                        c.change?.(scoped, pairing);
+                    } catch (err) { console.error(err); }
                 }
             },
             error: message => {
-                for (const c of consumers.values()) {
+                const activeConsumers = [...consumers.values()].filter(c => c.active?.());
+                const targets = activeConsumers.length ? activeConsumers : [pickActiveConsumer()].filter(Boolean);
+                for (const c of targets) {
                     try { c.error?.(message); } catch (err) { console.error(err); }
                 }
             }
@@ -383,18 +424,65 @@
         return v;
     }
 
-    function drawSingleBoardStroke(ctx, st) {
-        if (!st?.p?.length) return;
-        ctx.strokeStyle = ctx.fillStyle = st.k === 'eraser' ? 'white' : (st.c || '#172033');
-        ctx.lineWidth = st.w;
+    // 统一 Canvas 2D 笔迹绘制原语（白板、公式框本地画板、裁剪导出与草稿本透明叠加共用）
+    function drawStroke(ctx, st, options = null) {
+        const pts = st?.p;
+        if (!Array.isArray(pts) || !pts.length) return;
+        const sx = options?.sx ?? 1;
+        const sy = options?.sy ?? 1;
+        const isEraser = st.k === 'eraser';
+        const eraserMode = options?.eraserMode || 'fill';
+        const highlightSet = options?.highlightSet || null;
+        const idx = options?.index ?? -1;
+        const isHighlighted = highlightSet ? highlightSet.has(idx) : false;
+        const baseWidth = Number(st.w) || 3;
+        const lw = sx === 1 ? baseWidth : Math.max(0.75, baseWidth * sx);
+        const color = isEraser
+            ? (eraserMode === 'destination-out' ? '#000000' : (options?.eraserColor || '#ffffff'))
+            : (st.c || options?.defaultColor || '#172033');
+
+        const needsStateRestore = eraserMode === 'destination-out' || !!highlightSet;
+        if (needsStateRestore) ctx.save();
+        if (isEraser && eraserMode === 'destination-out') {
+            ctx.globalCompositeOperation = 'destination-out';
+        } else if (highlightSet && !isHighlighted && !isEraser) {
+            ctx.globalAlpha = 0.28;
+        }
         ctx.lineCap = ctx.lineJoin = 'round';
+
+        const trace = () => {
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0] * sx, pts[0][1] * sy);
+            for (let i = 1; i < pts.length; i++) {
+                ctx.lineTo(pts[i][0] * sx, pts[i][1] * sy);
+            }
+            ctx.stroke();
+        };
+
+        if (highlightSet && isHighlighted && !isEraser) {
+            ctx.strokeStyle = 'rgba(79, 70, 229, 0.28)';
+            ctx.lineWidth = lw + 4;
+            trace();
+        }
+        ctx.strokeStyle = ctx.fillStyle = color;
+        ctx.lineWidth = lw;
+        trace();
+
+        const radius = lw / 2;
         ctx.beginPath();
-        ctx.moveTo(...st.p[0]);
-        for (let i = 1; i < st.p.length; i++) ctx.lineTo(...st.p[i]);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(...st.p[0], st.w / 2, 0, Math.PI * 2);
+        ctx.arc(pts[0][0] * sx, pts[0][1] * sy, radius, 0, Math.PI * 2);
         ctx.fill();
+        if (options?.capBothEnds && pts.length > 1) {
+            const last = pts[pts.length - 1];
+            ctx.beginPath();
+            ctx.arc(last[0] * sx, last[1] * sy, radius, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        if (needsStateRestore) ctx.restore();
+    }
+
+    function drawSingleBoardStroke(ctx, st) {
+        drawStroke(ctx, st, { eraserMode: 'fill', eraserColor: '#ffffff' });
     }
 
     function draw(canvas, board, whole = false, fitPadding = null) {
@@ -590,23 +678,7 @@
         ctx.translate(-cropX, -cropY);
 
         for (const st of board.strokes || []) {
-            if (!st.p?.length) continue;
-            ctx.strokeStyle = ctx.fillStyle = st.k === 'eraser' ? '#ffffff' : (st.c || '#172033');
-            ctx.lineWidth = st.w || 3;
-            ctx.lineCap = ctx.lineJoin = 'round';
-            ctx.beginPath();
-            ctx.moveTo(...st.p[0]);
-            for (let i = 1; i < st.p.length; i++) ctx.lineTo(...st.p[i]);
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.arc(st.p[0][0], st.p[0][1], (st.w || 3) / 2, 0, Math.PI * 2);
-            ctx.fill();
-            if (st.p.length > 1) {
-                const last = st.p[st.p.length - 1];
-                ctx.beginPath();
-                ctx.arc(last[0], last[1], (st.w || 3) / 2, 0, Math.PI * 2);
-                ctx.fill();
-            }
+            drawStroke(ctx, st, { eraserMode: 'fill', eraserColor: '#ffffff', capBothEnds: true });
         }
         ctx.restore();
         return canvas;
@@ -627,37 +699,7 @@
         return { ok: true, width: canvas.width, height: canvas.height };
     }
     function drawSingleMappedStroke(ctx, st, sx, sy, highlightSet, idx) {
-        if (!st?.p?.length) return;
-        const isEraser = st.k === 'eraser';
-        const isHighlighted = highlightSet ? highlightSet.has(idx) : false;
-        ctx.save();
-        if (isEraser) ctx.globalCompositeOperation = 'destination-out';
-        else if (highlightSet && !isHighlighted) ctx.globalAlpha = 0.28;
-        const color = isEraser ? '#000000' : (st.c || '#172033');
-        const lw = Math.max(0.75, (st.w || 3) * sx);
-        ctx.lineCap = ctx.lineJoin = 'round';
-        if (highlightSet && isHighlighted && !isEraser) {
-            ctx.strokeStyle = 'rgba(79, 70, 229, 0.28)';
-            ctx.lineWidth = lw + 4;
-            ctx.beginPath();
-            ctx.moveTo(st.p[0][0] * sx, st.p[0][1] * sy);
-            for (let i = 1; i < st.p.length; i++) {
-                ctx.lineTo(st.p[i][0] * sx, st.p[i][1] * sy);
-            }
-            ctx.stroke();
-        }
-        ctx.strokeStyle = ctx.fillStyle = color;
-        ctx.lineWidth = lw;
-        ctx.beginPath();
-        ctx.moveTo(st.p[0][0] * sx, st.p[0][1] * sy);
-        for (let i = 1; i < st.p.length; i++) {
-            ctx.lineTo(st.p[i][0] * sx, st.p[i][1] * sy);
-        }
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(st.p[0][0] * sx, st.p[0][1] * sy, lw / 2, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+        drawStroke(ctx, st, { sx, sy, eraserMode: 'destination-out', highlightSet, index: idx });
     }
 
     function drawMapped(canvas, board, options = null) {
@@ -752,5 +794,5 @@
     function stop() {
         for (const s of sessions) s.close();
     }
-    window.PhoneHandwriting = { Session, connect, draw, drawMapped, renderPairing, getStrokeBBox, getContentBounds, renderCroppedCanvas, copyBoardImage, stop };
+    window.PhoneHandwriting = { Session, connect, drawStroke, draw, drawMapped, renderPairing, getStrokeBBox, getContentBounds, renderCroppedCanvas, copyBoardImage, stop };
 })();

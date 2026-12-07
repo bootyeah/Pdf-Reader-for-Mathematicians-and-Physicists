@@ -3,6 +3,7 @@ import atexit
 import base64
 import io
 import json
+import os
 import secrets
 import socket
 import sys
@@ -39,6 +40,28 @@ def _engine(body):
     return ENGINE_DEEPSEEK if str(body.get('engine') or '').strip() == ENGINE_DEEPSEEK else ''
 
 
+_local_cfg_cache_lock = threading.Lock()
+_local_cfg_cache = {}  # norm_path -> (st_mtime_ns, st_size, parsed_dict)
+
+
+def _read_local_config(path):
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = os.path.normcase(str(path.resolve()))
+    with _local_cfg_cache_lock:
+        cached = _local_cfg_cache.get(key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return dict(cached[2])
+    parsed = json.loads(path.read_text(encoding='utf-8-sig'))
+    if isinstance(parsed, dict):
+        with _local_cfg_cache_lock:
+            _local_cfg_cache[key] = (st.st_mtime_ns, st.st_size, dict(parsed))
+        return parsed
+    return None
+
+
 def _config(kind):
     bridge_mod = sys.modules.get('formula_bridge')
     if bridge_mod and hasattr(bridge_mod, '_config') and bridge_mod._config != _config:
@@ -46,8 +69,9 @@ def _config(kind):
     core, _, _, tex = _modules()
     cfg = dict(tex.DEFAULT_CONFIG if kind == 'image' else core.DEFAULT_CONFIG)
     path = ROOT / ('tex' if kind == 'image' else 'airtex') / 'config.json'
-    if path.exists():
-        cfg.update(json.loads(path.read_text(encoding='utf-8-sig')))
+    local_override = _read_local_config(path)
+    if local_override:
+        cfg.update(local_override)
     return api_settings.resolve('formula_image' if kind == 'image' else 'formula_handwriting', cfg)
 
 

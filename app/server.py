@@ -22,7 +22,7 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 import api_settings
-from app import routes
+from app import defaults as _defaults, routes
 from app.services import cloud_sync, tikz_compiler, video_service, tunnel_service, formula_service, window_service
 from app.utils import console, browser_close
 
@@ -49,16 +49,15 @@ PORT = 8080
 _DIALOG_LOCK = threading.Lock()
 _SHUTDOWN_LOCK = threading.Lock()
 
-_SERVER_DEFAULTS = api_settings._literals(Path(__file__).resolve().parent.parent / 'server.py')
-DEEPSEEK_API_KEY = _SERVER_DEFAULTS['DEEPSEEK_API_KEY']
-CHAT_API_KEY = _SERVER_DEFAULTS['CHAT_API_KEY']
-DEEPSEEK_MODEL = _SERVER_DEFAULTS['DEEPSEEK_MODEL']
-DEEPSEEK_FALLBACK_MODEL = _SERVER_DEFAULTS['DEEPSEEK_FALLBACK_MODEL']
-DEEPSEEK_BASE_URL = _SERVER_DEFAULTS['DEEPSEEK_BASE_URL']
-DEEPSEEK_VISION = _SERVER_DEFAULTS['DEEPSEEK_VISION']
-DEEPSEEK_DISABLE_THINKING = _SERVER_DEFAULTS['DEEPSEEK_DISABLE_THINKING']
-ENABLE_WEB_SEARCH = _SERVER_DEFAULTS['ENABLE_WEB_SEARCH']
-PROXY = _SERVER_DEFAULTS['PROXY']
+DEEPSEEK_API_KEY = _defaults.DEEPSEEK_API_KEY
+CHAT_API_KEY = _defaults.CHAT_API_KEY
+DEEPSEEK_MODEL = _defaults.DEEPSEEK_MODEL
+DEEPSEEK_FALLBACK_MODEL = _defaults.DEEPSEEK_FALLBACK_MODEL
+DEEPSEEK_BASE_URL = _defaults.DEEPSEEK_BASE_URL
+DEEPSEEK_VISION = dict(_defaults.DEEPSEEK_VISION)
+DEEPSEEK_DISABLE_THINKING = _defaults.DEEPSEEK_DISABLE_THINKING
+ENABLE_WEB_SEARCH = _defaults.ENABLE_WEB_SEARCH
+PROXY = _defaults.PROXY
 
 CLOUD_SYNC = cloud_sync.CLOUD_SYNC
 _CLOUD_WRITE_LOCK = cloud_sync._CLOUD_WRITE_LOCK
@@ -98,9 +97,9 @@ _cloud_save = cloud_sync._cloud_save
 _cloud_status = cloud_sync._cloud_status
 _cloud_test = cloud_sync._cloud_test
 
-ENTRY_PROMPT = _SERVER_DEFAULTS['ENTRY_PROMPT']
-SENTENCE_PROMPT = _SERVER_DEFAULTS['SENTENCE_PROMPT']
-CHAT_SYSTEM_PROMPT = _SERVER_DEFAULTS['CHAT_SYSTEM_PROMPT']
+ENTRY_PROMPT = _defaults.ENTRY_PROMPT
+SENTENCE_PROMPT = _defaults.SENTENCE_PROMPT
+CHAT_SYSTEM_PROMPT = _defaults.CHAT_SYSTEM_PROMPT
 
 CHAT_MAX_MESSAGES = 60
 CHAT_MAX_IMAGE_CHARS = 14 * 1024 * 1024
@@ -399,7 +398,7 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(403)
             return None
         parts = os.path.normpath(path).replace('\\', '/').lower().split('/')
-        if (any(p in ('airtex', 'tex', '.api-manager', '__pycache__') for p in parts)
+        if (any(p in ('airtex', 'tex', '.api-manager', '.latex-manager', '.snippet-manager', '__pycache__') for p in parts)
                 or any(p.startswith('.') for p in parts)
                 or os.path.splitext(path)[1].lower() in ('.py', '.pyw', '.pyc', '.json', '.bak', '.log', '.tmp')):
             self.send_error(403)
@@ -852,6 +851,7 @@ def main():
     for attempt in range(5):
         try:
             httpd = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), handler_class)
+            httpd.daemon_threads = True
             break
         except OSError as exc:
             is_port_in_use = (getattr(exc, 'winerror', None) == 10048) or (getattr(exc, 'errno', None) in (48, 98, 10048))

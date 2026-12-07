@@ -1,27 +1,29 @@
 """Standalone loopback API manager. Run directly; the reader need not be open."""
-import argparse
 import base64
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-import secrets
 import struct
+import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import webbrowser
 import zlib
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-import sys
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 try:
     from tools.api_manager import settings
 except ImportError:
     import api_settings as settings
+from tools.common_manager import (
+    BaseManagerHandler,
+    LoopbackManagerServer,
+    run_manager_cli,
+    show_launch_error,
+)
 
 _WEB_DIR = Path(__file__).resolve().parent / 'web'
 ASSETS = _WEB_DIR if _WEB_DIR.is_dir() else (PROJECT_ROOT / 'api-manager')
@@ -117,55 +119,13 @@ def probe(doc, fid, list_models=False):
     return result
 
 
-class ManagerServer(ThreadingHTTPServer):
-    daemon_threads = True
-    def __init__(self, address=('127.0.0.1', 0)):
-        self.token = secrets.token_urlsafe(32)
-        super().__init__(address, ManagerHandler)
-
-    @property
-    def origin(self):
-        return 'http://127.0.0.1:%s' % self.server_port
-
-    @property
-    def url(self):
-        return self.origin + '/#token=' + self.token
-
-
-class ManagerHandler(BaseHTTPRequestHandler):
-    def log_message(self, *_):
-        pass
-
-    def send_data(self, status, data, mime='application/json; charset=utf-8', close_conn=False):
-        raw = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode('utf-8')
-        self.send_response(status)
-        self.send_header('Content-Type', mime)
-        self.send_header('Content-Length', str(len(raw)))
-        if close_conn:
-            self.send_header('Connection', 'close')
-        self.send_header('Cache-Control', 'no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-        self.end_headers()
-        self.wfile.write(raw)
-        try:
-            self.wfile.flush()
-        except OSError:
-            pass
-
-    def authorized(self, api=True):
-        if self.headers.get('Host') != '127.0.0.1:%s' % self.server.server_port:
-            self.send_data(403, {'error': '仅允许本机访问。'})
-            return False
-        origin = self.headers.get('Origin')
-        if origin and origin != self.server.origin:
-            self.send_data(403, {'error': '不允许跨站请求。'})
-            return False
-        if api and not secrets.compare_digest(self.headers.get('X-Manager-Token', ''), self.server.token):
-            self.send_data(403, {'error': '请通过 API 管理工具的启动文件打开本页面。'})
-            return False
-        return True
+class ManagerHandler(BaseManagerHandler):
+    csp_policy = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    )
+    token_error_message = '请通过 API 管理工具的启动文件打开本页面。'
 
     def snapshot(self, doc):
         return {'document': settings.public_document(doc), 'features': settings.FEATURES,
@@ -193,72 +153,40 @@ class ManagerHandler(BaseHTTPRequestHandler):
                 self.send_data(400, {'error': str(exc)})
         elif path in ('/', '/manager.js', '/manager.css'):
             name = 'index.html' if path == '/' else path[1:]
-            mime = {'index.html': 'text/html', 'manager.js': 'text/javascript', 'manager.css': 'text/css'}[name]
-            self.send_data(200, (ASSETS / name).read_bytes(), mime + '; charset=utf-8')
+            self.serve_static_file(ASSETS / name, root_dir=ASSETS, outside_status=404)
         elif path == '/favicon.ico':
             self.send_data(204, b'')
         else:
             self.send_data(404, {'error': '页面不存在。'})
 
-    def _drain_bounded(self, size, limit=65536):
-        remaining = min(max(size, 0), limit)
-        try:
-            while remaining > 0:
-                chunk = self.rfile.read(min(16384, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-        except OSError:
-            pass
-        if size > limit:
-            self.close_connection = True
-
     def do_POST(self):
-        try:
-            size = int(self.headers.get('Content-Length', '0'))
-        except (ValueError, TypeError):
-            size = 0
-        if not self.authorized():
-            if size > 0:
-                self._drain_bounded(size)
+        path, body = self.read_json_body(MAX_BODY, size_error='请求必须是有效的 JSON，且小于 512 KB。')
+        if path is None:
             return
-        if size > MAX_BODY or size <= 0 or self.headers.get_content_type() != 'application/json':
-            if size > 0:
-                self._drain_bounded(size)
-            self.send_data(400, {'error': '请求必须是有效的 JSON，且小于 512 KB。'}, close_conn=(size > MAX_BODY))
-            return
-        raw_body = self.rfile.read(size)
         try:
-            body = json.loads(raw_body)
-            if not isinstance(body, dict):
-                raise settings.ConfigError('无效的请求。')
-            if self.path == '/api/temperature':
+            if path == '/api/temperature':
                 self.send_data(200, settings.temperature_policy(body.get('model'), body.get('thinking')))
                 return
-            if self.path == '/api/parameters':
+            if path == '/api/parameters':
                 self.send_data(200, settings.parameter_policy(body.get('model'), body.get('base_url'), body.get('thinking')))
                 return
-            if self.path == '/api/prompt-preview':
+            if path == '/api/prompt-preview':
                 if body.get('feature') not in settings.FEATURES:
                     raise settings.ConfigError('请选择有效的功能。')
                 self.send_data(200, settings.prompt_preview(body['document'], body['feature'], body.get('context')))
                 return
-            if self.path == '/api/restore':
+            if path == '/api/restore':
                 self.send_data(200, self.snapshot(settings.restore(body['revision'])))
                 return
-            if self.path == '/api/quit':
-                self.send_data(200, {'ok': True}, close_conn=True)
-                def shutdown_delayed(srv):
-                    time.sleep(0.35)
-                    srv.shutdown()
-                threading.Thread(target=shutdown_delayed, args=(self.server,), daemon=True).start()
+            if path == '/api/quit':
+                self.schedule_shutdown(0.35)
                 return
             current = settings.initialize()
-            if self.path == '/api/save':
+            if path == '/api/save':
                 doc = settings.merge_public(body['document'], current)
                 saved = settings.save_document(doc, body['document']['revision'])
                 self.send_data(200, self.snapshot(saved))
-            elif self.path in ('/api/test', '/api/models'):
+            elif path in ('/api/test', '/api/models'):
                 fid = body.get('feature')
                 if fid not in settings.FEATURES:
                     raise settings.ConfigError('请选择有效的功能。')
@@ -268,7 +196,7 @@ class ManagerHandler(BaseHTTPRequestHandler):
                 if not TEST_SLOTS.acquire(blocking=False):
                     raise settings.ConfigError('已有测试正在运行，请稍后重试。')
                 try:
-                    self.send_data(200, probe(doc, fid, self.path == '/api/models'))
+                    self.send_data(200, probe(doc, fid, path == '/api/models'))
                 finally:
                     TEST_SLOTS.release()
             else:
@@ -280,48 +208,22 @@ class ManagerHandler(BaseHTTPRequestHandler):
             self.send_data(500, {'error': '无法读写本地配置，请检查文件权限或磁盘空间。'})
 
 
+class ManagerServer(LoopbackManagerServer):
+    handler_class = ManagerHandler
+
+
 def main():
-    parser = argparse.ArgumentParser(description='阅读器 API 管理工具')
-    parser.add_argument('--no-browser', action='store_true')
-    args = parser.parse_args()
-    session_path = settings.config_path().parent / 'manager-session.json'
-    if session_path.exists():
-        try:
-            session = json.loads(session_path.read_text(encoding='utf-8'))
-            port = int(session['port'])
-            origin = 'http://127.0.0.1:%s' % port
-            req = urllib.request.Request(origin + '/api/health', headers={'X-Manager-Token': session['token']})
-            with settings.open_request(req, {'timeout': 1}) as resp:
-                health = json.loads(resp.read())
-            if health.get('app') == 'reader-api-manager' and health.get('config_path') == str(settings.config_path()):
-                if not args.no_browser:
-                    webbrowser.open(origin + '/#token=' + session['token'])
-                return
-        except (OSError, ValueError, KeyError):
-            pass
-    with ManagerServer() as server:
-        settings._atomic_write(session_path, {'port': server.server_port, 'token': server.token})
-        if not args.no_browser:
-            webbrowser.open(server.url)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            try:
-                if json.loads(session_path.read_text(encoding='utf-8')).get('token') == server.token:
-                    session_path.unlink()
-            except (OSError, ValueError):
-                pass
+    run_manager_cli(
+        ManagerServer,
+        description='阅读器 API 管理工具',
+        session_path=settings.config_path().parent / 'manager-session.json',
+        expected_app='reader-api-manager',
+        expected_config_path=settings.config_path(),
+    )
 
 
 if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        # pythonw has no console: show an actionable launch failure instead of vanishing.
-        from tkinter import Tk, messagebox
-        root = Tk()
-        root.withdraw()
-        messagebox.showerror('API 管理工具启动失败', '请检查目录读写权限或使用 Python 3.10 及以上版本。\n' + str(exc))
-        root.destroy()
+        show_launch_error('API 管理工具启动失败', exc, hint='请检查目录读写权限或使用 Python 3.10 及以上版本。')

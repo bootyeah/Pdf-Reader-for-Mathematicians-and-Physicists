@@ -306,3 +306,121 @@
         }
         window.isReaderModalOrOverlayBlockingKeys = isReaderModalOrOverlayBlockingKeys;
 
+        // 无界草稿本右边界统一阈值（供渲染、复制、侧边栏跳转与手写映射共享）
+        const SIDECAR_X_MIN = 0.98;
+        window.SIDECAR_X_MIN = SIDECAR_X_MIN;
+
+        const DEFAULT_HEADER_HEIGHT = 72;
+        function getReaderHeaderHeight() {
+            if (document.body?.classList.contains('toolbar-collapsed')) return 12;
+            const h = document.getElementById('main-toolbar') || document.querySelector('header');
+            return (h && h.offsetHeight) ? h.offsetHeight : DEFAULT_HEADER_HEIGHT;
+        }
+        window.getReaderHeaderHeight = getReaderHeaderHeight;
+
+        function escapeHtmlText(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+        window.escapeHtmlText = escapeHtmlText;
+
+        async function copyPlainText(text, fallbackHost = document.body) {
+            const content = String(text ?? '');
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                try {
+                    await navigator.clipboard.writeText(content);
+                    return true;
+                } catch (_) {}
+            }
+            const host = fallbackHost && fallbackHost.isConnected ? fallbackHost : document.body;
+            if (!host) return false;
+            const ta = document.createElement('textarea');
+            ta.value = content;
+            ta.setAttribute('readonly', '');
+            ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;pointer-events:none;';
+            host.appendChild(ta);
+            try {
+                ta.focus({ preventScroll: true });
+                ta.select();
+                return !!document.execCommand('copy');
+            } catch (_) {
+                return false;
+            } finally {
+                ta.remove();
+            }
+        }
+        window.copyPlainText = copyPlainText;
+
+        // setSelectionRange 不会自动滚动 textarea；用镜像排版求光标所在行并滚动可见。
+        function scrollTextareaToCaret(textarea, index) {
+            if (!textarea || textarea.scrollHeight <= textarea.clientHeight) return;
+            const value = String(textarea.value || '');
+            const pos = Math.max(0, Math.min(Number(index) || 0, value.length));
+            const style = getComputedStyle(textarea);
+            const mirror = document.createElement('div');
+            mirror.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;box-sizing:border-box;';
+            for (const property of ['font', 'letterSpacing', 'wordSpacing', 'textIndent', 'tabSize', 'padding', 'direction']) {
+                mirror.style[property] = style[property];
+            }
+            mirror.style.width = textarea.clientWidth + 'px';
+            mirror.textContent = value.slice(0, pos);
+            const caret = document.createElement('span');
+            caret.textContent = value.slice(pos) || '\u200b';
+            mirror.appendChild(caret);
+            document.body.appendChild(mirror);
+            try {
+                const top = caret.offsetTop;
+                const height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+                if (top < textarea.scrollTop) textarea.scrollTop = top;
+                else if (top + height > textarea.scrollTop + textarea.clientHeight) {
+                    textarea.scrollTop = top + height - textarea.clientHeight;
+                }
+            } finally {
+                mirror.remove();
+            }
+        }
+        window.scrollTextareaToCaret = scrollTextareaToCaret;
+
+        // 统一向指定页面插入文本批注（支持撤销栈、兜底持久化与页面闪烁反馈）。
+        function stampTextAnnotation(pageNum, { text, x, y, color = null, wrapper = null, flash = false, notifySidecar = false } = {}) {
+            const pNum = Number(pageNum);
+            if (!Number.isInteger(pNum) || pNum < 1) return null;
+            const stampColor = color || ((state.currentTool === 'text' && state.currentColor)
+                ? state.currentColor
+                : ((typeof TOOL_COLORS !== 'undefined' && TOOL_COLORS.text) || '#000000'));
+            const anno = {
+                id: nextAnnotationId(),
+                type: 'text',
+                color: stampColor,
+                x,
+                y,
+                text,
+                timestamp: new Date().toLocaleString()
+            };
+            const insert = () => {
+                if (!state.annotations[pNum]) state.annotations[pNum] = [];
+                state.annotations[pNum].push(anno);
+            };
+            if (typeof performAction === 'function') {
+                performAction(insert, [pNum]);
+            } else {
+                insert();
+                if (typeof saveAnnotationsToStorage === 'function') saveAnnotationsToStorage();
+                if (typeof refreshUI === 'function') refreshUI([pNum]);
+            }
+            if (flash && wrapper) {
+                wrapper.style.transition = 'filter 0.3s ease';
+                wrapper.style.filter = 'brightness(0.92) contrast(1.08)';
+                setTimeout(() => { wrapper.style.filter = ''; }, 300);
+            }
+            if (notifySidecar) {
+                window.SidecarHandwriting?.notifyAnnotationsChanged?.(pNum);
+            }
+            return anno;
+        }
+        window.stampTextAnnotation = stampTextAnnotation;
+

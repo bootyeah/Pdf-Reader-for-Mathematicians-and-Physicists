@@ -1,3 +1,4 @@
+(() => {
 const annoSearchInput = document.getElementById('anno-search-input');
 if (annoSearchInput) {
     // 换成防抖函数，防止打字太快卡死
@@ -1015,27 +1016,44 @@ function dropSnippetToScreenCenter(snip) {
     relativeX = Math.max(0.02, Math.min(0.88, relativeX - 0.05));
     relativeY = Math.max(0.02, Math.min(0.90, relativeY - 0.02));
 
-    // 执行插入与保存
-    performAction(() => {
-        if (!state.annotations[targetPageNum]) state.annotations[targetPageNum] = [];
-        state.annotations[targetPageNum].push({
-            id: nextAnnotationId(),
-            type: 'text',
-            color: snip.color,
+    // 执行插入与保存（复用公共文本批注插入器）
+    if (typeof window.stampTextAnnotation === 'function') {
+        window.stampTextAnnotation(targetPageNum, {
+            text: snip.text,
             x: relativeX,
             y: relativeY,
-            text: snip.text,
-            timestamp: new Date().toLocaleString()
+            color: snip.color,
+            wrapper,
+            flash: true,
+            notifySidecar: true
         });
-    }, [targetPageNum]);
-
-    // 视觉反馈：让刚才被放置的页面闪烁一下
-    wrapper.style.transition = 'filter 0.3s';
-    wrapper.style.filter = 'brightness(0.9) contrast(1.1)';
-    setTimeout(() => { wrapper.style.filter = ''; }, 300);
+    } else {
+        performAction(() => {
+            if (!state.annotations[targetPageNum]) state.annotations[targetPageNum] = [];
+            state.annotations[targetPageNum].push({
+                id: nextAnnotationId(),
+                type: 'text',
+                color: snip.color,
+                x: relativeX,
+                y: relativeY,
+                text: snip.text,
+                timestamp: new Date().toLocaleString()
+            });
+        }, [targetPageNum]);
+        wrapper.style.transition = 'filter 0.3s';
+        wrapper.style.filter = 'brightness(0.9) contrast(1.1)';
+        setTimeout(() => { wrapper.style.filter = ''; }, 300);
+    }
     setSidebarMode('annotations');
 }
 
-// =========================================================================
-// =========================================================================
+Object.assign(window, {
+    closeAppAndServer,
+    cancelPendingSpaceSave,
+    flushPendingSpaceSave,
+    performSave,
+    toggleSidecar,
+    renderSnippetsSidebar
+});
+})();
 

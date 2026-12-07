@@ -38,16 +38,10 @@
 </head>
 <body class="bg-gray-100 h-screen flex flex-col overflow-hidden text-gray-800 font-sans">
 
-    <!-- 顶部工具栏 (完美均衡尺寸)
-         ⚠️ 高度 72px = 内容 54px + 上内边距 12px + 下内边距 4px + 下边框 1px（另有 0.5px 居中余量）：
-            底部留白从 13.5px 压到 4.5px，工具栏整体少占 8px 高度。
-            上内边距必须保持 12px 左右：上方的「快捷文件夹」双按钮是 absolute bottom-full
-            挂在打开按钮上方的留白里的（见下方 #quick-folders-bar），顶部留白被压没会把它们顶出可视区。
-            改这个高度时必须同步两处依附在工具栏底边的东西：
-            ① #page-hud 的 top-[84px]（= 72 + 12，保持 12px 间距）
-            ② js/video.js 的 HEADER_HEIGHT（悬浮播放器的 top 下限）
-            （#outline-trigger-btn / #outline-panel 用的是 top-full，会自动跟随） -->
-    <header id="main-toolbar" class="bg-white border-b border-gray-300 shadow-sm z-50 flex items-center justify-between pl-7 pr-8 pt-3 pb-1 shrink-0 h-[72px] relative">
+    <!-- 顶部工具栏（默认高度 72px，可随 --tb-scale / 折叠态动态变化；
+         各悬浮小窗统一通过 foundation.js 的 getReaderHeaderHeight() 实时读取顶栏高度。
+         上内边距保持 12px 左右以容纳 #quick-folders-bar 快捷文件夹双按钮） -->
+    <header id="main-toolbar" class="bg-white border-b border-gray-300 shadow-sm flex items-center justify-between pl-7 pr-8 pt-3 pb-1 shrink-0 h-[72px] relative">
         <div id="toolbar-left-group" class="flex items-center space-x-3 min-w-0 flex-1 mr-6">
             <button id="toggle-sidebar" class="p-2 hover:bg-gray-100 rounded-lg text-gray-600 focus:outline-none transition-colors" title="切换侧边栏">
                 <i class="ph ph-sidebar-simple text-[22px]"></i>
@@ -622,7 +616,7 @@
 
 
     <!-- 快捷文件夹配置弹窗 (极简紧凑版) -->
-    <div id="quick-folder-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm animate-fade-in">
+    <div id="quick-folder-modal" class="hidden fixed inset-0 flex items-center justify-center bg-black/30 backdrop-blur-sm animate-fade-in">
         <div class="bg-white rounded-xl shadow-2xl border border-gray-200/90 w-[360px] max-w-[92vw] overflow-hidden flex flex-col ring-1 ring-black/5" id="quick-folder-modal-card">
             <div class="flex justify-between items-center px-3.5 py-2.5 border-b border-gray-100 bg-gray-50/70 shrink-0 select-none">
                 <span class="text-xs font-semibold text-gray-700 flex items-center gap-1.5">

@@ -259,11 +259,12 @@
             }
 
             // 2. 草稿纸区域的文本块（含 KaTeX 公式、TikZ 图）、标记与气泡锚点
+            const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
             const domNodes = [...annoLayer.children].filter(el => {
                 if (el.tagName?.toLowerCase() === 'svg' || el.classList.contains('text-placeholder')) return false;
                 const left = parseFloat(el.style.left);
                 const width = el.offsetWidth || 24;
-                return Number.isFinite(left) && (left + width > cssW * 0.98);
+                return Number.isFinite(left) && (left + width > cssW * sidecarMin);
             });
 
             if (domNodes.length > 0) {
@@ -834,8 +835,12 @@
                     phoneWasOnline = false;
                 }
 
-                const myRecognizing = !!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'sidecar');
-                const myError = data.error && (!data.errorTarget || data.errorTarget === 'sidecar') ? data.error : '';
+                const myRecognizing = data.isMyRecognizing !== undefined
+                    ? data.isMyRecognizing
+                    : (!!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'sidecar'));
+                const myError = data.myError !== undefined
+                    ? data.myError
+                    : (data.error && (!data.errorTarget || data.errorTarget === 'sidecar') ? data.error : '');
 
                 // 3b. 同步手动框选识别模式（来自手机端开启/取消，或识别开始时自动关闭）
                 if (data.recognizing) {
@@ -876,7 +881,9 @@
                 }
 
                 // 4. 接收本场景（sidecar）识别完成的 LaTeX 段落
-                const myResult = data.result?.latex && data.result.target === 'sidecar' ? data.result : null;
+                const myResult = data.myResult !== undefined
+                    ? data.myResult
+                    : (data.result?.latex && data.result.target === 'sidecar' ? data.result : null);
                 if (myResult) {
                     let targetPage = activePage;
                     if (typeof myResult.pageId === 'string' && myResult.pageId.startsWith('sidecar:')) {
@@ -1055,15 +1062,8 @@
             const code = q('#sidecar-hw-code').value.trim();
             if (!code) return;
             try {
-                if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(code);
-                else {
-                    const ta = document.createElement('textarea');
-                    ta.value = code;
-                    dock.appendChild(ta);
-                    ta.select();
-                    document.execCommand('copy');
-                    ta.remove();
-                }
+                const ok = await window.copyPlainText?.(code, dock);
+                if (!ok) throw new Error();
                 const btn = q('#sidecar-hw-copy');
                 clearTimeout(copyTimer);
                 btn.innerHTML = `<i class="ph ph-check"></i><span>已复制</span>`;
@@ -1125,31 +1125,12 @@
             relY = Math.max(0.03, Math.min(0.88, bounds.top / dh));
         }
 
-        const makeId = typeof nextAnnotationId === 'function' ? nextAnnotationId : () => Date.now().toString();
-        const stampColor = (state.currentTool === 'text' && state.currentColor)
-            ? state.currentColor
-            : ((typeof TOOL_COLORS !== 'undefined' && TOOL_COLORS.text) || '#000000');
-
-        const insertAnno = () => {
-            if (!state.annotations[pageNum]) state.annotations[pageNum] = [];
-            state.annotations[pageNum].push({
-                id: makeId(),
-                type: 'text',
-                color: stampColor,
-                x: relX,
-                y: relY,
-                text: code,
-                timestamp: new Date().toLocaleString()
-            });
-        };
-
-        if (typeof performAction === 'function') {
-            performAction(insertAnno, [pageNum]);
-        } else {
-            insertAnno();
-            if (typeof saveAnnotationsToStorage === 'function') saveAnnotationsToStorage();
-            if (typeof refreshUI === 'function') refreshUI([pageNum]);
-        }
+        window.stampTextAnnotation?.(pageNum, {
+            text: code,
+            x: relX,
+            y: relY,
+            notifySidecar: false
+        });
 
         pageResults.delete(pageNum);
         if (pendingLocalSelection?.page === pageNum) pendingLocalSelection = null;

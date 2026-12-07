@@ -103,12 +103,17 @@
                 const MM_PLACEHOLDERS = new Set([
                     '新节点', '新建子节点', '新建同级', '进一步子节点', '推演结论', '未命名节点',
                     '主逻辑分支 1', '主逻辑分支 2', '论证细节 / 辅助引理', '汇合定理 / 综合结论',
-                    '并行支线 1', '并行支线 2', '核心主题 / 总定理体系'
+                    '并行支线 1', '并行支线 2', '核心主题 / 总定理体系', '§1 核心概念与起点'
                 ]);
-                const isMmPlaceholder = (txt) => !txt || MM_PLACEHOLDERS.has(txt)
-                    || /^§\d+\s+主干推演阶段/.test(txt)
-                    || /^并行分支\s+[A-Z]$/.test(txt)
-                    || /^主链\s+[IVX\d]+：/.test(txt);
+                const isMmPlaceholder = (txt) => {
+                    if (typeof window.MindMap?.isPlaceholderText === 'function') {
+                        return window.MindMap.isPlaceholderText(txt);
+                    }
+                    return !txt || MM_PLACEHOLDERS.has(txt)
+                        || /^§\d+\s+主干推演阶段/.test(txt)
+                        || /^并行分支\s+[A-Z]$/.test(txt)
+                        || /^主链\s+[IVX\d]+：/.test(txt);
+                };
 
                 const mergeMindMapNodes = (targetList, srcList) => {
                     if (!Array.isArray(srcList)) return;
@@ -135,16 +140,8 @@
                                 mergeMindMapNodes(cur.branches[bi], br);
                             });
                         }
-                        if (Array.isArray(cloned.convergeChildren) && cloned.convergeChildren.length) {
-                            if (!Array.isArray(cur.convergeChildren)) cur.convergeChildren = [];
-                            mergeMindMapNodes(cur.convergeChildren, cloned.convergeChildren);
-                        }
-                        if (cloned.forkConverge && typeof cloned.forkConverge === 'object') {
-                            if (!cur.forkConverge || !cur.forkConverge.id) {
-                                cur.forkConverge = cloned.forkConverge;
-                            } else {
-                                mergeMindMapNodes([cur.forkConverge], [cloned.forkConverge]);
-                            }
+                        if (typeof cloned.forkConverge === 'boolean' && cur.forkConverge === undefined) {
+                            cur.forkConverge = cloned.forkConverge;
                         }
                         if (isMmPlaceholder(cur.text) && cloned.text && (!cur.text || !isMmPlaceholder(cloned.text))) {
                             cur.text = cloned.text;

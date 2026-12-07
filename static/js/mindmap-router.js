@@ -3,16 +3,6 @@
 
     // 思维导图 SVG 路径几何、障碍物避让与贝塞尔合并评分引擎（供 mindmap.js 调用）
 
-    function segmentHitsAnyCard(allCardBounds, x1, y1, x2, y2, ignoreId1, ignoreId2, pad = 4) {
-        const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
-        const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
-        return (allCardBounds || []).filter(c => {
-            if (c.id === ignoreId1 || c.id === ignoreId2) return false;
-            return maxX > c.left - pad && minX < c.right + pad &&
-                   maxY > c.top - pad && minY < c.bottom + pad;
-        });
-    }
-
     function routeHitsObstacles(allCardBounds, pts, fromId, toId) {
         const hits = [];
         if (!allCardBounds || !allCardBounds.length || !pts || pts.length < 2) return hits;
@@ -119,13 +109,6 @@
             ny: side === 'top' ? -1 : 1,
             side
         };
-    }
-
-    function pointToSolidSegDist(px, py, seg) {
-        const proj = Math.max(0, Math.min(seg.len, (px - seg.x1) * seg.ux + (py - seg.y1) * seg.uy));
-        const cx = seg.x1 + seg.ux * proj;
-        const cy = seg.y1 + seg.uy * proj;
-        return Math.hypot(px - cx, py - cy);
     }
 
     function sampleCubicBezier(p1, cp1, cp2, p2, steps = 24) {
@@ -343,11 +326,9 @@
     }
 
     window.MindMapRouter = {
-        segmentHitsAnyCard,
         routeHitsObstacles,
         roundedRoute,
         getMergeCardPort,
-        pointToSolidSegDist,
         sampleCubicBezier,
         scoreMergeCandidate
     };

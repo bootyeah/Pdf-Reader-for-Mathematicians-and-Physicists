@@ -41,6 +41,27 @@ _CLOUD_RESERVED = {
 }
 
 
+_CLOUD_CONFIG_CACHE_LOCK = threading.Lock()
+_CLOUD_CONFIG_CACHE = None  # (norm_path, st_mtime_ns, st_size, parsed_dict)
+
+
+def _read_cloud_override(path):
+    global _CLOUD_CONFIG_CACHE
+    st = os.stat(path)
+    key = os.path.normcase(os.path.abspath(path))
+    with _CLOUD_CONFIG_CACHE_LOCK:
+        cached = _CLOUD_CONFIG_CACHE
+        if cached and cached[0] == key and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return dict(cached[3])
+    with open(path, 'r', encoding='utf-8-sig') as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        with _CLOUD_CONFIG_CACHE_LOCK:
+            _CLOUD_CONFIG_CACHE = (key, st.st_mtime_ns, st.st_size, dict(data))
+        return data
+    return None
+
+
 def _cloud_config():
     """读取云端配置：内置 CLOUD_SYNC，可被 cloud_config.json 逐项覆盖。"""
     # Allow test mocks patching server.CLOUD_SYNC
@@ -55,8 +76,7 @@ def _cloud_config():
             override = override_alt
     if os.path.isfile(override):
         try:
-            with open(override, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            data = _read_cloud_override(override)
             if isinstance(data, dict):
                 for key, value in data.items():
                     if key in cfg:

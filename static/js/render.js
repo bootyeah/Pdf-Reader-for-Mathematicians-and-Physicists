@@ -553,9 +553,7 @@
                 }
             }
             if (!body) return '';
-            // 清理 TikZ 节点括号内的首尾误输入空格，例如 (c6 ) 或 (c6 .north) -> (c6) / (c6.north)，
-            // 避免 PGF 把末尾空格当成节点名一部分而报 No shape named `c6 ' is known.
-            body = (function walkTikz(src) { const anchorRe = /(^|[^A-Za-z0-9_\\])\(\s*([A-Za-z][A-Za-z0-9_@-]*)(?:\s+\.\s*([A-Za-z0-9_@ -]+?)|\.\s*((?:north|south)(?:\s+(?:east|west))?|(?:mid|base)(?:\s+(?:east|west))?|east|west|center|text))?\s*\)/g; const pathCmdRe = /\\(?:draw|path|fill|filldraw|clip|shade|shadedraw|node|coordinate|pic)\b/; const cleanSeg = (seg) => seg.replace(anchorRe, (m, prefix, name, a1, a2) => { const anchor = a1 || a2; return prefix + (anchor ? '(' + name + '.' + anchor.trim() + ')' : '(' + name + ')'); }); const out = []; let buf = ''; let i = 0; const n = src.length; while (i < n) { const ch = src[i]; if (ch === '\\' && i + 1 < n && '{}$\\'.includes(src[i + 1])) { buf += src.slice(i, i + 2); i += 2; continue; } if (ch === '$') { out.push(cleanSeg(buf)); buf = ''; const delim = src.startsWith('$$', i) ? '$$' : '$'; let j = i + delim.length; while (j < n) { if (src[j] === '\\' && j + 1 < n) { j += 2; continue; } if (src.startsWith(delim, j)) { j += delim.length; break; } j++; } out.push(src.slice(i, j)); i = j; continue; } if (ch === '{') { const isEnv = /\\(?:begin|end)\s*$/.test(buf); let depth = 1; let j = i + 1; while (j < n && depth > 0) { if (src[j] === '\\' && j + 1 < n) { j += 2; continue; } if (src[j] === '{') depth++; else if (src[j] === '}') depth--; j++; } const inner = depth === 0 ? src.slice(i + 1, j - 1) : src.slice(i + 1, j); const endCh = depth === 0 ? '}' : ''; out.push(cleanSeg(buf)); buf = ''; out.push(!isEnv && pathCmdRe.test(inner) ? '{' + walkTikz(inner) + endCh : '{' + inner + endCh); i = j; continue; } buf += ch; i++; } if (buf) out.push(cleanSeg(buf)); return out.join(''); })(body);
+            // TikZ 节点锚点括号内误输入空格由后端 app/services/tikz_compiler.py:normalize_tikz_anchors 统一清洗，避免前后端重复扫描。
 
 
             // 已经是完整文档（批注里用户自己写的），原样交给引擎
@@ -1266,20 +1264,21 @@
                 const color = anno.color || '#fde047';
                 const arrow = isArrowAnnotation(anno) ? arrowGeometry(anno, pageNum, w, h, layoutScale) : null;
 
+                const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
                 let isSidecarOnly = false;
                 // 1. 文本块与标记
                 if (anno.type === 'text' || MARKER_CONFIG[anno.type]) {
-                    if (anno.x >= 0.98) isSidecarOnly = true;
+                    if (anno.x >= sidecarMin) isSidecarOnly = true;
                 } 
                 // 2. 矢量线条 (箭头、直线、括号、推出符号)
                 else if (anno.start && anno.end) {
-                    if (Math.min(anno.start.x, anno.end.x) >= 0.98) isSidecarOnly = true;
+                    if (Math.min(anno.start.x, anno.end.x) >= sidecarMin) isSidecarOnly = true;
                 } 
                 // 3. 数组型批注 (高亮、下划线、括号)
                 else if (anno.rects && anno.rects.length > 0) {
                     let minX = Infinity;
                     if (Array.isArray(anno.rects)) anno.rects.forEach(r => { if (r.x < minX) minX = r.x; });
-                    if (minX >= 0.98) isSidecarOnly = true;
+                    if (minX >= sidecarMin) isSidecarOnly = true;
                 }
                 
                 if (anno.type === 'text') {

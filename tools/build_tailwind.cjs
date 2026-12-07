@@ -2,8 +2,12 @@
  * 离线预编译 Tailwind CSS 工具脚本。
  * 精准提取 static/index.html、static/config.js 和 static/js/*.js 中的全部真实类名
  * （仅解析 HTML class 属性与 JS 字符串字面量，过滤掉 JS 标识符如 !container / filter 等误匹配），
- * 使用本地同版本 static/lib/tailwindcss.js 在无头浏览器中生成 static/css/tailwind.min.css，
+ * 使用本地同版本 tools/vendor/tailwindcss.js 在无头浏览器中生成 static/css/tailwind.min.css，
  * 彻底消除运行时的全局 MutationObserver 与 JIT 扫描开销。
+ *
+ * 用法：
+ *   node tools/build_tailwind.cjs          # 重新生成 static/css/tailwind.min.css
+ *   node tools/build_tailwind.cjs --check  # 仅校验当前 tailwind.min.css 是否与源码同步
  */
 const fs = require('node:fs');
 const path = require('node:path');
@@ -12,10 +16,50 @@ const http = require('node:http');
 const ROOT = path.resolve(__dirname, '..');
 const STATIC_ROOT = path.join(ROOT, 'static');
 const OUT_FILE = path.join(STATIC_ROOT, 'css', 'tailwind.min.css');
-const DEPS = process.env.READER_TEST_NODE_MODULES || path.join(ROOT, 'node_modules');
-const { chromium } = require(
-    fs.existsSync(path.join(DEPS, 'playwright')) ? path.join(DEPS, 'playwright') : 'playwright'
-);
+const CHECK_ONLY = process.argv.includes('--check');
+
+function resolvePlaywright() {
+    const candidates = [
+        process.env.READER_TEST_NODE_MODULES && path.join(process.env.READER_TEST_NODE_MODULES, 'playwright'),
+        'playwright',
+        path.join(ROOT, 'node_modules', 'playwright')
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+        try {
+            return require(candidate);
+        } catch (_) {}
+    }
+    throw new Error('Playwright not found. Install playwright or set READER_TEST_NODE_MODULES.');
+}
+
+function resolveBrowserExecutable() {
+    const candidates = [
+        process.env.READER_TEST_BROWSER,
+        'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+        'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+        'C:/Program Files/Google/Chrome/Application/chrome.exe',
+        'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/usr/bin/chromium',
+        '/usr/bin/google-chrome'
+    ].filter(Boolean);
+    return candidates.find(p => fs.existsSync(p));
+}
+
+function resolveTailwindRuntime() {
+    const candidates = [
+        path.join(ROOT, 'tools', 'vendor', 'tailwindcss.js'),
+        path.join(STATIC_ROOT, 'lib', 'tailwindcss.js')
+    ];
+    const found = candidates.find(p => fs.existsSync(p));
+    if (!found) {
+        throw new Error('Offline Tailwind runtime not found at tools/vendor/tailwindcss.js');
+    }
+    return found;
+}
+
+const { chromium } = resolvePlaywright();
 
 function extractStringLiterals(code) {
     const out = [];
@@ -205,6 +249,7 @@ function minifyCss(css) {
 </body>
 </html>`;
 
+    const tailwindRuntimePath = resolveTailwindRuntime();
     const server = http.createServer((req, res) => {
         if (req.url === '/') {
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -213,7 +258,7 @@ function minifyCss(css) {
         }
         if (req.url === '/lib/tailwindcss.js') {
             res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
-            fs.createReadStream(path.join(STATIC_ROOT, 'lib', 'tailwindcss.js')).pipe(res);
+            fs.createReadStream(tailwindRuntimePath).pipe(res);
             return;
         }
         res.writeHead(404).end();
@@ -222,8 +267,7 @@ function minifyCss(css) {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const port = server.address().port;
 
-    const defaultEdge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-    const executablePath = process.env.READER_TEST_BROWSER || (fs.existsSync(defaultEdge) ? defaultEdge : undefined);
+    const executablePath = resolveBrowserExecutable();
     const browser = await chromium.launch({
         ...(executablePath ? { executablePath } : {}),
         headless: true
@@ -249,6 +293,16 @@ function minifyCss(css) {
         }
 
         const output = minifyCss(css);
+        if (CHECK_ONLY) {
+            const existing = fs.existsSync(OUT_FILE) ? fs.readFileSync(OUT_FILE, 'utf8') : '';
+            if (existing !== output) {
+                console.error(`STALE: ${OUT_FILE} is out of date. Run: node tools/build_tailwind.cjs`);
+                process.exitCode = 1;
+                return;
+            }
+            console.log(`UP-TO-DATE: ${OUT_FILE} (${(output.length / 1024).toFixed(1)} KB)`);
+            return;
+        }
         fs.writeFileSync(OUT_FILE, output, 'utf8');
         console.log(`Generated ${OUT_FILE} (${(output.length / 1024).toFixed(1)} KB)`);
 
@@ -260,8 +314,7 @@ function minifyCss(css) {
             hasGroupHoverWin: output.includes('group-hover\\/win\\:text-blue-500'),
             hasFrom70: output.includes('from-70\\%'),
             hasW0: output.includes('.w-0{'),
-            hasPx0: output.includes('.px-0{'),
-            hasZ100: output.includes('.z-\\[100\\]{')
+            hasPx0: output.includes('.px-0{')
         });
     } finally {
         await browser.close();

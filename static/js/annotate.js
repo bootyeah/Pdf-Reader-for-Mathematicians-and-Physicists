@@ -234,7 +234,8 @@
                     let currentX = e.clientX - rect.left;
                     let currentY = e.clientY - rect.top;
 
-                    if (currentX > rect.width * 0.98 && typeof toggleSidecar === 'function') {
+                    const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
+                    if (currentX > rect.width * sidecarMin && typeof toggleSidecar === 'function') {
                         toggleSidecar(true, true);
                     }
 

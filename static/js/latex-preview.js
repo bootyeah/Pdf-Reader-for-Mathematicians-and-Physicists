@@ -57,26 +57,9 @@
             paint();
             onCaretMove?.(index);
         }
-        // setSelectionRange 不会自动滚动 textarea；用镜像排版求光标所在行。
+        // setSelectionRange 不会自动滚动 textarea；复用公共镜像排版滚动逻辑。
         function scrollInputToCaret(index) {
-            if (input.scrollHeight <= input.clientHeight) return;
-            const style = getComputedStyle(input);
-            const mirror = document.createElement('div');
-            mirror.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;white-space:pre-wrap;overflow-wrap:break-word;box-sizing:border-box;';
-            for (const property of ['font', 'letterSpacing', 'wordSpacing', 'textIndent', 'tabSize', 'padding', 'direction']) {
-                mirror.style[property] = style[property];
-            }
-            mirror.style.width = input.clientWidth + 'px';
-            mirror.textContent = input.value.slice(0, index);
-            const caret = document.createElement('span');
-            caret.textContent = input.value.slice(index) || '\u200b';
-            mirror.appendChild(caret);
-            document.body.appendChild(mirror);
-            const top = caret.offsetTop;
-            const height = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
-            if (top < input.scrollTop) input.scrollTop = top;
-            else if (top + height > input.scrollTop + input.clientHeight) input.scrollTop = top + height - input.clientHeight;
-            mirror.remove();
+            window.scrollTextareaToCaret?.(input, index);
         }
 
         let timer, frame = 0, positioning = false, lastText, lastCursor, lastInjectedHtml = null, lastPosition, closed = false;

@@ -3,9 +3,13 @@
 import base64
 import io
 import json
+import logging
+import logging.handlers
 import os
 import re
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -45,33 +49,87 @@ DEFAULT_CONFIG = {
 }
 
 
+_log_lock = threading.Lock()
+_log_handler = None
+_log_handler_path = None
+_config_cache_lock = threading.Lock()
+_config_cache = None  # (norm_path, st_mtime_ns, st_size, raw_dict)
+
+
 def log(msg):
+    global _log_handler, _log_handler_path
     try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+        with _log_lock:
+            target = os.path.abspath(LOG_PATH)
+            if _log_handler is None or _log_handler_path != target:
+                if _log_handler is not None:
+                    try:
+                        _log_handler.close()
+                    except Exception:
+                        pass
+                _log_handler = logging.handlers.RotatingFileHandler(
+                    target, maxBytes=1_000_000, backupCount=2, encoding="utf-8", delay=True
+                )
+                _log_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+                _log_handler_path = target
+            record = logging.LogRecord("latex_ocr", logging.INFO, "", 0, str(msg), (), None)
+            _log_handler.emit(record)
     except Exception:
         pass
 
 
 def load_config():
+    global _config_cache
     cfg = dict(DEFAULT_CONFIG)
     if os.path.exists(CONFIG_PATH):
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                user = json.load(f)
+            st = os.stat(CONFIG_PATH)
+            key = os.path.normcase(os.path.abspath(CONFIG_PATH))
+            user = None
+            with _config_cache_lock:
+                if _config_cache and _config_cache[0] == key and _config_cache[1] == st.st_mtime_ns and _config_cache[2] == st.st_size:
+                    user = dict(_config_cache[3])
+            if user is None:
+                with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+                    parsed = json.load(f)
+                if isinstance(parsed, dict):
+                    with _config_cache_lock:
+                        _config_cache = (key, st.st_mtime_ns, st.st_size, dict(parsed))
+                    user = parsed
             if isinstance(user, dict):
                 cfg.update({k: v for k, v in user.items() if k in cfg})
         except Exception as exc:
             log("config.json 解析失败，已使用默认配置：" + str(exc))
+    else:
+        with _config_cache_lock:
+            _config_cache = None
     return cfg
 
 
 def save_config(cfg):
+    global _config_cache
+    tmp_name = None
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        parent = os.path.dirname(os.path.abspath(CONFIG_PATH)) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tex-cfg-", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, CONFIG_PATH)
+        tmp_name = None
+        with _config_cache_lock:
+            _config_cache = None
     except Exception as exc:
         log("保存配置失败：" + str(exc))
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def prepare_image(cfg, img):

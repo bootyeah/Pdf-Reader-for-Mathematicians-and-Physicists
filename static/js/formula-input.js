@@ -178,13 +178,7 @@
     const padStaticCache = new WeakMap();
     let padDrawRaf = 0;
     function drawPadStroke(ctx, st) {
-        if (!st?.p?.length) return;
-        ctx.strokeStyle = ctx.fillStyle = st.k === 'eraser' ? 'white' : '#172033';
-        ctx.lineWidth = st.w; ctx.lineCap = ctx.lineJoin = 'round';
-        ctx.beginPath(); ctx.moveTo(...st.p[0]);
-        for (let i = 1; i < st.p.length; i++) ctx.lineTo(...st.p[i]);
-        ctx.stroke();
-        ctx.beginPath(); ctx.arc(...st.p[0], st.w / 2, 0, Math.PI * 2); ctx.fill();
+        PhoneHandwriting.drawStroke(ctx, st, { eraserMode: 'fill', eraserColor: '#ffffff', defaultColor: '#172033' });
     }
     function draw(canvas, board, view = null) {
         const frame = view || { x: 0, y: 0, w: board.w, h: board.h };
@@ -405,13 +399,16 @@
         engine: () => engine,
         error: message => { if (editing() && activeMode === 'phone') status(message, true); },
         change: (data, pairing) => {
-            const changed = phoneDoc !== data.doc;
-            if (data.doc) phoneDoc = data.doc;
+            const isBoardDoc = data.scene !== 'sidecar' && !!data.doc;
+            const changed = isBoardDoc && phoneDoc !== data.doc;
+            if (isBoardDoc) phoneDoc = data.doc;
             if (data.online) phoneHasConnected = true;
             if (!editing() || activeMode !== 'phone') return;
             PhoneHandwriting.renderPairing(phone, pairing, { qr: $('qr'), link: $('phone-url'),
                 modes: $('phone-modes'), hint: $('phone-connection-hint'), retry: $('phone-tunnel-retry') });
-            const myRecognizing = !!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'formula');
+            const myRecognizing = data.isMyRecognizing !== undefined
+                ? data.isMyRecognizing
+                : (!!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'formula'));
             $('phone-status').textContent = myRecognizing ? '正在识别…' : data.online ? '手机已连接' : phoneHasConnected ? '手机已离线' : '等待手机扫码';
             $('phone-status').dataset.online = String(!!data.online);
             if (data.online && !phoneWasOnline) { phoneWasOnline = true; showPairing(false); }
@@ -419,9 +416,12 @@
             $('phone-recognize').disabled = !!data.recognizing;
             if (changed) drawPhone();
             if (myRecognizing) { clearResult(); phoneResult = ''; status(); }
-            const myError = data.error && (!data.errorTarget || data.errorTarget === 'formula') ? data.error : '';
-            const myResult = data.result?.latex && (!data.result.target ? !window.SidecarHandwriting?.isActive?.() : data.result.target === 'formula')
-                ? data.result : null;
+            const myError = data.myError !== undefined
+                ? data.myError
+                : (data.error && (!data.errorTarget || data.errorTarget === 'formula') ? data.error : '');
+            const myResult = data.myResult !== undefined
+                ? data.myResult
+                : (data.result?.latex && (!data.result.target ? !window.SidecarHandwriting?.isActive?.() : data.result.target === 'formula') ? data.result : null);
             if (myError) { clearResult(); status(myError, true); }
             else if (myResult && JSON.stringify(myResult) !== phoneResult) {
                 phoneResult = JSON.stringify(myResult); previewResult(myResult.latex); status();

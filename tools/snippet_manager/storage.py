@@ -10,11 +10,15 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
+import sys
 import threading
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools.common_manager import atomic_write_text
+
 _LOCK = threading.RLock()
 
 CONFIG_JS_PATH = ROOT / "static" / "config.js"
@@ -52,22 +56,9 @@ def storage_dir() -> Path:
 def json_config_path() -> Path:
     return storage_dir() / "snippets.json"
 
-def _atomic_write(path: Path, text_content: str):
-    """Write text atomically using a temp file in the same directory."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_name = None
-    try:
-        with tempfile.NamedTemporaryFile("w", dir=str(path.parent), delete=False, encoding="utf-8") as tf:
-            tmp_name = tf.name
-            tf.write(text_content)
-        os.replace(tmp_name, str(path))
-        tmp_name = None
-    finally:
-        if tmp_name and os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+def _atomic_write(path: Path, text_content: str, *, newline: str = "\n"):
+    """Write text atomically with fsync using a temp file in the same directory."""
+    atomic_write_text(path, text_content, prefix=".snippet-", newline=newline)
 
 def _prev_non_space(text: str, index: int) -> str:
     j = index - 1
@@ -495,7 +486,7 @@ def read_from_config_js() -> list[dict]:
     cfg_path = config_js_path()
     if not cfg_path.exists():
         raise StorageError(f"未找到配置文件: {cfg_path}")
-    text = cfg_path.read_text(encoding="utf-8")
+    text = cfg_path.read_text(encoding="utf-8-sig")
     s, e = find_array_bounds(text)
     body = text[s + 1:e]
     raw_blocks = extract_raw_snippet_blocks(body)
@@ -512,7 +503,7 @@ def load_data() -> dict:
         json_path = json_config_path()
         if json_path.exists():
             try:
-                data = json.loads(json_path.read_text(encoding="utf-8"))
+                data = json.loads(json_path.read_text(encoding="utf-8-sig"))
                 if isinstance(data, dict) and "snippets" in data:
                     data["revision"] = compute_revision(data)
                     return data
@@ -529,7 +520,7 @@ def load_data() -> dict:
         doc["revision"] = compute_revision(doc)
         # Initialize snippets.json
         try:
-            _atomic_write(json_path, json.dumps(doc, indent=2, ensure_ascii=False))
+            _atomic_write(json_path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
         except Exception:
             pass
         return doc
@@ -579,27 +570,23 @@ def save_data(snippets: list[dict], current_revision: str | None = None) -> dict
         backup_json_path = json_path.with_suffix(".previous.json")
         if json_path.exists():
             try:
-                _atomic_write(backup_json_path, json_path.read_text(encoding="utf-8"))
+                _atomic_write(backup_json_path, json_path.read_text(encoding="utf-8-sig"))
             except Exception:
                 pass
 
         # 2. Save new snippets.json
-        _atomic_write(json_path, json.dumps(new_doc, indent=2, ensure_ascii=False))
+        _atomic_write(json_path, json.dumps(new_doc, indent=2, ensure_ascii=False) + "\n")
 
-        # 3. Synchronize with static/config.js
+        # 3. Synchronize with static/config.js (preserve existing line endings verbatim)
         cfg_path = config_js_path()
         if cfg_path.exists():
-            cfg_text = cfg_path.read_text(encoding="utf-8")
+            cfg_text = cfg_path.read_bytes().decode("utf-8-sig")
+            eol = "\r\n" if "\r\n" in cfg_text else "\n"
             s, e = find_array_bounds(cfg_text)
 
-            # Backup config.js to .snippet-manager/config.js.previous
-            backup_js_path = storage_dir() / "config.js.previous"
-            try:
-                _atomic_write(backup_js_path, cfg_text)
-            except Exception:
-                pass
-
             new_js_block = generate_snippets_js(validated)
+            if eol != "\n":
+                new_js_block = new_js_block.replace("\r\n", "\n").replace("\n", eol)
             prefix = "const LATEX_SNIPPETS = ["
             prefix_idx = cfg_text.find(prefix)
             
@@ -610,7 +597,7 @@ def save_data(snippets: list[dict], current_revision: str | None = None) -> dict
                 end_pos += 1
 
             new_cfg_text = cfg_text[:prefix_idx] + new_js_block + cfg_text[end_pos:]
-            _atomic_write(cfg_path, new_cfg_text)
+            _atomic_write(cfg_path, new_cfg_text, newline="")
 
         return new_doc
 
@@ -622,7 +609,7 @@ def restore_backup(current_revision: str | None = None) -> dict:
         if not backup_json_path.exists():
             raise StorageError("没有可恢复的备份文件。")
 
-        raw = backup_json_path.read_text(encoding="utf-8")
+        raw = backup_json_path.read_text(encoding="utf-8-sig")
         backup_doc = json.loads(raw)
         snippets = backup_doc.get("snippets", [])
         return save_data(snippets, current_revision=current_revision)

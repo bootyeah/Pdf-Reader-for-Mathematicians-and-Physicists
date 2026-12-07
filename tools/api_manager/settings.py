@@ -8,13 +8,13 @@ import math
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from tools.api_manager import model_protocol as protocol
+from tools.common_manager import atomic_write_json
 
 ROOT = Path(__file__).resolve().parents[2]
 FEATURES = {
@@ -183,31 +183,31 @@ def corrected_prompt(prompt):
 
 
 def legacy_document():
-    old = _literals(ROOT / 'server.py')
+    from app import defaults as old
     image = _literals(ROOT / 'tex' / 'latex_ocr.py')['DEFAULT_CONFIG']
     hand = _literals(ROOT / 'airtex' / 'core.py')['DEFAULT_CONFIG']
     for kind, cfg in [('tex', image), ('airtex', hand)]:
         path = ROOT / kind / 'config.json'
         if path.exists():
             cfg.update(_read(path))
-    base = dict(COMMON, base_url=old['DEEPSEEK_BASE_URL'], model=old['DEEPSEEK_MODEL'],
-                fallback_model=old['DEEPSEEK_FALLBACK_MODEL'], proxy=old['PROXY'], timeout=120)
-    dictionary = dict(base, api_key=old['DEEPSEEK_API_KEY'],
-                      thinking='disabled' if old['DEEPSEEK_DISABLE_THINKING'] else 'omit',
-                      prompt=old['ENTRY_PROMPT'], web_search=old['ENABLE_WEB_SEARCH'])
-    chat = dict(base, api_key=old['CHAT_API_KEY'],
-                key_source='' if old['CHAT_API_KEY'] else 'dictionary',
-                prompt=corrected_prompt(old['CHAT_SYSTEM_PROMPT']), models=['deepseek-v4-pro'])
+    base = dict(COMMON, base_url=old.DEEPSEEK_BASE_URL, model=old.DEEPSEEK_MODEL,
+                fallback_model=old.DEEPSEEK_FALLBACK_MODEL, proxy=old.PROXY, timeout=120)
+    dictionary = dict(base, api_key=old.DEEPSEEK_API_KEY,
+                      thinking='disabled' if old.DEEPSEEK_DISABLE_THINKING else 'omit',
+                      prompt=old.ENTRY_PROMPT, web_search=old.ENABLE_WEB_SEARCH)
+    chat = dict(base, api_key=old.CHAT_API_KEY,
+                key_source='' if old.CHAT_API_KEY else 'dictionary',
+                prompt=corrected_prompt(old.CHAT_SYSTEM_PROMPT), models=['deepseek-v4-pro'])
     def vision(cfg):
         return dict(COMMON, **{k: v for k, v in cfg.items() if k in COMMON})
-    alt = dict(vision(image), **old['DEEPSEEK_VISION'])
+    alt = dict(vision(image), **old.DEEPSEEK_VISION)
     alt.update(api_key='', key_source='chat', prompt='')
     wb = dict(vision(hand), api_key='', key_source='formula_handwriting', prompt=WHITEBOARD_PROMPT)
     grid = dict(vision(image), api_key='', key_source='formula_image',
                 timeout=180, prompt=PAGE_GRID_PROMPT)
     return {'version': 1, 'revision': 'legacy', 'updated_at': '', 'features': {
         'chat': chat, 'chat_gemini': copy.deepcopy(GEMINI_CHAT_DEFAULT), 'dictionary': dictionary,
-        'translation': dict(dictionary, api_key='', key_source='dictionary', prompt=old['SENTENCE_PROMPT']),
+        'translation': dict(dictionary, api_key='', key_source='dictionary', prompt=old.SENTENCE_PROMPT),
         'formula_image': vision(image), 'formula_handwriting': vision(hand),
         'formula_whiteboard': wb, 'formula_alt': alt,
         'page_grid': grid,
@@ -408,20 +408,9 @@ def resolve(fid, defaults, document=None):
 
 def _atomic_write(path, doc):
     global _DOC_CACHE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
-    fd, temp = tempfile.mkstemp(prefix='.settings-', suffix='.tmp', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, path)
-        with _DOC_CACHE_LOCK:
-            _DOC_CACHE = None
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+    atomic_write_json(path, doc, prefix='.settings-')
+    with _DOC_CACHE_LOCK:
+        _DOC_CACHE = None
 
 
 def save_document(doc, expected_revision, backup=True):

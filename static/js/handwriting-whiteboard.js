@@ -44,7 +44,9 @@
     }
     function clamp() {
         const r = panel.getBoundingClientRect();
-        const toolbarBottom = document.getElementById('main-toolbar')?.getBoundingClientRect().bottom || 72;
+        const toolbarBottom = typeof window.getReaderHeaderHeight === 'function'
+            ? window.getReaderHeaderHeight()
+            : (document.getElementById('main-toolbar')?.getBoundingClientRect().bottom || 72);
         const topSafe = Math.max(80, Math.ceil(toolbarBottom) + 4);
         const maxH = Math.max(collapsed ? 42 : MIN_H, innerHeight - topSafe - 8);
         const w = Math.max(Math.min(MIN_W, innerWidth - 16), Math.min(r.width, innerWidth - 16));
@@ -329,7 +331,9 @@
                 PhoneHandwriting.renderPairing(phone, info, { qr: $('qr'), link: $('url'),
                     modes: $('phone-modes'), hint: $('connection-hint'), retry: $('tunnel-retry'),
                     placeholder: $('qr-placeholder') });
-                const myRecognizing = !!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'whiteboard');
+                const myRecognizing = data.isMyRecognizing !== undefined
+                    ? data.isMyRecognizing
+                    : (!!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'whiteboard'));
                 const connText = $('connection')?.querySelector('.wb-status-text');
                 if (connText) {
                     const text = myRecognizing ? '正在识别…' : data.online ? '手机已连接' : connected ? '等待手机重连' : '等待手机扫码';
@@ -343,17 +347,12 @@
                 updateRecognizeButton(myRecognizing);
                 $('recognize').disabled = !!data.recognizing;
                 if (data.scene !== 'sidecar' && data.doc && data.doc !== board) { board = data.doc; scheduleDraw(); }
-                const isFormulaEditingPhone = () => {
-                    const m = document.getElementById('note-modal');
-                    const p = document.getElementById('formula-input-panel');
-                    const btn = document.querySelector('#formula-input-bar [data-mode="phone"]');
-                    return !!(m && !m.classList.contains('hidden') && p && !p.hidden && btn?.getAttribute('aria-pressed') === 'true');
-                };
-                const myError = data.error && (!data.errorTarget ? !isFormulaEditingPhone() : data.errorTarget === 'whiteboard')
-                    ? data.error : '';
-                const myResult = data.result?.latex && (!data.result.target
-                    ? (!isFormulaEditingPhone() && !window.SidecarHandwriting?.isActive?.())
-                    : data.result.target === 'whiteboard') ? data.result : null;
+                const myError = data.myError !== undefined
+                    ? data.myError
+                    : (data.error && (!data.errorTarget || data.errorTarget === 'whiteboard') ? data.error : '');
+                const myResult = data.myResult !== undefined
+                    ? data.myResult
+                    : (data.result?.latex && (!data.result.target || data.result.target === 'whiteboard') ? data.result : null);
                 if (myRecognizing) { clearResult(); status('正在识别文字和公式…', 'loading'); }
                 else if (myError) status(myError, 'error');
                 else {
@@ -448,12 +447,8 @@
         let copyTimer = null;
         $('copy').onclick = async () => {
             try {
-                const code = $('code').value;
-                if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(code);
-                else {
-                    const field = document.createElement('textarea'); field.value = code; panel.append(field); field.select();
-                    const copied = document.execCommand('copy'); field.remove(); if (!copied) throw new Error();
-                }
+                const ok = await window.copyPlainText?.($('code').value, panel);
+                if (!ok) throw new Error();
                 const btn = $('copy');
                 clearTimeout(copyTimer);
                 btn.innerHTML = `<i class="ph ph-check text-green-600"></i><span style="color:#16a34a">已复制!</span>`;
@@ -507,43 +502,14 @@
                 }
             }
 
-            const makeId = typeof nextAnnotationId === 'function' ? nextAnnotationId : () => Date.now().toString();
-            const stampColor = (currentState.currentTool === 'text' && currentState.currentColor)
-                ? currentState.currentColor
-                : ((typeof TOOL_COLORS !== 'undefined' && TOOL_COLORS.text) || '#000000');
-            if (typeof performAction === 'function') {
-                performAction(() => {
-                    if (!currentState.annotations[targetPageNum]) currentState.annotations[targetPageNum] = [];
-                    currentState.annotations[targetPageNum].push({
-                        id: makeId(),
-                        type: 'text',
-                        color: stampColor,
-                        x: relX,
-                        y: relY,
-                        text: code,
-                        timestamp: new Date().toLocaleString()
-                    });
-                }, [targetPageNum]);
-            } else {
-                if (!currentState.annotations[targetPageNum]) currentState.annotations[targetPageNum] = [];
-                currentState.annotations[targetPageNum].push({
-                    id: makeId(),
-                    type: 'text',
-                    color: stampColor,
-                    x: relX,
-                    y: relY,
-                    text: code,
-                    timestamp: new Date().toLocaleString()
-                });
-                if (typeof saveAnnotationsToStorage === 'function') saveAnnotationsToStorage();
-                if (typeof refreshUI === 'function') refreshUI([targetPageNum]);
-            }
-
-            if (wrapper) {
-                wrapper.style.transition = 'filter 0.3s ease';
-                wrapper.style.filter = 'brightness(0.92) contrast(1.08)';
-                setTimeout(() => { wrapper.style.filter = ''; }, 300);
-            }
+            window.stampTextAnnotation?.(targetPageNum, {
+                text: code,
+                x: relX,
+                y: relY,
+                wrapper,
+                flash: true,
+                notifySidecar: true
+            });
 
             const btn = $('stamp');
             if (btn) {
