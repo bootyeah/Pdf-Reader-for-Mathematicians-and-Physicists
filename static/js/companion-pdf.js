@@ -1124,10 +1124,13 @@
             const standardFontsAbsoluteUrl = new URL('./lib/standard_fonts/', window.location.href).href;
 
             if (file.__streamUrl) {
+                const chunkSize = typeof window.chooseLocalRangeChunkSize === 'function'
+                    ? window.chooseLocalRangeChunkSize(file.__byteSize)
+                    : 65536;
                 task = loadingTask = pdfjsLib.getDocument({
                     url: file.__streamUrl,
                     length: file.__byteSize || undefined,
-                    rangeChunkSize: 65536,
+                    rangeChunkSize: chunkSize,
                     disableAutoFetch: true,
                     disableStream: true,
                     cMapUrl: cmapsAbsoluteUrl,

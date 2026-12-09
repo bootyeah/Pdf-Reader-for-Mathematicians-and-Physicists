@@ -368,10 +368,17 @@ async function performSaveInner(context) {
                 } else {
                     const fastResult = await fastResp.json();
                     if (fastResp.ok && fastResult.ok) {
+                        const prevBytes = Number(context.rawFile?.__byteSize || 0);
+                        const nextBytes = Number(fastResult.bytes || prevBytes || 0);
                         const refreshedFile = typeof window.createLocalStreamFile === 'function'
-                            ? window.createLocalStreamFile(localPath, context.fileName, fastResult.bytes || context.rawFile?.__byteSize || 0)
+                            ? window.createLocalStreamFile(localPath, context.fileName, nextBytes, fastResult.etag || '')
                             : context.rawFile;
                         commitSavedState(refreshedFile, null);
+                        // 若增量保存使磁盘文件变短（如删除大批注/分格或合并冗余修订），热切换 PDF.js 流长度避免后续懒加载 416 / Bad end offset
+                        if (context.rawFile?.__streamUrl && nextBytes > 0 && prevBytes > 0 && nextBytes < prevBytes
+                            && typeof window.refreshActiveLocalPdfStream === 'function') {
+                            window.refreshActiveLocalPdfStream(refreshedFile, context.loadToken);
+                        }
                         return;
                     }
                     if (fastResult?.fallback) {
@@ -404,11 +411,17 @@ async function performSaveInner(context) {
                 throw error;
             }
         }
-        function saved(handle = context.fileHandle) {
+        function saved(handle = context.fileHandle, savedMeta = null) {
+            const nextBytes = Number(savedMeta?.bytes || blob.size || 0);
             const nextFile = (localPath && !handle && typeof window.createLocalStreamFile === 'function')
-                ? window.createLocalStreamFile(localPath, context.fileName, blob.size)
+                ? window.createLocalStreamFile(localPath, context.fileName, nextBytes, savedMeta?.etag || '')
                 : new File([blob], context.fileName, { type: 'application/pdf' });
             commitSavedState(nextFile, handle);
+            // 全量 pdf-lib 重写会改变文件内所有对象偏移，若当前正在 Range 流式读取，必须热切换 PDF.js 文档实例
+            if (localPath && !handle && context.rawFile?.__streamUrl
+                && typeof window.refreshActiveLocalPdfStream === 'function') {
+                window.refreshActiveLocalPdfStream(nextFile, context.loadToken);
+            }
         }
 
         if (context.fileHandle) {
@@ -428,7 +441,7 @@ async function performSaveInner(context) {
                 });
                 const saveResult = await saveResp.json();
                 if (saveResp.ok && saveResult.ok) {
-                    saved();
+                    saved(null, saveResult);
                 } else {
                     throw new Error(saveResult.error || "未知错误");
                 }

@@ -207,7 +207,51 @@ _ASSET_HASH_CACHE_MIN_BYTES = 4096
 
 
 class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    _KEEP_ALIVE_IDLE_TIMEOUT = 5.0
     _READER_ASSET_EXTENSIONS = frozenset(('.html', '.htm', '.js', '.css', '.woff', '.woff2', '.ttf', '.otf', '.bcmap', '.svg'))
+
+    def handle(self):
+        self.close_connection = True
+        self.handle_one_request()
+        while not self.close_connection:
+            try:
+                self.connection.settimeout(self._KEEP_ALIVE_IDLE_TIMEOUT)
+                if not self.rfile.peek(1):
+                    break
+                self.connection.settimeout(None)
+            except (TimeoutError, OSError):
+                break
+            self.handle_one_request()
+
+    def send_response(self, code, message=None):
+        self._response_code = code
+        self._sent_content_length = False
+        self._sent_connection_header = False
+        super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        lower = keyword.lower()
+        if lower == 'content-length':
+            self._sent_content_length = True
+        elif lower == 'transfer-encoding' and 'chunked' in str(value).lower():
+            self._sent_content_length = True
+        elif lower == 'connection':
+            self._sent_connection_header = True
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        if self.protocol_version >= 'HTTP/1.1':
+            code = getattr(self, '_response_code', 200)
+            no_body = (getattr(self, 'command', '') == 'HEAD') or (code in (204, 304)) or (100 <= code < 200)
+            # Never keep-alive unframed streams (e.g. SSE) or POST errors whose request body might be unread
+            if (not no_body and not getattr(self, '_sent_content_length', False)) or (
+                getattr(self, 'command', '') == 'POST' and code >= 400
+            ):
+                self.close_connection = True
+            if self.close_connection and not getattr(self, '_sent_connection_header', False):
+                super().send_header('Connection', 'close')
+        super().end_headers()
 
     def _get_dialog_lock(self):
         return getattr(sys.modules.get('server'), '_DIALOG_LOCK', _DIALOG_LOCK)
@@ -489,7 +533,7 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         except (ConnectionError, OSError):
-            pass
+            self.close_connection = True
 
     def _cloud_cfg_or_error(self):
         cfg_fn = getattr(sys.modules.get('server'), '_cloud_config', _cloud_config)
@@ -798,6 +842,7 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             if not routes.dispatch_get(self):
                 super().do_GET()
         except (ConnectionError, OSError) as exc:
+            self.close_connection = True
             if getattr(exc, 'winerror', None) == 10053 or isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
                 return
             raise
@@ -806,6 +851,7 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         try:
             routes.dispatch_post(self)
         except (ConnectionError, OSError) as exc:
+            self.close_connection = True
             if getattr(exc, 'winerror', None) == 10053 or isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
                 return
             raise
@@ -816,8 +862,12 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         super().log_message(format, *args)
 
     def log_request(self, code='-', size='-'):
-        if (self.command == 'POST' and urllib.parse.urlsplit(self.path).path == '/api/formula/phone'
+        req_path = urllib.parse.urlsplit(self.path).path
+        if (self.command == 'POST' and req_path == '/api/formula/phone'
                 and getattr(self, '_formula_state_poll', False) and str(code) == '200'):
+            return
+        # Suppress routine 206 byte-range chunks for local PDF streaming to keep console clean & fast
+        if self.command == 'GET' and req_path == '/api/read-file' and str(code) == '206':
             return
         super().log_request(code, size)
 

@@ -484,6 +484,64 @@
             return `pdf_annos_pending_file_${name}::${Number.isFinite(size) ? size : 0}`;
         }
 
+        function chooseLocalRangeChunkSize(byteSize = 0) {
+            const bytes = Number(byteSize) || 0;
+            if (bytes >= 16 * 1024 * 1024) return 524288; // 512 KiB for large textbooks (>= 16 MiB)
+            if (bytes >= 2 * 1024 * 1024) return 262144;  // 256 KiB for medium textbooks (2-16 MiB)
+            return 65536;                                 // 64 KiB for smaller PDFs (< 2 MiB)
+        }
+        window.chooseLocalRangeChunkSize = chooseLocalRangeChunkSize;
+
+        function buildLocalStreamDocParams(file) {
+            const cmapsAbsoluteUrl = new URL('./lib/cmaps/', window.location.href).href;
+            const standardFontsAbsoluteUrl = new URL('./lib/standard_fonts/', window.location.href).href;
+            return {
+                url: file.__streamUrl,
+                length: file.__byteSize || undefined,
+                rangeChunkSize: chooseLocalRangeChunkSize(file.__byteSize),
+                disableAutoFetch: true,
+                disableStream: true,
+                cMapUrl: cmapsAbsoluteUrl,
+                cMapPacked: true,
+                standardFontDataUrl: standardFontsAbsoluteUrl,
+                fontExtraProperties: true
+            };
+        }
+
+        let _streamRefreshSeq = 0;
+        async function refreshActiveLocalPdfStream(nextFile, expectedLoadToken) {
+            if (!nextFile?.__streamUrl || state.loadToken !== expectedLoadToken) return false;
+            const refreshSeq = ++_streamRefreshSeq;
+            const freshTask = pdfjsLib.getDocument(buildLocalStreamDocParams(nextFile));
+            try {
+                const freshDoc = await freshTask.promise;
+                if (state.loadToken !== expectedLoadToken || refreshSeq !== _streamRefreshSeq || state.rawFile !== nextFile) {
+                    freshTask.destroy().catch(() => {});
+                    return false;
+                }
+                const oldTask = state.loadingTask;
+                const oldDoc = state.pdfDoc;
+                state.loadingTask = freshTask;
+                state.pdfDoc = freshDoc;
+                if (typeof window.detachPdfDocResources === 'function') {
+                    window.detachPdfDocResources(oldDoc);
+                }
+                const oldResource = oldTask || oldDoc;
+                if (oldResource && oldResource !== freshTask && oldResource !== freshDoc) {
+                    oldResource.destroy().catch(() => {});
+                }
+                if (typeof refreshPdfRenderWindow === 'function') {
+                    refreshPdfRenderWindow();
+                }
+                return true;
+            } catch (err) {
+                freshTask.destroy().catch(() => {});
+                console.warn('本地 PDF 流句柄热切换失败:', err);
+                return false;
+            }
+        }
+        window.refreshActiveLocalPdfStream = refreshActiveLocalPdfStream;
+
         function createLocalStreamFile(localPath, fileName, byteSize = 0, etag = '') {
             const safeName = fileName || String(localPath || '').split(/[\\/]/).pop() || 'document.pdf';
             const streamUrl = '/api/read-file?path=' + encodeURIComponent(localPath)
@@ -1262,21 +1320,11 @@
                 const cmapsAbsoluteUrl = new URL('./lib/cmaps/', window.location.href).href;
                 const standardFontsAbsoluteUrl = new URL('./lib/standard_fonts/', window.location.href).href;
 
-                // 2. 🚀 本地路径直连 HTTP Range 分片流（64 KiB 按需拉取，零整书内存拷贝）；
+                // 2. 🚀 本地路径直连 HTTP Range 分片流（按文件体积自适应 64~512 KiB 分片，零整书内存拷贝）；
                 //    普通 File / Blob 对象继续走 O(1) Blob URL 虚拟指针通道。
                 let docParams;
                 if (file.__streamUrl) {
-                    docParams = {
-                        url: file.__streamUrl,
-                        length: file.__byteSize || undefined,
-                        rangeChunkSize: 65536,
-                        disableAutoFetch: true,
-                        disableStream: true,
-                        cMapUrl: cmapsAbsoluteUrl,
-                        cMapPacked: true,
-                        standardFontDataUrl: standardFontsAbsoluteUrl,
-                        fontExtraProperties: true
-                    };
+                    docParams = buildLocalStreamDocParams(file);
                 } else {
                     state.blobUrl = URL.createObjectURL(file);
                     docParams = {

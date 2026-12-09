@@ -21,16 +21,37 @@ _META_CACHE_LOCK = threading.Lock()
 _META_MEM_CACHE = OrderedDict()  # (norm_path, st_size, st_mtime_ns) -> dict
 _META_MEM_CACHE_MAX = 128
 
+_FILE_OP_LOCKS_GUARD = threading.Lock()
+_FILE_OP_LOCKS = {}  # norm_path -> threading.Lock
+
 _FP_CACHE_LOCK = threading.Lock()
 _FP_CACHE = None  # key -> fingerprint (32-char hex)
 _FP_CACHE_MAX = 512
 _FP_CACHE_PATH = Path(__file__).resolve().parents[2] / '.latex-manager' / 'pdf_fp_cache.json'
 
 _INC_MARKER_RE = re.compile(rb'%ReaderProIncRev\s+(\d+)\s+(\d+)\r?\n')
+_INC_MARKER_END_RE = re.compile(rb'%ReaderProIncRev\s+(\d+)\s+(\d+)\r?\n\Z')
 _STARTXREF_RE = re.compile(rb'startxref\s+(\d+)\s+%%EOF')
 _OBJ_HEADER_RE = re.compile(rb'(\d+)\s+(\d+)\s+obj\b')
 _REF_RE_TEMPLATE = rb'/%s\s+(\d+)\s+(\d+)\s+R\b'
 _INT_ENTRY_RE_TEMPLATE = rb'/%s\s+(\d+)\b'
+_DICT_SCAN_RE = re.compile(rb'<<|>>|[<(%]')
+_LIT_SCAN_RE = re.compile(rb'\\.|[()]', re.DOTALL)
+_MAX_INC_COLLAPSE_DEPTH = 2048
+
+
+def _get_file_op_lock(norm_path):
+    with _FILE_OP_LOCKS_GUARD:
+        lock = _FILE_OP_LOCKS.get(norm_path)
+        if lock is None:
+            if len(_FILE_OP_LOCKS) > 256:
+                # Reclaim unlocked entries so the dict stays bounded
+                stale = [k for k, v in _FILE_OP_LOCKS.items() if not v.locked()]
+                for k in stale[:128]:
+                    _FILE_OP_LOCKS.pop(k, None)
+            lock = threading.Lock()
+            _FILE_OP_LOCKS[norm_path] = lock
+        return lock
 
 
 def _fp_stat_key(norm_path, st_size, st_mtime_ns):
@@ -104,48 +125,55 @@ def _lookup_cached_fingerprint(norm_path, st_size, st_mtime_ns):
 
 
 def _extract_balanced_dict(buf, start_pos=0):
-    """Extract top-level << ... >> bytes starting at or after start_pos."""
+    """Extract top-level << ... >> bytes starting at or after start_pos.
+
+    Uses C-accelerated regex / memchr scans so multi-megabyte hex strings
+    (e.g. large /ReaderProAnnos or /ReaderProGrids) parse in sub-millisecond time
+    and hex strings immediately before `>>` (e.g. `<7b7d>>>`) are handled accurately.
+    """
     idx = buf.find(b'<<', start_pos)
     if idx < 0:
         return None, -1, -1
-    n = len(buf)
     pos = idx + 2
     depth = 1
-    in_literal = 0
-    while pos < n and depth > 0:
-        ch = buf[pos]
-        if in_literal > 0:
-            if ch == 0x5C:  # backslash
-                pos += 2
-                continue
-            if ch == 0x28:  # '('
-                in_literal += 1
-            elif ch == 0x29:  # ')'
-                in_literal -= 1
-            pos += 1
-            continue
-        if ch == 0x25:  # '%' comment
-            nl = buf.find(b'\n', pos)
-            rl = buf.find(b'\r', pos)
-            if nl < 0 and rl < 0:
-                break
-            pos = min(x for x in (nl, rl) if x >= 0) + 1
-            continue
-        if ch == 0x28:  # '('
-            in_literal = 1
-            pos += 1
-            continue
-        if ch == 0x3C and pos + 1 < n and buf[pos + 1] == 0x3C:  # '<<'
+    while depth > 0:
+        m = _DICT_SCAN_RE.search(buf, pos)
+        if m is None:
+            return None, -1, -1
+        tok = m.group(0)
+        if tok == b'<<':
             depth += 1
-            pos += 2
-            continue
-        if ch == 0x3E and pos + 1 < n and buf[pos + 1] == 0x3E:  # '>>'
+            pos = m.end()
+        elif tok == b'>>':
             depth -= 1
-            pos += 2
+            pos = m.end()
             if depth == 0:
                 return buf[idx + 2:pos - 2], idx, pos
-            continue
-        pos += 1
+        elif tok == b'<':
+            # Hex string `<...>` — jump directly to its closing `>`
+            gt = buf.find(b'>', m.end())
+            if gt < 0:
+                return None, -1, -1
+            pos = gt + 1
+        elif tok == b'%':
+            nl = buf.find(b'\n', m.end())
+            rl = buf.find(b'\r', m.end())
+            if nl < 0 and rl < 0:
+                return None, -1, -1
+            pos = (rl if nl < 0 else (nl if rl < 0 else min(nl, rl))) + 1
+        else:  # b'(' literal string with balanced parentheses and escapes
+            lit_depth = 1
+            pos = m.end()
+            while lit_depth > 0:
+                lm = _LIT_SCAN_RE.search(buf, pos)
+                if lm is None:
+                    return None, -1, -1
+                lt = lm.group(0)
+                if lt == b'(':
+                    lit_depth += 1
+                elif lt == b')':
+                    lit_depth -= 1
+                pos = lm.end()
     return None, -1, -1
 
 
@@ -342,7 +370,7 @@ def _lookup_entry_in_chain(f, start_xref, file_size, target_obj_num):
     visited = set()
     cur_xref = start_xref
     top_section = None
-    while cur_xref is not None and cur_xref not in visited and len(visited) < 16:
+    while cur_xref is not None and cur_xref not in visited and len(visited) < 256:
         visited.add(cur_xref)
         sec = _parse_xref_at(f, cur_xref, file_size)
         if sec is None:
@@ -366,15 +394,19 @@ def _read_indirect_dict_object(f, start_xref, file_size, obj_num):
         if offset <= 0 or offset >= file_size:
             return None
         f.seek(offset)
-        # Read incrementally in case ReaderProAnnos is several megabytes
+        # Read with exponential growth so large ReaderProAnnos / ReaderProGrids
+        # (multi-megabyte hex strings) finish in 2-3 reads instead of O(N^2) scans.
         chunk = f.read(min(262144, file_size - offset))
         dict_inner, _, _ = _extract_balanced_dict(chunk, 0)
-        while dict_inner is None and f.tell() < file_size and len(chunk) < 32 * 1024 * 1024:
-            more = f.read(min(1024 * 1024, file_size - f.tell()))
+        step = 1024 * 1024
+        max_bytes = 64 * 1024 * 1024
+        while dict_inner is None and f.tell() < file_size and len(chunk) < max_bytes:
+            more = f.read(min(step, file_size - f.tell(), max_bytes - len(chunk)))
             if not more:
                 break
             chunk += more
             dict_inner, _, _ = _extract_balanced_dict(chunk, 0)
+            step = min(step * 2, 8 * 1024 * 1024)
         return dict_inner
     if loc[0] == 'objstm':
         stm_obj_num, target_idx = loc[1], loc[2]
@@ -541,158 +573,171 @@ def _extract_trailer_clause(dict_inner, key_bytes):
     return None
 
 
-def save_pdf_meta_incremental(target_path, annotations_str, page_grids_str='{}', fingerprint=''):
-    """Atomically update ReaderProAnnos/ReaderProGrids/ReaderProFp via O(1) incremental PDF revision.
+def _detect_inc_rev_marker(src, sec, cur_eof, cur_xref):
+    """Verify whether the revision at `(cur_xref, cur_eof)` is a replaceable ReaderPro revision.
 
-    If the PDF already ends with a previous `%ReaderProIncRev` block written by this service,
-    replaces that tail block in-place so repeated saves never grow the file size.
-    Returns `{'ok': True, ...}` on success, or `{'ok': False, 'fallback': True}` if unsupported.
+    Locates `%ReaderProIncRev <base_eof> <base_xref>` directly via the parsed `/Info`
+    object offset in `sec['entries']`, so detection is O(1) and completely independent
+    of annotation payload size (works for 100 B or 50 MB /ReaderProAnnos).
+    Also confirms the revision contains only ReaderPro's own objects (info + optional xref),
+    so third-party incremental edits appended after a ReaderPro revision are never stripped.
     """
-    target_path = os.path.abspath(os.path.normpath(target_path))
-    if not os.path.isfile(target_path):
-        return {'ok': False, 'fallback': True, 'reason': 'missing_file'}
+    if not sec or re.search(rb'/Encrypt\b', sec['dict']):
+        return None
+    info_m = re.search(rb'/Info\s+(\d+)\s+(\d+)\s+R\b', sec['dict'])
+    prev_m = re.search(rb'/Prev\s+(\d+)\b', sec['dict'])
+    if not info_m or not prev_m:
+        return None
+    info_num = int(info_m.group(1))
+    prev_xref = int(prev_m.group(1))
 
-    with open(target_path, 'rb') as src:
-        file_size = os.fstat(src.fileno()).st_size
-        if file_size < 32 or src.read(5) != b'%PDF-':
-            return {'ok': False, 'fallback': True, 'reason': 'invalid_pdf'}
+    entries = sec['entries']
+    loc = entries.get(info_num)
+    if not loc or loc[0] != 'offset':
+        return None
+    info_off = loc[1]
+    if not (0 < info_off < cur_eof):
+        return None
 
-        last_xref, tail = _find_last_startxref(src, file_size)
-        if last_xref is None:
-            return {'ok': False, 'fallback': True, 'reason': 'no_startxref'}
+    # Only strip revisions that exclusively hold ReaderPro's /Info (and XRef stream if PDF 1.5+).
+    if sec['kind'] == 'table':
+        if set(entries.keys()) != {info_num}:
+            return None
+    else:
+        allowed = {info_num, info_num + 1}
+        if not entries or not set(entries.keys()).issubset(allowed):
+            return None
+        xref_loc = entries.get(info_num + 1)
+        if xref_loc is not None and (xref_loc[0] != 'offset' or xref_loc[1] != cur_xref):
+            return None
 
-        # Check if the file ends with our own replaceable incremental revision
-        base_eof = file_size
-        base_xref = last_xref
-        tail_offset = file_size - len(tail)
-        inc_matches = list(_INC_MARKER_RE.finditer(tail))
-        if inc_matches:
-            last_inc = inc_matches[-1]
-            cand_eof = int(last_inc.group(1))
-            cand_xref = int(last_inc.group(2))
-            marker_abs_pos = tail_offset + last_inc.start()
-            if cand_eof == marker_abs_pos and 0 < cand_xref < cand_eof:
-                base_eof = cand_eof
-                base_xref = cand_xref
+    probe_start = max(0, info_off - 128)
+    src.seek(probe_start)
+    probe = src.read(info_off - probe_start)
+    m = _INC_MARKER_END_RE.search(probe)
+    if not m:
+        return None
+    cand_eof = int(m.group(1))
+    cand_xref = int(m.group(2))
+    marker_abs_pos = probe_start + m.start()
+    if cand_eof != marker_abs_pos or cand_xref != prev_xref:
+        return None
+    if not (0 < cand_xref < cand_eof < cur_eof):
+        return None
+    return cand_eof, cand_xref
 
-        base_sec = _parse_xref_at(src, base_xref, base_eof)
-        if base_sec is None:
-            return {'ok': False, 'fallback': True, 'reason': 'unparsed_xref'}
 
-        base_dict = base_sec['dict']
-        if re.search(rb'/Encrypt\b', base_dict):
-            return {'ok': False, 'fallback': True, 'reason': 'encrypted'}
+def _resolve_base_before_inc_revs(src, last_xref, file_size):
+    """Walk backwards across any contiguous trailing `%ReaderProIncRev` chain.
 
-        size_m = re.search(rb'/Size\s+(\d+)\b', base_dict)
-        root_clause = _extract_trailer_clause(base_dict, b'Root')
-        if not size_m or not root_clause:
-            return {'ok': False, 'fallback': True, 'reason': 'missing_root_or_size'}
-        base_obj_size = int(size_m.group(1))
-        if base_obj_size <= 0:
-            return {'ok': False, 'fallback': True, 'reason': 'invalid_size'}
+    Returns `(base_eof, base_xref, base_sec, top_sec, collapsed_count)` or `None`
+    if the xref structure cannot be parsed.
+    """
+    cur_eof = file_size
+    cur_xref = last_xref
+    top_sec = None
+    collapsed = 0
+    visited = set()
+    while cur_xref not in visited and collapsed < _MAX_INC_COLLAPSE_DEPTH:
+        visited.add(cur_xref)
+        sec = _parse_xref_at(src, cur_xref, cur_eof)
+        if sec is None:
+            return None
+        if top_sec is None:
+            top_sec = sec
+        inc = _detect_inc_rev_marker(src, sec, cur_eof, cur_xref)
+        if inc is None:
+            return cur_eof, cur_xref, sec, top_sec, collapsed
+        cur_eof, cur_xref = inc
+        collapsed += 1
+    # Safety cap exceeded without reaching a non-ReaderPro base
+    sec = _parse_xref_at(src, cur_xref, cur_eof)
+    if sec is None:
+        return None
+    return cur_eof, cur_xref, sec, top_sec, collapsed
 
-        # Preserve existing /Info entries (Title, Author, CreationDate, etc.)
-        preserved_info = b''
-        info_m = re.search(rb'/Info\s+(\d+)\s+(\d+)\s+R\b', base_dict)
-        if info_m:
-            old_info_bytes = _read_indirect_dict_object(src, base_xref, base_eof, int(info_m.group(1)))
-            if old_info_bytes is None:
-                return {'ok': False, 'fallback': True, 'reason': 'unreadable_info'}
-            preserved_info = _strip_reader_pro_keys(old_info_bytes)
 
-        id_clause = _extract_trailer_clause(base_dict, b'ID')
-        clean_fp = fingerprint.strip().lower() if isinstance(fingerprint, str) else ''
-        has_valid_fp = bool(re.fullmatch(r'[0-9a-f]{32}', clean_fp))
-        if not id_clause and has_valid_fp:
-            fp_hex_b = clean_fp.encode('ascii')
-            id_clause = b'/ID [<' + fp_hex_b + b'> <' + fp_hex_b + b'>]'
+def _build_inc_rev_tail(src, base_eof, base_xref, base_sec, info_inner_bytes, id_clause):
+    """Construct a single `%ReaderProIncRev` incremental revision payload."""
+    size_m = re.search(rb'/Size\s+(\d+)\b', base_sec['dict'])
+    root_clause = _extract_trailer_clause(base_sec['dict'], b'Root')
+    if not size_m or not root_clause:
+        return None
+    base_obj_size = int(size_m.group(1))
+    if base_obj_size <= 0:
+        return None
 
-        annos_hex = (annotations_str or '{}').encode('utf-8').hex().encode('ascii')
-        info_parts = []
-        if preserved_info:
-            info_parts.append(preserved_info)
-        info_parts.append(b'/ReaderProAnnos <' + annos_hex + b'>')
-        if page_grids_str and page_grids_str != '{}':
-            grids_hex = page_grids_str.encode('utf-8').hex().encode('ascii')
-            info_parts.append(b'/ReaderProGrids <' + grids_hex + b'>')
-        if has_valid_fp:
-            info_parts.append(b'/ReaderProFp <' + clean_fp.encode('ascii') + b'>')
+    src.seek(max(0, base_eof - 1))
+    last_byte = src.read(1)
+    leading_nl = b'' if last_byte in (b'\n', b'\r') else b'\n'
+    marker_pos = base_eof + len(leading_nl)
+    marker_line = f'%ReaderProIncRev {marker_pos} {base_xref}\n'.encode('ascii')
+    info_obj_num = base_obj_size
+    info_obj_offset = marker_pos + len(marker_line)
+    info_obj_bytes = (
+        f'{info_obj_num} 0 obj\n<<\n'.encode('ascii')
+        + info_inner_bytes
+        + b'\n>>\nendobj\n'
+    )
 
-        # Ensure clean newline before our incremental marker if base file didn't end with newline
-        src.seek(max(0, base_eof - 1))
-        last_byte = src.read(1)
-        leading_nl = b'' if last_byte in (b'\n', b'\r') else b'\n'
-        actual_base_eof = base_eof
-
-        buf = bytearray()
-        if leading_nl:
-            # Keep marker position aligned with actual_base_eof + len(leading_nl)
-            pass
-        marker_pos = actual_base_eof + len(leading_nl)
-        marker_line = f'%ReaderProIncRev {marker_pos} {base_xref}\n'.encode('ascii')
-        info_obj_num = base_obj_size
-        info_obj_offset = marker_pos + len(marker_line)
-        info_obj_bytes = (
-            f'{info_obj_num} 0 obj\n<<\n'.encode('ascii')
-            + b'\n'.join(info_parts)
-            + b'\n>>\nendobj\n'
+    if base_sec['kind'] == 'table':
+        xref_offset = info_obj_offset + len(info_obj_bytes)
+        trailer_parts = [
+            f'/Size {info_obj_num + 1}'.encode('ascii'),
+            root_clause,
+            f'/Info {info_obj_num} 0 R'.encode('ascii'),
+            f'/Prev {base_xref}'.encode('ascii'),
+        ]
+        if id_clause:
+            trailer_parts.append(id_clause)
+        xref_and_trailer = (
+            f'xref\n{info_obj_num} 1\n{info_obj_offset:010d} 00000 n \n'.encode('ascii')
+            + b'trailer\n<< ' + b' '.join(trailer_parts) + b' >>\n'
+            + f'startxref\n{xref_offset}\n%%EOF\n'.encode('ascii')
         )
+        return leading_nl + marker_line + info_obj_bytes + xref_and_trailer
 
-        if base_sec['kind'] == 'table':
-            xref_offset = info_obj_offset + len(info_obj_bytes)
-            trailer_parts = [
-                f'/Size {info_obj_num + 1}'.encode('ascii'),
-                root_clause,
-                f'/Info {info_obj_num} 0 R'.encode('ascii'),
-                f'/Prev {base_xref}'.encode('ascii'),
-            ]
-            if id_clause:
-                trailer_parts.append(id_clause)
-            xref_and_trailer = (
-                f'xref\n{info_obj_num} 1\n{info_obj_offset:010d} 00000 n \n'.encode('ascii')
-                + b'trailer\n<< ' + b' '.join(trailer_parts) + b' >>\n'
-                + f'startxref\n{xref_offset}\n%%EOF\n'.encode('ascii')
-            )
-            tail_payload = leading_nl + marker_line + info_obj_bytes + xref_and_trailer
-        else:
-            xref_obj_num = info_obj_num + 1
-            xref_obj_offset = info_obj_offset + len(info_obj_bytes)
-            raw_xref_entries = (
-                b'\x01' + info_obj_offset.to_bytes(8, 'big') + (0).to_bytes(2, 'big')
-                + b'\x01' + xref_obj_offset.to_bytes(8, 'big') + (0).to_bytes(2, 'big')
-            )
-            comp_xref = zlib.compress(raw_xref_entries)
-            xref_dict_parts = [
-                b'/Type /XRef',
-                f'/Size {xref_obj_num + 1}'.encode('ascii'),
-                root_clause,
-                f'/Info {info_obj_num} 0 R'.encode('ascii'),
-                f'/Prev {base_xref}'.encode('ascii'),
-                f'/Index [ {info_obj_num} 2 ]'.encode('ascii'),
-                b'/W [ 1 8 2 ]',
-                b'/Filter /FlateDecode',
-                f'/Length {len(comp_xref)}'.encode('ascii'),
-            ]
-            if id_clause:
-                xref_dict_parts.append(id_clause)
-            xref_stream_obj = (
-                f'{xref_obj_num} 0 obj\n<< '.encode('ascii')
-                + b' '.join(xref_dict_parts)
-                + b' >>\nstream\n'
-                + comp_xref
-                + b'\nendstream\nendobj\n'
-                + f'startxref\n{xref_obj_offset}\n%%EOF\n'.encode('ascii')
-            )
-            tail_payload = leading_nl + marker_line + info_obj_bytes + xref_stream_obj
+    xref_obj_num = info_obj_num + 1
+    xref_obj_offset = info_obj_offset + len(info_obj_bytes)
+    raw_xref_entries = (
+        b'\x01' + info_obj_offset.to_bytes(8, 'big') + (0).to_bytes(2, 'big')
+        + b'\x01' + xref_obj_offset.to_bytes(8, 'big') + (0).to_bytes(2, 'big')
+    )
+    comp_xref = zlib.compress(raw_xref_entries)
+    xref_dict_parts = [
+        b'/Type /XRef',
+        f'/Size {xref_obj_num + 1}'.encode('ascii'),
+        root_clause,
+        f'/Info {info_obj_num} 0 R'.encode('ascii'),
+        f'/Prev {base_xref}'.encode('ascii'),
+        f'/Index [ {info_obj_num} 2 ]'.encode('ascii'),
+        b'/W [ 1 8 2 ]',
+        b'/Filter /FlateDecode',
+        f'/Length {len(comp_xref)}'.encode('ascii'),
+    ]
+    if id_clause:
+        xref_dict_parts.append(id_clause)
+    xref_stream_obj = (
+        f'{xref_obj_num} 0 obj\n<< '.encode('ascii')
+        + b' '.join(xref_dict_parts)
+        + b' >>\nstream\n'
+        + comp_xref
+        + b'\nendstream\nendobj\n'
+        + f'startxref\n{xref_obj_offset}\n%%EOF\n'.encode('ascii')
+    )
+    return leading_nl + marker_line + info_obj_bytes + xref_stream_obj
 
-        fd, temp_target = tempfile.mkstemp(
-            prefix='.reader-save-', suffix='.tmp', dir=os.path.dirname(target_path)
-        )
-        try:
-            src.seek(0)
+
+def _atomic_rewrite_with_tail(target_path, base_eof, tail_payload):
+    """Atomically write `target_path[:base_eof] + tail_payload` over `target_path`."""
+    fd, temp_target = tempfile.mkstemp(
+        prefix='.reader-save-', suffix='.tmp', dir=os.path.dirname(target_path)
+    )
+    try:
+        with open(target_path, 'rb') as src:
             with os.fdopen(fd, 'wb') as dst:
                 fd = None
-                remaining = actual_base_eof
+                remaining = base_eof
                 while remaining > 0:
                     chunk = src.read(min(1024 * 1024, remaining))
                     if not chunk:
@@ -701,20 +746,20 @@ def save_pdf_meta_incremental(target_path, annotations_str, page_grids_str='{}',
                     remaining -= len(chunk)
                 dst.write(tail_payload)
                 dst.flush()
-        except Exception:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if os.path.exists(temp_target):
-                try:
-                    os.unlink(temp_target)
-                except OSError:
-                    pass
-            raise
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(temp_target):
+            try:
+                os.unlink(temp_target)
+            except OSError:
+                pass
+        raise
 
-    # Close `src` handle BEFORE `os.replace` so Windows allows atomic replacement.
+    # All source handles are closed BEFORE `os.replace` so Windows allows atomic replacement.
     try:
         os_replace = getattr(sys.modules.get('server'), 'os', os).replace
         for _delay in (0.04, 0.1, 0.2, 0.0):
@@ -733,11 +778,179 @@ def save_pdf_meta_incremental(target_path, annotations_str, page_grids_str='{}',
             except OSError:
                 pass
 
-    if has_valid_fp:
-        remember_local_fingerprint(target_path, clean_fp)
-    return {
-        'ok': True,
-        'path': target_path,
-        'bytes': actual_base_eof + len(tail_payload),
-        'incremental': True,
-    }
+
+def compact_stacked_inc_revs_if_needed(target_path):
+    """Losslessly collapse >= 2 redundant stacked `%ReaderProIncRev` blocks into 1.
+
+    Fast O(1) check (< 0.2 ms) on healthy PDFs with 0 or 1 incremental revision.
+    When a file was bloated by older un-replaced saves, atomically preserves the
+    exact original base PDF bytes and the exact latest `/Info` dictionary bytes
+    while discarding redundant intermediate snapshots.
+    """
+    target_path = os.path.abspath(os.path.normpath(target_path))
+    if not os.path.isfile(target_path):
+        return {'compacted': False, 'reason': 'missing_file'}
+
+    norm_path = os.path.normcase(target_path)
+    lock = _get_file_op_lock(norm_path)
+    with lock:
+        try:
+            with open(target_path, 'rb') as src:
+                st_before = os.fstat(src.fileno())
+                file_size = st_before.st_size
+                if file_size < 32 or src.read(5) != b'%PDF-':
+                    return {'compacted': False, 'reason': 'invalid_pdf'}
+
+                last_xref, _ = _find_last_startxref(src, file_size)
+                if last_xref is None:
+                    return {'compacted': False, 'reason': 'no_startxref'}
+
+                # Fast 2-hop probe: exit immediately unless at least TWO stacked
+                # `%ReaderProIncRev` revisions exist at the tail.
+                top_sec = _parse_xref_at(src, last_xref, file_size)
+                inc1 = _detect_inc_rev_marker(src, top_sec, file_size, last_xref)
+                if inc1 is None:
+                    return {'compacted': False, 'collapsed': 0}
+                prev_eof, prev_xref = inc1
+                prev_sec = _parse_xref_at(src, prev_xref, prev_eof)
+                inc2 = _detect_inc_rev_marker(src, prev_sec, prev_eof, prev_xref)
+                if inc2 is None:
+                    return {'compacted': False, 'collapsed': 1}
+
+                resolved = _resolve_base_before_inc_revs(src, last_xref, file_size)
+                if resolved is None:
+                    return {'compacted': False, 'reason': 'unparsed_chain'}
+                base_eof, base_xref, base_sec, top_sec, collapsed = resolved
+                if collapsed < 2:
+                    return {'compacted': False, 'collapsed': collapsed}
+                if re.search(rb'/Encrypt\b', base_sec['dict']):
+                    return {'compacted': False, 'reason': 'encrypted'}
+
+                top_info_m = re.search(rb'/Info\s+(\d+)\s+(\d+)\s+R\b', top_sec['dict'])
+                if not top_info_m:
+                    return {'compacted': False, 'reason': 'missing_top_info'}
+                top_info_bytes = _read_indirect_dict_object(
+                    src, last_xref, file_size, int(top_info_m.group(1))
+                )
+                if top_info_bytes is None:
+                    return {'compacted': False, 'reason': 'unreadable_top_info'}
+
+                id_clause = (
+                    _extract_trailer_clause(base_sec['dict'], b'ID')
+                    or _extract_trailer_clause(top_sec['dict'], b'ID')
+                )
+                tail_payload = _build_inc_rev_tail(
+                    src, base_eof, base_xref, base_sec, top_info_bytes.strip(), id_clause
+                )
+                if tail_payload is None:
+                    return {'compacted': False, 'reason': 'build_tail_failed'}
+
+                old_fp = _lookup_cached_fingerprint(norm_path, st_before.st_size, st_before.st_mtime_ns)
+                if not old_fp:
+                    fp_cand = _extract_hex_str(top_info_bytes, b'ReaderProFp')
+                    if re.fullmatch(r'[0-9a-f]{32}', fp_cand):
+                        old_fp = fp_cand
+
+            _atomic_rewrite_with_tail(target_path, base_eof, tail_payload)
+            st_after = os.stat(target_path)
+            if old_fp:
+                remember_local_fingerprint(target_path, old_fp)
+            return {
+                'compacted': True,
+                'collapsed': collapsed,
+                'oldBytes': file_size,
+                'newBytes': st_after.st_size,
+                'etag': f'"{st_after.st_mtime_ns:x}-{st_after.st_size:x}"',
+            }
+        except OSError as exc:
+            return {'compacted': False, 'reason': 'io_error', 'error': str(exc)}
+
+
+def save_pdf_meta_incremental(target_path, annotations_str, page_grids_str='{}', fingerprint=''):
+    """Atomically update ReaderProAnnos/ReaderProGrids/ReaderProFp via incremental PDF revision.
+
+    Locates previous `%ReaderProIncRev` block(s) directly via XRef `/Info` offsets
+    (no 64 KiB tail window limit) and collapses any stacked chain back to the true
+    base PDF, so repeated saves never bloat file size regardless of annotation size.
+    Returns `{'ok': True, ...}` on success, or `{'ok': False, 'fallback': True}` if unsupported.
+    """
+    target_path = os.path.abspath(os.path.normpath(target_path))
+    if not os.path.isfile(target_path):
+        return {'ok': False, 'fallback': True, 'reason': 'missing_file'}
+
+    norm_path = os.path.normcase(target_path)
+    lock = _get_file_op_lock(norm_path)
+    with lock:
+        with open(target_path, 'rb') as src:
+            file_size = os.fstat(src.fileno()).st_size
+            if file_size < 32 or src.read(5) != b'%PDF-':
+                return {'ok': False, 'fallback': True, 'reason': 'invalid_pdf'}
+
+            last_xref, _ = _find_last_startxref(src, file_size)
+            if last_xref is None:
+                return {'ok': False, 'fallback': True, 'reason': 'no_startxref'}
+
+            resolved = _resolve_base_before_inc_revs(src, last_xref, file_size)
+            if resolved is None:
+                return {'ok': False, 'fallback': True, 'reason': 'unparsed_xref'}
+            base_eof, base_xref, base_sec, top_sec, collapsed = resolved
+
+            base_dict = base_sec['dict']
+            if re.search(rb'/Encrypt\b', base_dict):
+                return {'ok': False, 'fallback': True, 'reason': 'encrypted'}
+
+            size_m = re.search(rb'/Size\s+(\d+)\b', base_dict)
+            root_clause = _extract_trailer_clause(base_dict, b'Root')
+            if not size_m or not root_clause:
+                return {'ok': False, 'fallback': True, 'reason': 'missing_root_or_size'}
+            if int(size_m.group(1)) <= 0:
+                return {'ok': False, 'fallback': True, 'reason': 'invalid_size'}
+
+            # Preserve existing /Info entries (Title, Author, CreationDate, etc.)
+            preserved_info = b''
+            info_m = re.search(rb'/Info\s+(\d+)\s+(\d+)\s+R\b', base_dict)
+            if info_m:
+                old_info_bytes = _read_indirect_dict_object(src, base_xref, base_eof, int(info_m.group(1)))
+                if old_info_bytes is None:
+                    return {'ok': False, 'fallback': True, 'reason': 'unreadable_info'}
+                preserved_info = _strip_reader_pro_keys(old_info_bytes)
+
+            id_clause = (
+                _extract_trailer_clause(base_dict, b'ID')
+                or _extract_trailer_clause(top_sec['dict'], b'ID')
+            )
+            clean_fp = fingerprint.strip().lower() if isinstance(fingerprint, str) else ''
+            has_valid_fp = bool(re.fullmatch(r'[0-9a-f]{32}', clean_fp))
+            if not id_clause and has_valid_fp:
+                fp_hex_b = clean_fp.encode('ascii')
+                id_clause = b'/ID [<' + fp_hex_b + b'> <' + fp_hex_b + b'>]'
+
+            annos_hex = (annotations_str or '{}').encode('utf-8').hex().encode('ascii')
+            info_parts = []
+            if preserved_info:
+                info_parts.append(preserved_info)
+            info_parts.append(b'/ReaderProAnnos <' + annos_hex + b'>')
+            if page_grids_str and page_grids_str != '{}':
+                grids_hex = page_grids_str.encode('utf-8').hex().encode('ascii')
+                info_parts.append(b'/ReaderProGrids <' + grids_hex + b'>')
+            if has_valid_fp:
+                info_parts.append(b'/ReaderProFp <' + clean_fp.encode('ascii') + b'>')
+
+            tail_payload = _build_inc_rev_tail(
+                src, base_eof, base_xref, base_sec, b'\n'.join(info_parts), id_clause
+            )
+            if tail_payload is None:
+                return {'ok': False, 'fallback': True, 'reason': 'build_tail_failed'}
+
+        _atomic_rewrite_with_tail(target_path, base_eof, tail_payload)
+        st_after = os.stat(target_path)
+        if has_valid_fp:
+            remember_local_fingerprint(target_path, clean_fp)
+        return {
+            'ok': True,
+            'path': target_path,
+            'bytes': st_after.st_size,
+            'etag': f'"{st_after.st_mtime_ns:x}-{st_after.st_size:x}"',
+            'incremental': True,
+            'collapsed': collapsed,
+        }

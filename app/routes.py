@@ -78,11 +78,13 @@ def handle_ai_config(handler):
             fid: document['features'][fid]['model']
             for fid in ('formula_image', 'formula_handwriting', 'formula_whiteboard', 'formula_alt')
         }
+        body = json.dumps(public).encode('utf-8')
         handler.send_response(200)
         handler.send_header('Content-Type', 'application/json; charset=utf-8')
+        handler.send_header('Content-Length', str(len(body)))
         handler.send_header('Cache-Control', 'no-store')
         handler.end_headers()
-        handler.wfile.write(json.dumps(public).encode('utf-8'))
+        handler.wfile.write(body)
     except api_settings.ConfigError as exc:
         handler._json_response(503, {'ok': False, 'error': str(exc)})
 
@@ -100,6 +102,18 @@ def handle_read_file(handler, head=False):
     if not os.path.isfile(file_path):
         handler._json_response(404, {'ok': False, 'error': f'未找到文件: {file_path}'})
         return
+    if head:
+        # Transparently self-heal any PDF previously bloated by >=2 stacked %ReaderProIncRev
+        # revisions BEFORE reporting Content-Length / ETag to PDF.js Range streaming.
+        try:
+            compact_info = pdf_meta_service.compact_stacked_inc_revs_if_needed(file_path)
+            if compact_info.get('compacted'):
+                print(
+                    f"[自动整理] 合并 {compact_info['collapsed']} 层冗余增量批注: {file_path} "
+                    f"({compact_info['oldBytes'] / 1048576:.2f} MB → {compact_info['newBytes'] / 1048576:.2f} MB)"
+                )
+        except Exception as compact_err:
+            print(f"[自动整理] 跳过整理 ({file_path}): {compact_err}")
     try:
         source = open(file_path, 'rb')
     except OSError as e:
@@ -173,8 +187,9 @@ def handle_read_file(handler, head=False):
                 handler.wfile.write(chunk)
                 remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+            handler.close_connection = True
         except Exception as e:
+            handler.close_connection = True
             print("读取文件流异常:", e)
 
 
@@ -241,8 +256,22 @@ def handle_save_pdf_meta(handler):
             target_path, annotations_str, page_grids_str, fingerprint
         )
         if result.get('ok'):
-            print(f"[本地保存] 增量元数据原位保存成功: {target_path}")
-            handler._json_response(200, {'ok': True, 'incremental': True, 'path': target_path})
+            collapsed = int(result.get('collapsed') or 0)
+            if collapsed > 1:
+                print(
+                    f"[本地保存] 增量元数据原位保存并合并 {collapsed} 层冗余修订成功: {target_path} "
+                    f"({result.get('bytes', 0)} bytes)"
+                )
+            else:
+                print(f"[本地保存] 增量元数据原位保存成功: {target_path}")
+            handler._json_response(200, {
+                'ok': True,
+                'incremental': True,
+                'path': target_path,
+                'bytes': result.get('bytes', 0),
+                'etag': result.get('etag', ''),
+                'collapsed': collapsed,
+            })
         elif result.get('fallback'):
             handler._json_response(200, {'ok': False, 'fallback': True, 'reason': result.get('reason', '')})
         else:
@@ -282,10 +311,12 @@ def handle_shutdown(handler):
 
 
 def handle_chrome_devtools(handler):
+    body = b'{}'
     handler.send_response(200)
     handler.send_header('Content-Type', 'application/json')
+    handler.send_header('Content-Length', str(len(body)))
     handler.end_headers()
-    handler.wfile.write(b'{}')
+    handler.wfile.write(body)
 
 
 def handle_cloud_anno_get(handler):
@@ -378,23 +409,29 @@ def handle_render_tikz(handler):
     tex_code = post_data.decode('utf-8', errors='replace')
 
     if not tex_code.strip():
+        body = '空的渲染请求'.encode('utf-8')
         handler.send_response(400)
         handler.send_header('Content-type', 'text/plain; charset=utf-8')
+        handler.send_header('Content-Length', str(len(body)))
         handler.end_headers()
-        handler.wfile.write('空的渲染请求'.encode('utf-8'))
+        handler.wfile.write(body)
         return
 
     svg_base64, error = handler.render_tikz_cached(tex_code)
     if svg_base64:
+        body = svg_base64.encode('utf-8')
         handler.send_response(200)
         handler.send_header('Content-type', 'text/plain')
+        handler.send_header('Content-Length', str(len(body)))
         handler.end_headers()
-        handler.wfile.write(svg_base64.encode('utf-8'))
+        handler.wfile.write(body)
     else:
+        body = (error or 'LaTeX 编译失败').encode('utf-8')
         handler.send_response(500)
         handler.send_header('Content-type', 'text/plain; charset=utf-8')
+        handler.send_header('Content-Length', str(len(body)))
         handler.end_headers()
-        handler.wfile.write((error or 'LaTeX 编译失败').encode('utf-8'))
+        handler.wfile.write(body)
 
 
 def handle_translate(handler):
@@ -763,8 +800,22 @@ def handle_save_file(handler):
             if os.path.exists(temp_target):
                 os.unlink(temp_target)
 
-        print(f"[本地保存] 原位覆盖保存成功: {target_path} ({content_length} bytes)")
-        handler._json_response(200, {'ok': True, 'message': '已成功原位保存', 'path': target_path})
+        saved_etag = ''
+        saved_bytes = content_length
+        try:
+            st_saved = os.stat(target_path)
+            saved_bytes = st_saved.st_size
+            saved_etag = f'"{st_saved.st_mtime_ns:x}-{st_saved.st_size:x}"'
+        except OSError:
+            pass
+        print(f"[本地保存] 原位覆盖保存成功: {target_path} ({saved_bytes} bytes)")
+        handler._json_response(200, {
+            'ok': True,
+            'message': '已成功原位保存',
+            'path': target_path,
+            'bytes': saved_bytes,
+            'etag': saved_etag,
+        })
     except Exception as e:
         print(f"[本地保存] 保存异常: {e}")
         handler._json_response(500, {'ok': False, 'error': str(e)})
@@ -847,5 +898,6 @@ def dispatch_post(handler):
         return True
 
     handler.send_response(404)
+    handler.send_header('Content-Length', '0')
     handler.end_headers()
     return True

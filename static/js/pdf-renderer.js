@@ -53,6 +53,23 @@ function releaseHotPdfPage(pageNum) {
         cleanupPdfPageSafely(entry.doc, pageNum, entry.page);
     }
 }
+function detachPdfDocResources(doc) {
+    if (!doc) return;
+    for (const [pageNum, entry] of [...hotPdfPages.entries()]) {
+        if (entry?.doc === doc) {
+            hotPdfPages.delete(pageNum);
+            if (typeof cleanupPdfPageSafely === 'function') {
+                cleanupPdfPageSafely(entry.doc, pageNum, entry.page);
+            }
+        }
+    }
+    for (const [pageNum, job] of [...pageRenderJobs.entries()]) {
+        if (job?.doc === doc) {
+            cancelPageRendering(pageNum);
+        }
+    }
+}
+window.detachPdfDocResources = detachPdfDocResources;
 window.releaseHotPdfPage = releaseHotPdfPage;
 
 function markZoomSelectionLayers() {

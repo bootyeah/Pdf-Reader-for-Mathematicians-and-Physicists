@@ -94,8 +94,14 @@ function extractBalancedDictLatin1(str, fromPos = 0) {
             continue;
         }
         if (c === 0x28) { inLit = 1; pos++; continue; }
-        if (c === 0x3c && pos + 1 < n && str.charCodeAt(pos + 1) === 0x3c) {
-            depth++; pos += 2; continue;
+        if (c === 0x3c) {
+            if (pos + 1 < n && str.charCodeAt(pos + 1) === 0x3c) {
+                depth++; pos += 2; continue;
+            }
+            const gt = str.indexOf('>', pos + 1);
+            if (gt < 0) return null;
+            pos = gt + 1;
+            continue;
         }
         if (c === 0x3e && pos + 1 < n && str.charCodeAt(pos + 1) === 0x3e) {
             depth--; pos += 2;
@@ -117,10 +123,157 @@ function bytesToLatin1(u8) {
     return parts.join('');
 }
 
+async function inflateBytes(rawU8) {
+    if (typeof DecompressionStream !== 'function') return null;
+    for (const fmt of ['deflate', 'deflate-raw']) {
+        try {
+            const ds = new DecompressionStream(fmt);
+            const writer = ds.writable.getWriter();
+            const writeDone = writer.write(rawU8).then(() => writer.close()).catch(() => {});
+            const chunks = [];
+            const reader = ds.readable.getReader();
+            let total = 0;
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                chunks.push(value);
+                total += value.byteLength;
+            }
+            await writeDone;
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+            return out;
+        } catch (_) {}
+    }
+    return null;
+}
+
+function decodePngPredictorJS(raw, columns, predictor) {
+    if (predictor < 10 || columns <= 0) return raw;
+    const rowLen = columns + 1;
+    if (raw.length % rowLen !== 0) return raw;
+    const rows = raw.length / rowLen;
+    const out = new Uint8Array(rows * columns);
+    let prev = new Uint8Array(columns);
+    for (let r = 0; r < rows; r++) {
+        const base = r * rowLen;
+        const filt = raw[base];
+        const row = raw.slice(base + 1, base + rowLen);
+        if (filt === 1) {
+            for (let i = 1; i < columns; i++) row[i] = (row[i] + row[i - 1]) & 0xff;
+        } else if (filt === 2) {
+            for (let i = 0; i < columns; i++) row[i] = (row[i] + prev[i]) & 0xff;
+        } else if (filt === 3) {
+            for (let i = 0; i < columns; i++) {
+                const left = i > 0 ? row[i - 1] : 0;
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xff;
+            }
+        } else if (filt === 4) {
+            for (let i = 0; i < columns; i++) {
+                const a = i > 0 ? row[i - 1] : 0;
+                const b = prev[i];
+                const c = i > 0 ? prev[i - 1] : 0;
+                const p = a + b - c;
+                const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+                const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+                row[i] = (row[i] + pr) & 0xff;
+            }
+        }
+        out.set(row, r * columns);
+        prev = row;
+    }
+    return out;
+}
+
+function readBigEndianInt(u8, off, len) {
+    let val = 0;
+    for (let i = 0; i < len; i++) val = val * 256 + u8[off + i];
+    return val;
+}
+
+async function resolveInfoOffsetFromXRefStream(blob, xrefOffset, size) {
+    const firstLen = Math.min(262144, size - xrefOffset);
+    let xrefU8 = new Uint8Array(await blob.slice(xrefOffset, xrefOffset + firstLen).arrayBuffer());
+    let xrefStr = bytesToLatin1(xrefU8);
+    if (!/^\s*\d+\s+\d+\s+obj\b/.test(xrefStr)) return null;
+    const dict = extractBalancedDictLatin1(xrefStr, 0);
+    if (!dict || !/\/Type\s*\/XRef\b/.test(dict.inner)) return null;
+    if (/\/Encrypt\b/.test(dict.inner)) return null;
+    const infoRefMatch = /\/Info\s+(\d+)\s+(\d+)\s+R\b/.exec(dict.inner);
+    if (!infoRefMatch) {
+        if (/\/Prev\b/.test(dict.inner)) return null;
+        return { noInfo: true };
+    }
+    const targetObjNum = Number(infoRefMatch[1]);
+    const lenMatch = /\/Length\s+(\d+)(?!\s+\d+\s+R)\b/.exec(dict.inner);
+    if (lenMatch) {
+        const needed = dict.end + Number(lenMatch[1]) + 64;
+        if (needed > xrefU8.length && needed <= 8 * 1024 * 1024) {
+            xrefU8 = new Uint8Array(await blob.slice(xrefOffset, Math.min(size, xrefOffset + needed)).arrayBuffer());
+            xrefStr = bytesToLatin1(xrefU8);
+        }
+    }
+    const stmHead = /^\s*stream(?:\r\n|\n)/.exec(xrefStr.slice(dict.end));
+    if (!stmHead) return null;
+    const streamStart = dict.end + stmHead[0].length;
+    let rawStream;
+    if (lenMatch) {
+        rawStream = xrefU8.subarray(streamStart, streamStart + Number(lenMatch[1]));
+    } else {
+        const endIdx = xrefStr.indexOf('endstream', streamStart);
+        if (endIdx < 0) return null;
+        let end = endIdx;
+        if (end >= 2 && xrefU8[end - 2] === 13 && xrefU8[end - 1] === 10) end -= 2;
+        else if (end >= 1 && (xrefU8[end - 1] === 10 || xrefU8[end - 1] === 13)) end -= 1;
+        rawStream = xrefU8.subarray(streamStart, end);
+    }
+    let decoded = rawStream;
+    const filtM = /\/Filter\s*(?:\[\s*)?\/([A-Za-z0-9_]+)/.exec(dict.inner);
+    if (filtM) {
+        if (filtM[1] !== 'FlateDecode') return null;
+        decoded = await inflateBytes(rawStream);
+        if (!decoded) return null;
+        const predM = /\/Predictor\s+(\d+)/.exec(dict.inner);
+        if (predM) {
+            const colsM = /\/Columns\s+(\d+)/.exec(dict.inner);
+            decoded = decodePngPredictorJS(decoded, colsM ? Number(colsM[1]) : 1, Number(predM[1]));
+        }
+    }
+    const wM = /\/W\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s*\]/.exec(dict.inner);
+    if (!wM) return null;
+    const w0 = Number(wM[1]), w1 = Number(wM[2]), w2 = Number(wM[3]);
+    const stride = w0 + w1 + w2;
+    if (!(stride > 0)) return null;
+    const sizeM = /\/Size\s+(\d+)/.exec(dict.inner);
+    const totalSize = sizeM ? Number(sizeM[1]) : 0;
+    const idxM = /\/Index\s*\[([^\]]+)\]/.exec(dict.inner);
+    const subsections = [];
+    if (idxM) {
+        const nums = idxM[1].trim().split(/\s+/).map(Number).filter(Number.isFinite);
+        for (let i = 0; i + 1 < nums.length; i += 2) subsections.push([nums[i], nums[i + 1]]);
+    } else {
+        subsections.push([0, totalSize]);
+    }
+    let pos = 0;
+    for (const [startObj, count] of subsections) {
+        for (let k = 0; k < count; k++) {
+            if (pos + stride > decoded.length) break;
+            const t = w0 > 0 ? readBigEndianInt(decoded, pos, w0) : 1;
+            const f1 = w1 > 0 ? readBigEndianInt(decoded, pos + w0, w1) : 0;
+            pos += stride;
+            if (startObj + k === targetObjNum) {
+                return t === 1 && f1 > 0 && f1 < size ? { infoOffset: f1 } : null;
+            }
+        }
+    }
+    return null;
+}
+
 async function tryFastReadFromBlobTail(blob) {
     if (!blob || typeof blob.slice !== 'function' || blob.size < 32) return null;
     const size = blob.size;
-    const tailLen = Math.min(size, 131072);
+    const tailLen = Math.min(size, 65536);
     const tailBuf = await blob.slice(size - tailLen, size).arrayBuffer();
     const tailStr = bytesToLatin1(new Uint8Array(tailBuf));
 
@@ -131,67 +284,61 @@ async function tryFastReadFromBlobTail(blob) {
     }
     if (!(lastStartXref >= 0 && lastStartXref < size)) return null;
 
-    // Fast scan when the latest revision is an uncompressed incremental update (%ReaderProIncRev)
-    // or classic ASCII xref table with an uncompressed /Info dictionary.
-    const incRe = /%ReaderProIncRev\s+(\d+)\s+(\d+)\r?\n/g;
-    let incMatch, lastIncPos = -1;
-    while ((incMatch = incRe.exec(tailStr)) !== null) {
-        lastIncPos = (size - tailLen) + incMatch.index;
-    }
-    if (lastIncPos >= 0 && lastIncPos < size) {
-        const revBuf = await blob.slice(lastIncPos, size).arrayBuffer();
-        const revStr = bytesToLatin1(new Uint8Array(revBuf));
-        const objMatch = /\d+\s+0\s+obj\b/.exec(revStr);
-        if (objMatch) {
-            const d = extractBalancedDictLatin1(revStr, objMatch.index);
-            if (d) {
-                return parseInfoDictLatin1(d.inner);
-            }
-        }
-    }
-
-    // Classic ASCII xref + trailer fast path (unencrypted)
+    let infoOffset = -1;
     const xrefSliceLen = Math.min(262144, size - lastStartXref);
     const xrefStr = bytesToLatin1(new Uint8Array(await blob.slice(lastStartXref, lastStartXref + xrefSliceLen).arrayBuffer()));
-    if (!/^\s*xref\b/.test(xrefStr)) return null;
-    const trIdx = xrefStr.indexOf('trailer');
-    if (trIdx < 0) return null;
-    const trDict = extractBalancedDictLatin1(xrefStr, trIdx + 7);
-    if (!trDict || /\/Encrypt\b/.test(trDict.inner)) return null;
-    if (/\/Prev\b/.test(trDict.inner) && !/\/Info\s+\d+\s+\d+\s+R\b/.test(trDict.inner)) return null;
 
-    const infoRefMatch = /\/Info\s+(\d+)\s+(\d+)\s+R\b/.exec(trDict.inner);
-    if (!infoRefMatch) {
-        // Unencrypted single-table PDF with no /Info dictionary -> guaranteed empty embedded metadata
-        return { tailParsed: true, fingerprint: '', annotations: {}, pageGrids: {} };
-    }
-    const targetObjNum = Number(infoRefMatch[1]);
-    const lines = xrefStr.slice(0, trIdx).split(/\r?\n/);
-    let infoOffset = -1;
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
-        const sub = /^(\d+)\s+(\d+)$/.exec(line);
-        if (!sub) continue;
-        const startObj = Number(sub[1]);
-        const count = Number(sub[2]);
-        for (let k = 0; k < count && i + 1 < lines.length; k++) {
-            const row = lines[++i].trim();
-            if (startObj + k === targetObjNum) {
-                const rm = /^(\d{10})\s+\d{5}\s+n$/.exec(row);
-                if (rm) infoOffset = Number(rm[1]);
+    if (/^\s*xref\b/.test(xrefStr)) {
+        // Classic ASCII xref + trailer fast path (unencrypted)
+        const trIdx = xrefStr.indexOf('trailer');
+        if (trIdx < 0) return null;
+        const trDict = extractBalancedDictLatin1(xrefStr, trIdx + 7);
+        if (!trDict || /\/Encrypt\b/.test(trDict.inner)) return null;
+        if (/\/Prev\b/.test(trDict.inner) && !/\/Info\s+\d+\s+\d+\s+R\b/.test(trDict.inner)) return null;
+
+        const infoRefMatch = /\/Info\s+(\d+)\s+(\d+)\s+R\b/.exec(trDict.inner);
+        if (!infoRefMatch) {
+            return { tailParsed: true, fingerprint: '', annotations: {}, pageGrids: {} };
+        }
+        const targetObjNum = Number(infoRefMatch[1]);
+        const lines = xrefStr.slice(0, trIdx).split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim();
+            const sub = /^(\d+)\s+(\d+)$/.exec(line);
+            if (!sub) continue;
+            const startObj = Number(sub[1]);
+            const count = Number(sub[2]);
+            for (let k = 0; k < count && i + 1 < lines.length; k++) {
+                const row = lines[++i].trim();
+                if (startObj + k === targetObjNum) {
+                    const rm = /^(\d{10})\s+\d{5}\s+n$/.exec(row);
+                    if (rm) infoOffset = Number(rm[1]);
+                }
             }
         }
+    } else {
+        // PDF 1.5+ /Type /XRef stream fast path — handles any /ReaderProAnnos size without tail window limits
+        const stmRes = await resolveInfoOffsetFromXRefStream(blob, lastStartXref, size);
+        if (!stmRes) return null;
+        if (stmRes.noInfo) {
+            return { tailParsed: true, fingerprint: '', annotations: {}, pageGrids: {} };
+        }
+        infoOffset = stmRes.infoOffset;
     }
+
     if (!(infoOffset > 0 && infoOffset < size)) return null;
     let readLen = Math.min(262144, size - infoOffset);
     let infoStr = bytesToLatin1(new Uint8Array(await blob.slice(infoOffset, infoOffset + readLen).arrayBuffer()));
     let infoDict = extractBalancedDictLatin1(infoStr, 0);
-    while (!infoDict && infoOffset + readLen < size && readLen < 16 * 1024 * 1024) {
-        const nextChunk = Math.min(1048576, size - (infoOffset + readLen));
+    let step = 1048576;
+    const maxBytes = 64 * 1024 * 1024;
+    while (!infoDict && infoOffset + readLen < size && readLen < maxBytes) {
+        const nextChunk = Math.min(step, size - (infoOffset + readLen), maxBytes - readLen);
         const more = bytesToLatin1(new Uint8Array(await blob.slice(infoOffset + readLen, infoOffset + readLen + nextChunk).arrayBuffer()));
         readLen += nextChunk;
         infoStr += more;
         infoDict = extractBalancedDictLatin1(infoStr, 0);
+        step = Math.min(step * 2, 8 * 1024 * 1024);
     }
     if (!infoDict) return null;
     return parseInfoDictLatin1(infoDict.inner);

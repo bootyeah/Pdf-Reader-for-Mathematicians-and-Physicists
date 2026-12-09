@@ -2,8 +2,10 @@
 persistent singleton annotation-worker, incremental /Info save, and decoupled Space save.
 """
 import functools
+import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -207,6 +209,180 @@ class PdfOpenFingerprintSaveTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), before_bytes)
             self.assertEqual(list(self.temp_root.glob('.reader-save-*')), [])
 
+    def test_large_annotation_incremental_saves_never_bloat_and_auto_compact_legacy_chains(self):
+        # 1. Verify C-accelerated _extract_balanced_dict edge cases (hex touching `>>`, escaped newline)
+        inner, _, _ = pdf_meta_service._extract_balanced_dict(b'<< /A <7b7d>>>')
+        self.assertEqual(inner, b' /A <7b7d>')
+        inner2, _, _ = pdf_meta_service._extract_balanced_dict(b'<< /Title (a \\)\n\\\n (b)) /X 1 >>')
+        self.assertEqual(inner2, b' /Title (a \\)\n\\\n (b)) /X 1 ')
+
+        node_bin, _, _ = _locate_node_and_playwright()
+        if not node_bin:
+            self.skipTest('Node runtime not available')
+
+        pdf_stm = self.temp_root / 'large-stm.pdf'
+        pdf_tbl = self.temp_root / 'large-tbl.pdf'
+        gen_script = r"""
+        const fs = require('node:fs');
+        const { PDFDocument, StandardFonts } = require('./static/lib/pdf-lib.min.js');
+        (async () => {
+            for (const [target, useObjStm] of [[process.argv[1], true], [process.argv[2], false]]) {
+                const doc = await PDFDocument.create();
+                doc.setTitle('Classical Field Theory');
+                const font = await doc.embedFont(StandardFonts.Helvetica);
+                for (let i = 0; i < 4; i++) {
+                    doc.addPage([595, 842]).drawText('Page ' + (i + 1), { x: 50, y: 740, font, size: 16 });
+                }
+                fs.writeFileSync(target, Buffer.from(await doc.save({ useObjectStreams: useObjStm })));
+            }
+        })();
+        """
+        subprocess.run([str(node_bin), '-e', gen_script, str(pdf_stm), str(pdf_tbl)], cwd=str(ROOT), check=True)
+
+        fp = '0123456789abcdef0123456789abcdef'
+        # > 60 KB UTF-8 JSON -> > 120 KiB hex (well past the old 64 KiB tail window!)
+        big_padding = 'Lagrangian density L(phi, d_mu phi) ' * 1800
+
+        for target in (pdf_stm, pdf_tbl):
+            sizes = []
+            for idx in range(5):
+                ann = json.dumps({
+                    '1': [{'id': f'big-{idx}', 'type': 'note', 'text': f'rev-{idx}:' + big_padding}]
+                }, ensure_ascii=False)
+                body = json.dumps({
+                    'path': str(target),
+                    'fingerprint': fp,
+                    'annotations': ann,
+                    'pageGrids': '{}',
+                }).encode('utf-8')
+                st, _, raw = self._request(
+                    '/api/save-pdf-meta',
+                    method='POST',
+                    data=body,
+                    headers={'Content-Type': 'application/json'},
+                )
+                self.assertEqual(st, 200)
+                resp = json.loads(raw.decode('utf-8'))
+                self.assertTrue(resp['ok'] and resp.get('incremental'))
+                self.assertEqual(resp['bytes'], target.stat().st_size)
+                self.assertTrue(resp.get('etag'))
+                sizes.append(target.stat().st_size)
+
+            # All 5 saves with >120 KiB hex payloads MUST stay identical in size (zero bloat)
+            self.assertEqual(len(set(sizes)), 1, f'File bloated across saves: {sizes}')
+            raw_pdf = target.read_bytes()
+            self.assertEqual(len(re.findall(rb'%ReaderProIncRev\s+\d+\s+\d+', raw_pdf)), 1)
+            self.assertEqual(len(re.findall(rb'%%EOF', raw_pdf)), 2)
+
+            # Simulate a legacy bloated PDF with 4 stacked %ReaderProIncRev revisions
+            for extra in range(3):
+                with open(target, 'rb') as src:
+                    cur_sz = os.fstat(src.fileno()).st_size
+                    cur_xref, _ = pdf_meta_service._find_last_startxref(src, cur_sz)
+                    cur_sec = pdf_meta_service._parse_xref_at(src, cur_xref, cur_sz)
+                    ann_extra = json.dumps({
+                        '1': [{'id': f'stacked-{extra}', 'type': 'note', 'text': f'stack-{extra}:' + big_padding}]
+                    }, ensure_ascii=False).encode('utf-8').hex().encode('ascii')
+                    info_inner = (
+                        b'/Title (Classical Field Theory)\n'
+                        + b'/ReaderProAnnos <' + ann_extra + b'>\n'
+                        + b'/ReaderProFp <' + fp.encode('ascii') + b'>'
+                    )
+                    id_clause = pdf_meta_service._extract_trailer_clause(cur_sec['dict'], b'ID')
+                    tail_payload = pdf_meta_service._build_inc_rev_tail(
+                        src, cur_sz, cur_xref, cur_sec, info_inner, id_clause
+                    )
+                with open(target, 'ab') as dst:
+                    dst.write(tail_payload)
+
+            bloated_size = target.stat().st_size
+            self.assertEqual(len(re.findall(rb'%ReaderProIncRev\s+\d+\s+\d+', target.read_bytes())), 4)
+            self.assertGreater(bloated_size, sizes[0] * 3)
+
+            # HEAD /api/read-file MUST auto-compact all 4 stacked revisions down to 1 before returning Content-Length
+            qpath = '/api/read-file?path=' + urllib.parse.quote(str(target), safe='')
+            hst, hhdrs, hbody = self._request(qpath, method='HEAD')
+            self.assertEqual((hst, hbody), (200, b''))
+            compacted_size = target.stat().st_size
+            self.assertEqual(int(hhdrs['Content-Length']), compacted_size)
+            self.assertLess(compacted_size, bloated_size // 2)
+            self.assertEqual(len(re.findall(rb'%ReaderProIncRev\s+\d+\s+\d+', target.read_bytes())), 1)
+
+            # Latest stacked revision's annotations and metadata MUST be preserved 100% losslessly
+            meta = pdf_meta_service.read_pdf_tail_meta(str(target))
+            self.assertTrue(meta['ok'] and meta['complete'])
+            self.assertEqual(meta['fingerprint'], fp)
+            self.assertEqual(meta['annotations']['1'][0]['id'], 'stacked-2')
+
+            # Third-party non-ReaderPro incremental revision appended after %ReaderProIncRev MUST NOT be stripped
+            with open(target, 'rb') as src:
+                cur_sz = os.fstat(src.fileno()).st_size
+                cur_xref, _ = pdf_meta_service._find_last_startxref(src, cur_sz)
+                cur_sec = pdf_meta_service._parse_xref_at(src, cur_xref, cur_sz)
+                sz_m = re.search(rb'/Size\s+(\d+)\b', cur_sec['dict'])
+                root_cl = pdf_meta_service._extract_trailer_clause(cur_sec['dict'], b'Root')
+                info_m = re.search(rb'/Info\s+(\d+)\s+(\d+)\s+R\b', cur_sec['dict'])
+                ext_obj_num = int(sz_m.group(1))
+                ext_obj_off = cur_sz
+                ext_obj = f'{ext_obj_num} 0 obj\n<< /ThirdPartyTag (keep-me) >>\nendobj\n'.encode('ascii')
+                ext_xref_off = ext_obj_off + len(ext_obj)
+                ext_rev = (
+                    ext_obj
+                    + f'xref\n{ext_obj_num} 1\n{ext_obj_off:010d} 00000 n \n'.encode('ascii')
+                    + b'trailer\n<< '
+                    + f'/Size {ext_obj_num + 1} '.encode('ascii')
+                    + root_cl + b' '
+                    + f'/Info {info_m.group(1).decode()} 0 R /Prev {cur_xref}'.encode('ascii')
+                    + b' >>\n'
+                    + f'startxref\n{ext_xref_off}\n%%EOF\n'.encode('ascii')
+                )
+            with open(target, 'ab') as dst:
+                dst.write(ext_rev)
+            size_with_third_party = target.stat().st_size
+
+            # Compact check must leave third-party revision completely intact
+            cmp_res = pdf_meta_service.compact_stacked_inc_revs_if_needed(str(target))
+            self.assertFalse(cmp_res.get('compacted'))
+            self.assertEqual(target.stat().st_size, size_with_third_party)
+
+            # Subsequent ReaderPro save must preserve the third-party object byte-for-byte
+            res_after_ext = pdf_meta_service.save_pdf_meta_incremental(
+                str(target), json.dumps({'1': [{'id': 'after-ext', 'type': 'note', 'text': 'ok'}]}), '{}', fp
+            )
+            self.assertTrue(res_after_ext['ok'])
+            self.assertIn(b'/ThirdPartyTag (keep-me)', target.read_bytes())
+
+    def test_http11_keep_alive_reuses_connection_for_range_chunks(self):
+        pdf_file = self.temp_root / 'keepalive.pdf'
+        payload = b'%PDF-1.7\n' + bytes((i % 251 for i in range(300_000))) + b'\n%%EOF\n'
+        pdf_file.write_bytes(payload)
+        qpath = '/api/read-file?path=' + urllib.parse.quote(str(pdf_file), safe='')
+
+        conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_port, timeout=10)
+        try:
+            conn.request('HEAD', qpath)
+            r0 = conn.getresponse()
+            r0.read()
+            self.assertEqual(r0.status, 200)
+            self.assertEqual(r0.version, 11)
+            local_port = conn.sock.getsockname()[1]
+
+            for rng, s, e in [
+                ('bytes=0-65535', 0, 65535),
+                ('bytes=65536-131071', 65536, 131071),
+                ('bytes=131072-196607', 131072, 196607),
+            ]:
+                conn.request('GET', qpath, headers={'Range': rng})
+                resp = conn.getresponse()
+                data = resp.read()
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(resp.version, 11)
+                self.assertEqual(data, payload[s:e + 1])
+                self.assertIsNotNone(conn.sock)
+                self.assertEqual(conn.sock.getsockname()[1], local_port, 'Expected HTTP/1.1 keep-alive socket reuse')
+        finally:
+            conn.close()
+
     def test_e2e_range_open_singleton_worker_fast_reopen_and_space_save(self):
         node_bin, pw_dir, edge_bin = _locate_node_and_playwright()
         if not (node_bin and pw_dir and edge_bin):
@@ -389,6 +565,77 @@ const { PDFDocument, StandardFonts, PDFName } = require(path.join(process.env.RO
         assert.equal(reopenA.fp, openStateA.fp, 'Re-opened incremental PDF must keep identical fingerprint');
         assert.deepEqual(reopenA.annoIds, ['space-decoupled-1'], 'Embedded annotations from incremental save must restore cleanly');
         assert.equal(reopenA.annoWorkers, 1, 'Singleton annotation-worker must be reused across all opens and saves');
+
+        // 4. Shrink test on live Range-streamed PDF:
+        //    Save a large (>150 KiB hex) annotation, then delete it and save again so file shrinks sharply,
+        //    then verify the last page (page 95) still renders cleanly without 416 / Bad end offset!
+        await page.evaluate(async () => {
+            performAction(() => {
+                state.annotations[1] = [{
+                    id: 'huge-shrink-test',
+                    type: 'note',
+                    text: 'X'.repeat(90000),
+                }];
+            }, [1]);
+            await performSave();
+        });
+        const grownBytes = fs.statSync(pdfA).size;
+        assert.ok(grownBytes > 250000, 'Expected file to grow with large annotation');
+
+        await page.evaluate(async () => {
+            performAction(() => {
+                state.annotations[1] = [{
+                    id: 'tiny-after-shrink',
+                    type: 'note',
+                    text: 'ok',
+                }];
+            }, [1]);
+            await performSave();
+        });
+        const shrunkBytes = fs.statSync(pdfA).size;
+        assert.ok(shrunkBytes < grownBytes - 150000, 'Expected file to shrink after deleting large annotation');
+
+        // Wait briefly for stream hot-swap then fetch & inspect page 95 via live state.pdfDoc
+        await page.waitForFunction(() => state.pdfDoc?.numPages === 95, { timeout: 5000 });
+        const lastPageText = await page.evaluate(async () => {
+            // Ensure any async refreshActiveLocalPdfStream has settled by testing getPage(95)
+            await new Promise(r => setTimeout(r, 250));
+            const p95 = await state.pdfDoc.getPage(95);
+            const tc = await p95.getTextContent();
+            p95.cleanup?.();
+            return tc.items.map(i => i.str).join(' ');
+        });
+        assert.ok(lastPageText.includes('Course A - Page 95'), 'Page 95 must remain readable after shrinking live streamed PDF');
+
+        // 5. Verify annotation-worker fast Blob tail read works on a PDF 1.5+ /Type /XRef stream PDF
+        //    with >150 KiB /ReaderProAnnos (outside old 128 KiB tail window)
+        const pdfLargeStm = path.join(tempDir, 'large-stm-blob.pdf');
+        const stmDoc = await PDFDocument.create();
+        stmDoc.setTitle('XRef Stream Large Tail');
+        const stmFont = await stmDoc.embedFont(StandardFonts.Helvetica);
+        stmDoc.addPage([595, 842]).drawText('Stream Test', { x: 50, y: 740, font: stmFont, size: 16 });
+        fs.writeFileSync(pdfLargeStm, Buffer.from(await stmDoc.save({ useObjectStreams: true })));
+        const saveStmResp = await page.evaluate(async ({ p }) => {
+            const r = await fetch('/api/save-pdf-meta', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    path: p,
+                    fingerprint: 'abcdef0123456789abcdef0123456789',
+                    annotations: JSON.stringify({ '1': [{ id: 'stm-big-1', type: 'note', text: 'Z'.repeat(90000) }] }),
+                    pageGrids: '{}',
+                }),
+            });
+            return await r.json();
+        }, { p: pdfLargeStm });
+        assert.equal(saveStmResp.ok, true);
+        const blobBytes = Array.from(fs.readFileSync(pdfLargeStm));
+        const workerTailRes = await page.evaluate(async (arr) => {
+            const f = new File([new Uint8Array(arr)], 'large-stm-blob.pdf', { type: 'application/pdf' });
+            return await window.runAnnotationWorkerTask({ action: 'read', file: f, includeIdentity: true }, { kind: 'read' });
+        }, blobBytes);
+        assert.equal(workerTailRes.fingerprint, 'abcdef0123456789abcdef0123456789');
+        assert.equal(workerTailRes.annotations['1'][0].id, 'stm-big-1');
 
         assert.deepEqual(pageErrors, []);
         await context.close();
