@@ -173,14 +173,8 @@ window.cancelPendingSpaceSave = cancelPendingSpaceSave;
 
 function scheduleSpaceSave(delayMs = 450) {
     if (!state.pdfDoc || !state.unsavedChanges) return;
-    // IndexedDB 秒级实时落盘，确保抓手平移期间即便断电/刷新也绝不丢失改动
-    if (state.currentPhysicalPage > 0) {
-        state.annotations.settings ||= {};
-        state.annotations.settings.lastPage = state.currentPhysicalPage;
-    }
-    saveAnnotationsToStorage();
-    if (state.pageGridsDirty && typeof savePageGridsToStorage === 'function') savePageGridsToStorage();
-
+    // 编辑动作已写入 IndexedDB。这里只登记一次保存意图，页码、批注和分格
+    // 统一由 performSave 在交互结束后快照，避免空格首帧再复制整本批注。
     cancelPendingSpaceSave();
     const expectedToken = state.loadToken;
     _spaceSaveLoadToken = expectedToken;
@@ -691,45 +685,84 @@ els.pagesContainer?.addEventListener('click', (e) => {
 });
 
 
-// 1. 切换按钮状态 (仅作为左键拖拽的开关)
-els.handToolBtn.addEventListener('click', () => {
-    state.isHandToolActive = !state.isHandToolActive;
-    if (state.isHandToolActive) {
-        els.handToolBtn.classList.add('text-blue-600', 'bg-blue-50');
-        els.handToolBtn.classList.remove('text-gray-600');
-        els.container.style.cursor = 'grab';
-        // 如果开启了抓手，把当前的标注工具强行切回 cursor
-        if(state.currentTool !== 'cursor') {
-            state.currentTool = 'cursor';
-            updateToolButtons();
-        }
-    } else {
+// 单独接收抓手命中，避免每次收放手都改动所有页面和文字节点的样式。
+// 放在阅读器内部以保留其滚轮事件，固定在可滚动客户区内，不覆盖原生滚动条。
+const handSurface = document.createElement('div');
+handSurface.id = 'pdf-hand-surface';
+handSurface.setAttribute('aria-hidden', 'true');
+els.container.appendChild(handSurface);
+let handPointerId = null;
+
+function positionHandSurface() {
+    const viewer = els.container;
+    const rect = viewer.getBoundingClientRect();
+    Object.assign(handSurface.style, {
+        left: (rect.left + viewer.clientLeft) + 'px',
+        top: (rect.top + viewer.clientTop) + 'px',
+        width: viewer.clientWidth + 'px',
+        height: viewer.clientHeight + 'px'
+    });
+}
+const handSurfaceObserver = new ResizeObserver(positionHandSurface);
+handSurfaceObserver.observe(els.container);
+
+function syncHandSurface() {
+    const active = state.isHandToolActive || state.handDrag.isSpaceDown;
+    handSurface.classList.toggle('active', active);
+    els.container.style.cursor = active ? (state.handDrag.isDragging ? 'grabbing' : 'grab') : '';
+}
+
+function endHandDrag({ releaseSpace = false, resume = true } = {}) {
+    const drag = state.handDrag;
+    const busy = drag.isDragging || drag.isSpaceDown;
+    if (releaseSpace) drag.isSpaceDown = false;
+    drag.isDragging = false;
+    const pointerId = handPointerId;
+    handPointerId = null;
+    if (pointerId !== null && handSurface.hasPointerCapture(pointerId)) {
+        handSurface.releasePointerCapture(pointerId);
+    }
+    syncHandSurface();
+    if (resume && busy && !drag.isSpaceDown) window.resumePdfWorkAfterHandDrag?.();
+}
+
+function resetPdfHandDrag({ disableTool = false, resume = true } = {}) {
+    if (disableTool && state.isHandToolActive) {
+        state.isHandToolActive = false;
         els.handToolBtn.classList.remove('text-blue-600', 'bg-blue-50');
         els.handToolBtn.classList.add('text-gray-600');
-        els.container.style.cursor = '';
-        els.container.classList.remove('pdf-hand-dragging');
-        state.handDrag.isDragging = false; 
-        state.handDrag.isSpaceDown = false;
-        window.resumePdfWorkAfterHandDrag?.();
     }
-});
+    endHandDrag({ releaseSpace: true, resume });
+}
+window.resetPdfHandDrag = resetPdfHandDrag;
 
-const endHandDrag = () => {
-    if (state.handDrag.isDragging) {
-        state.handDrag.isDragging = false;
-        els.container.classList.remove('pdf-hand-dragging');
-        // 判断是保持抓手还是恢复默认
-        els.container.style.cursor = (state.isHandToolActive || state.handDrag.isSpaceDown) ? 'grab' : '';
-        if (!state.handDrag.isSpaceDown) {
-            window.resumePdfWorkAfterHandDrag?.();
-        }
+function switchToHandCursor() {
+    if (state.currentTool === 'cursor') return;
+    if (state.drawingArrow?.isDrawing) cancelActiveDrawing();
+    state.currentTool = 'cursor';
+    updateToolButtons();
+}
+
+els.handToolBtn.addEventListener('click', () => {
+    if (state.isHandToolActive) {
+        resetPdfHandDrag({ disableTool: true });
+        return;
     }
-};
+    state.isHandToolActive = true;
+    syncHandSurface();
+    els.handToolBtn.classList.add('text-blue-600', 'bg-blue-50');
+    els.handToolBtn.classList.remove('text-gray-600');
+    switchToHandCursor();
+});
 
 state.handDrag.isSpaceDown = false;
 window.addEventListener('keydown', (e) => {
     // 当焦点不在输入框时，按空格键触发
     if ((e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') && e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA' && !e.target.isContentEditable) {
+        if (state.handDrag.isSpaceDown) {
+            e.preventDefault();
+            return;
+        }
         // 如果当前交互发生在副阅读器小窗、白板、导图或对话/视频悬浮窗内，不劫持主阅读器状态
         const companionPanel = document.getElementById('companion-pdf-panel');
         if (companionPanel && !companionPanel.hidden) {
@@ -758,94 +791,69 @@ window.addEventListener('keydown', (e) => {
             }
         }
 
-        e.preventDefault(); // 阻止按空格页面向下滚动
-
+        e.preventDefault();
         if (document.activeElement && document.activeElement !== document.body) {
             document.activeElement.blur();
         }
-
-        if (state.currentTool !== 'cursor') {
-            state.currentTool = 'cursor';
-            updateToolButtons(); // 刷新顶部工具栏UI，去掉高亮
-
-            // 【防错补丁】：如果用户正在画直线/箭头画到一半时按了空格，强行中断并清理残留线条
-            if (state.drawingArrow && state.drawingArrow.isDrawing) {
-                state.drawingArrow.isDrawing = false;
-                document.getElementById('temp-drawing-svg')?.remove();
-            }
-        }
-
-        if (!state.handDrag.isSpaceDown) {
-            window.flushPendingWheelZoom?.();
-            state.handDrag.isSpaceDown = true;
-            window.pausePdfWorkForHandDrag?.();
-            els.container.style.cursor = 'grab'; // 变成抓手图标
-
-            // 仅在开启空格保存且有未保存修改时保存（IndexedDB 实时秒存，物理 PDF 写盘防抖解耦）；抓手始终零延迟可用。
-            if (spaceSaveToggle?.getAttribute('aria-pressed') !== 'false' && state.unsavedChanges) {
-                scheduleSpaceSave();
-            }
+        const wasDragging = state.handDrag.isDragging;
+        state.handDrag.isSpaceDown = true;
+        syncHandSurface();
+        switchToHandCursor();
+        if (!wasDragging) window.pausePdfWorkForHandDrag?.();
+        if (spaceSaveToggle?.getAttribute('aria-pressed') !== 'false' && state.unsavedChanges) {
+            scheduleSpaceSave();
         }
     }
 });
 
 window.addEventListener('keyup', (e) => {
-    if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
-        const wasSpaceDown = state.handDrag.isSpaceDown;
-        state.handDrag.isSpaceDown = false;
-        if (!state.isHandToolActive) {
-            els.container.style.cursor = '';
-        }
-        endHandDrag();
-        if (wasSpaceDown) {
-            window.resumePdfWorkAfterHandDrag?.();
-        }
+    if (state.handDrag.isSpaceDown && (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar')) {
+        resetPdfHandDrag();
     }
 });
 
-// 解决因保存弹窗、Alt+Tab 切屏导致松开空格键的 keyup 事件丢失，从而引起抓手死锁的问题
 window.addEventListener('blur', () => {
-    if (state.handDrag.isSpaceDown || state.handDrag.isDragging) {
-        state.handDrag.isSpaceDown = false;
-        if (!state.isHandToolActive) {
-            els.container.style.cursor = '';
-        }
-        endHandDrag();
-        window.resumePdfWorkAfterHandDrag?.();
-    }
+    if (state.handDrag.isSpaceDown || state.handDrag.isDragging) resetPdfHandDrag();
 });
 
-// 鼠标重回主视口时，若未按压鼠标按键，强制结束残留拖拽
-els.container.addEventListener('pointerenter', (e) => {
-    if (!(e.buttons & 1) && !(e.buttons & 4)) {
-        if (state.handDrag.isDragging) {
-            endHandDrag();
-        }
-    }
+// 鼠标移到侧栏、窗口外时仍由同一个抓手接收拖动，失去捕获时及时收尾。
+handSurface.addEventListener('pointerdown', e => {
+    if (e.pointerType !== 'mouse' || (e.button !== 0 && e.button !== 1)) return;
+    if (!e.isTrusted) return;
+    handSurface.setPointerCapture(e.pointerId);
+    handPointerId = e.pointerId;
+});
+for (const type of ['lostpointercapture', 'pointercancel']) {
+    handSurface.addEventListener(type, e => {
+        if (handPointerId !== e.pointerId) return;
+        handPointerId = null;
+        // 部分浏览器会在首个移动事件前释放捕获，仍按键时沿用 window 监听。
+        if (type === 'pointercancel' || !(e.buttons & 5)) endHandDrag();
+    });
+}
+
+els.container.addEventListener('pointerenter', e => {
+    if (state.handDrag.isDragging && !(e.buttons & 5)) endHandDrag();
 });
 
-// 2. 在 Window 级别捕获鼠标左键按下
-window.addEventListener('mousedown', (e) => {
-    // 只响应左键 (e.button === 0) 或者 中键滚轮按下 (e.button === 1)
-    // 只要点亮了抓手图标，或者按住了空格键，就可以抓取！
-    const canGrab = state.isHandToolActive || state.handDrag.isSpaceDown;
+function canGrabViewer(target) {
+    return (state.isHandToolActive || state.handDrag.isSpaceDown) &&
+        target.closest?.('#viewer-container') && !target.closest('#page-hud');
+}
 
-    if (canGrab && (e.button === 0 || e.button === 1)) {
-        if (!e.target.closest('#viewer-container')) return;
-
-        e.preventDefault(); // 防止选中文本
-        e.stopPropagation();
-        window.flushPendingWheelZoom?.();
-        state.handDrag.isDragging = true;
-        window.pausePdfWorkForHandDrag?.();
-        els.container.classList.add('pdf-hand-dragging');
-        state.handDrag.startX = e.clientX;
-        state.handDrag.startY = e.clientY;
-        state.handDrag.scrollLeft = els.container.scrollLeft;
-        state.handDrag.scrollTop = els.container.scrollTop;
-
-        els.container.style.cursor = 'grabbing'; // 变成握拳
-    }
+window.addEventListener('mousedown', e => {
+    if ((e.button !== 0 && e.button !== 1) || !canGrabViewer(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const drag = state.handDrag;
+    if (drag.isDragging) return;
+    drag.startX = e.clientX;
+    drag.startY = e.clientY;
+    drag.scrollLeft = els.container.scrollLeft;
+    drag.scrollTop = els.container.scrollTop;
+    drag.isDragging = true;
+    if (!drag.isSpaceDown) window.pausePdfWorkForHandDrag?.();
+    syncHandSurface();
 }, { capture: true });
 
 // 3. 鼠标移动：更新滚动条
@@ -877,8 +885,7 @@ window.addEventListener('mouseup', (e) => {
 });
 
 window.addEventListener('click', (e) => {
-    const canGrab = state.isHandToolActive || state.handDrag.isSpaceDown;
-    if (canGrab && e.target.closest('#viewer-container')) {
+    if (canGrabViewer(e.target)) {
         e.stopPropagation(); // 绝对拦截，吃掉点击事件
         e.preventDefault();
     }

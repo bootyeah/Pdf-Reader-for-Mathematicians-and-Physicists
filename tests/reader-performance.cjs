@@ -23,6 +23,11 @@ async function fixture(kind, count, marker = 'A') {
     for (let i = 0; i < count; i++) {
         const size = kind === 'mixed' && i % 5 === 0 ? [842, 595] : [595, 842];
         const page = doc.addPage(size);
+        if (kind === 'dense') {
+            const line = 'theorem 3.4   U(x) = x^2 + 1     Hypothesis 12345.  Proof: f(x) * g(x)  (v, w) 2*pi*sin(x) + y^2 + 1 = 3.4.';
+            for (let row = 0; row < 64; row++) page.drawText(line, { x: 32, y: 800 - row * 12, size: 10, font });
+            continue;
+        }
         if (scan) page.drawImage(scan, { x: 0, y: 0, width: size[0], height: size[1] });
         page.drawRectangle({ x: 20, y: size[1] - 70, width: 140, height: 40, color: marker === 'A' ? rgb(.12, .35, .8) : rgb(.8, .2, .12) });
         page.drawText(`Document ${marker}, page ${i + 1}. Algebra and geometry.`, { x: 25, y: size[1] - 95, size: 16, font });

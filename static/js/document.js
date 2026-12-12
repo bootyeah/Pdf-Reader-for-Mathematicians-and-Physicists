@@ -1241,8 +1241,7 @@
             window.PageAutoGrid?.reset?.();
             clearTimeout(state.zoomEndTimer);
             state.isZooming = false;
-            state.handDrag.isDragging = false;
-            els.container?.classList.remove('pdf-hand-dragging', 'pdf-zooming');
+            window.resetPdfHandDrag?.({ resume: false });
             state.drawingArrow.tempSvgLine?.remove();
             state.drawingArrow = { isDrawing: false, pageNum: 0, pageWrapper: null };
             state.draggingText = { isDragging: false, isPressed: false };

@@ -1,8 +1,6 @@
 // PDF 位图调度。保留 1200px 缓冲、150ms 邻页延迟、缩放防抖与原始像素密度。
 const PDF_PRELOAD_MARGIN = 1200;
 const ZOOM_MOUNT_MARGIN = 160;
-const ZOOM_RENDER_DEBOUNCE_MS = 250;
-const ZOOM_OFFSCREEN_EXTRA_DELAY_MS = 180;
 const HOT_PDF_PAGE_LIMIT = 8;
 const renderTimers = new Map();
 const pageRenderJobs = new Map();
@@ -11,8 +9,6 @@ const pageRenderFailures = new Map();
 const annotationPages = new Set();
 const hotPdfPages = new Map();
 let renderGeneration = 0;
-let zoomRenderTimer = null;
-let zoomRenderNotBefore = 0;
 let repaintPumpFrame = 0;
 
 function isHandDragBusy() {
@@ -71,102 +67,6 @@ function detachPdfDocResources(doc) {
 }
 window.detachPdfDocResources = detachPdfDocResources;
 window.releaseHotPdfPage = releaseHotPdfPage;
-
-function markZoomSelectionLayers() {
-    if (!els.container) return;
-    for (const el of els.container.querySelectorAll('.textLayer.has-selection')) {
-        el.classList.remove('has-selection');
-    }
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed) return;
-    const layerOf = node => (node?.nodeType === 1 ? node : node?.parentElement)?.closest?.('.textLayer');
-    const a = layerOf(sel.anchorNode);
-    const b = layerOf(sel.focusNode);
-    if (a) a.classList.add('has-selection');
-    if (b && b !== a) b.classList.add('has-selection');
-}
-let deferredTextRevealFrame = 0;
-let deferredTextRevealGen = 0;
-function cancelDeferredTextReveal() {
-    deferredTextRevealGen++;
-    if (deferredTextRevealFrame) {
-        cancelAnimationFrame(deferredTextRevealFrame);
-        deferredTextRevealFrame = 0;
-    }
-}
-function syncRescaledTextLayer(pageNum, wrapper, scale = state.scale) {
-    const textLayer = wrapper?.querySelector?.(`#text-layer-${pageNum}`);
-    if (!textLayer || !textLayer._pdfScale) return textLayer;
-    const textVersion = typeof getPdfPageTextVersion === 'function' ? getPdfPageTextVersion(pageNum) : 0;
-    const expectedKey = `${state.loadToken}:${pageNum}:${textVersion}`;
-    const dim = state.pageDimensions[pageNum - 1];
-    if (dim && textLayer._precisionKey === expectedKey) {
-        if (textLayer._pdfScale !== scale) {
-            textLayer._pdfScale = scale;
-            setPdfStyle(textLayer, 'transform', '');
-            setPdfStyle(textLayer, 'width', (dim.width * scale) + 'px');
-            setPdfStyle(textLayer, 'height', (dim.height * scale) + 'px');
-            textLayer.style.setProperty('--scale-factor', scale);
-        }
-        return textLayer;
-    }
-    const ratio = scale / textLayer._pdfScale;
-    setPdfStyle(textLayer, 'transform', ratio === 1 ? '' : `scale(${ratio})`);
-    return textLayer;
-}
-function enterPdfZoomVisualState() {
-    if (!els.container) return;
-    cancelDeferredTextReveal();
-    markZoomSelectionLayers();
-    els.container.classList.add('pdf-zooming');
-}
-function exitPdfZoomVisualState(knownMetrics = null) {
-    if (!els.container) return;
-    cancelDeferredTextReveal();
-    if (els.container.classList.contains('pdf-zooming')) {
-        const scrollTop = knownMetrics ? knownMetrics.scrollTop : els.container.scrollTop;
-        const offsetTop = knownMetrics ? knownMetrics.offsetTop : els.pagesContainer.offsetTop;
-        const clientHeight = knownMetrics ? knownMetrics.clientHeight : els.container.clientHeight;
-        const viewTop = scrollTop - offsetTop;
-        const viewBottom = viewTop + clientHeight;
-        const deferredLayers = [];
-        for (const [pageNum, wrapper] of pageWrappers) {
-            const visible = isPageInViewport(pageNum, viewTop, viewBottom);
-            const textLayer = syncRescaledTextLayer(pageNum, wrapper, state.scale);
-            if (!textLayer) continue;
-            if (visible || textLayer.classList.contains('has-selection')) {
-                textLayer.classList.remove('text-layer-deferred');
-            } else {
-                textLayer.classList.add('text-layer-deferred');
-                deferredLayers.push(textLayer);
-            }
-        }
-        els.container.classList.remove('pdf-zooming');
-        if (deferredLayers.length > 0) {
-            const gen = deferredTextRevealGen;
-            const loadToken = state.loadToken;
-            const revealStep = () => {
-                deferredTextRevealFrame = 0;
-                if (gen !== deferredTextRevealGen || state.loadToken !== loadToken || state.isZooming) return;
-                if (isHandDragBusy()) {
-                    deferredTextRevealFrame = requestAnimationFrame(revealStep);
-                    return;
-                }
-                const next = deferredLayers.shift();
-                if (next && next.isConnected) next.classList.remove('text-layer-deferred');
-                if (deferredLayers.length > 0) {
-                    deferredTextRevealFrame = requestAnimationFrame(revealStep);
-                }
-            };
-            deferredTextRevealFrame = requestAnimationFrame(revealStep);
-        }
-    }
-    for (const el of els.container.querySelectorAll('.textLayer.has-selection')) {
-        el.classList.remove('has-selection');
-    }
-}
-window.enterPdfZoomVisualState = enterPdfZoomVisualState;
-window.exitPdfZoomVisualState = exitPdfZoomVisualState;
 
 function isPageInViewport(pageNum, viewTop, viewBottom) {
     const dim = state.pageDimensions[pageNum - 1];
@@ -258,12 +158,10 @@ function releasePage(pageNum, allowCache = true) {
 }
 function resetPdfRendering() { if (typeof hideLinkPreview === 'function') hideLinkPreview(true);
     renderGeneration++;
-    clearTimeout(zoomRenderTimer);
+    window.cancelPendingWheelZoom?.();
     clearTimeout(state.zoomEndTimer);
     if (repaintPumpFrame) { cancelAnimationFrame(repaintPumpFrame); repaintPumpFrame = 0; }
     state.isZooming = false;
-    exitPdfZoomVisualState();
-    zoomRenderNotBefore = 0;
     observer.disconnect();
     observer.takeRecords();
     for (const pageNum of [...renderTimers.keys()]) clearPageTimer(pageNum);
@@ -309,14 +207,11 @@ function pageIntersectsRoot(wrapper, margin = 0) {
         rect.right > root.left - margin && rect.left < root.right + margin;
 }
 function schedulePageRender(pageNum, delay = 150) {
-    if (!state.pdfDoc) return;
-    if (isHandDragBusy()) return;
+    if (!state.pdfDoc || state.isZooming || isHandDragBusy()) return;
     if (state.pagesRendered.has(pageNum) && renderedPageScales.get(pageNum) === state.scale) return;
     const active = pageRenderJobs.get(pageNum);
     if (active && isCurrentRender(active)) return;
-    const due = state.isZooming
-        ? Math.max(zoomRenderNotBefore + delay, performance.now() + delay)
-        : (performance.now() + delay);
+    const due = performance.now() + delay;
     const pending = renderTimers.get(pageNum);
     if (pending && pending.generation === renderGeneration && pending.due <= due) return;
     clearPageTimer(pageNum);
@@ -353,14 +248,8 @@ function refreshPdfRenderWindow(reclaim = false, knownMetrics = null) {
     for (const pageNum of near) {
         const wrapper = ensurePdfPage(pageNum);
         if (!wrapper) continue;
-        const top = pdfPageTop(pageNum);
-        const height = state.pageDimensions[pageNum - 1].height * state.scale;
-        const isVisible = top + height > viewTop && top < viewBottom;
-        if (isVisible && !zooming && !dragging) {
-            wrapper.querySelector(`#text-layer-${pageNum}`)?.classList.remove('text-layer-deferred');
-        }
-        if (dragging) continue;
-        schedulePageRender(pageNum, isVisible ? 0 : (zooming ? ZOOM_OFFSCREEN_EXTRA_DELAY_MS : 150));
+        if (dragging || zooming) continue;
+        schedulePageRender(pageNum, isPageInViewport(pageNum, viewTop, viewBottom) ? 0 : 150);
     }
     if (reclaim && !zooming && !dragging) {
         for (const pageNum of [...pageWrappers.keys()]) {
@@ -371,26 +260,11 @@ function refreshPdfRenderWindow(reclaim = false, knownMetrics = null) {
 }
 function beginPdfZoom() { if (typeof hideLinkPreview === 'function') hideLinkPreview(true);
     renderGeneration++;
-    zoomRenderNotBefore = performance.now() + ZOOM_RENDER_DEBOUNCE_MS;
     for (const pageNum of [...renderTimers.keys()]) clearPageTimer(pageNum);
     for (const pageNum of [...pageRenderJobs.keys()]) cancelPageRendering(pageNum);
     state.pagesRendered.clear();
 }
-function scheduleZoomRefresh() {
-    clearTimeout(zoomRenderTimer);
-    // 与原版一样，从同步尺寸/定位更新结束后计时；长文档布局不能吃掉防抖窗口。
-    zoomRenderNotBefore = performance.now() + ZOOM_RENDER_DEBOUNCE_MS;
-    const loadToken = state.loadToken;
-    zoomRenderTimer = setTimeout(() => {
-        if (state.loadToken !== loadToken) return;
-        if (isHandDragBusy()) return;
-        refreshPdfRenderWindow();
-    }, Math.max(0, zoomRenderNotBefore - performance.now()));
-}
-
 function pausePdfWorkForHandDrag() {
-    clearTimeout(zoomRenderTimer);
-    zoomRenderTimer = null;
     for (const pageNum of [...renderTimers.keys()]) clearPageTimer(pageNum);
     for (const [pageNum, job] of [...pageRenderJobs]) {
         const canvas = document.getElementById(`canvas-${pageNum}`);
@@ -476,8 +350,8 @@ async function drawPdfPage(job) {
             oldCanvas.width = 0;
             oldCanvas.height = 0;
         }
+        wrapper._pdfCompleteScale = 0;
         renderedPageScales.set(pageNum, job.scale);
-        state.pagesRendered.add(pageNum);
         releaseRepaint(job, true);
         if (state.firstPagePaint && !state.firstPagePaint.settled && pageIntersectsRoot(wrapper)) {
             state.firstPagePaint.settled = true;
@@ -496,20 +370,9 @@ async function drawPdfPage(job) {
             textLayer._precisionKey === precisionKey
         );
         let textPromise = Promise.resolve();
-        if (canReuseTextLayer) {
-            const alreadyAtScale = textLayer._pdfScale === job.scale && !textLayer.style.transform &&
-                textLayer.style.width === viewport.width + 'px' && textLayer.style.height === viewport.height + 'px';
-            if (!alreadyAtScale) {
-                if (typeof pdfjsLib !== 'undefined' && typeof pdfjsLib.setLayerDimensions === 'function') {
-                    pdfjsLib.setLayerDimensions(textLayer, viewport);
-                }
-                textLayer._pdfScale = job.scale;
-                setPdfStyle(textLayer, 'transform', '');
-                setPdfStyle(textLayer, 'width', viewport.width + 'px');
-                setPdfStyle(textLayer, 'height', viewport.height + 'px');
-                textLayer.style.setProperty('--scale-factor', job.scale);
-            }
-        } else {
+        // 既有精确文本层沿用首次排版坐标。layoutPdfPage 已按比例同步几何，
+        // 此处再改 --scale-factor 会使每个字词重新排版，并打断下一次交互。
+        if (!canReuseTextLayer) {
             const textContent = await getPdfTextContent(job.doc, pageNum, page);
             if (!isCurrentRender(job)) return false;
             textLayer._pdfScale = job.scale;
@@ -529,6 +392,8 @@ async function drawPdfPage(job) {
         }
         await Promise.all([textPromise, renderNativeLinks(page, pageNum, viewport, () => isCurrentRender(job), job.loadToken)]);
         if (isCurrentRender(job)) {
+            // 位图换好后仍可能被抓手取消。文字和链接都就绪后才允许跳过后续补绘。
+            state.pagesRendered.add(pageNum);
             pageRenderFailures.delete(pageNum);
             wrapper._pdfCompleteScale = job.scale;
             wrapper._pdfLayersScale = job.scale;

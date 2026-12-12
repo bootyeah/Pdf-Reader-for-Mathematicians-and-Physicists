@@ -2062,14 +2062,7 @@
         }
         isSpaceDown = false;
         endHandDrag();
-        if (typeof state !== 'undefined' && state?.handDrag) {
-            state.handDrag.isSpaceDown = false;
-            state.handDrag.isDragging = false;
-            const container = document.getElementById('viewer-container');
-            if (container && !state.isHandToolActive) {
-                container.style.cursor = '';
-            }
-        }
+        window.resetPdfHandDrag?.();
         const hadFocus = panel.contains(document.activeElement);
         panel.hidden = true;
         isOpen = false;

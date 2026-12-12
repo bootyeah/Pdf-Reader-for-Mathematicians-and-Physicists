@@ -219,9 +219,9 @@ function layoutPdfPage(pageNum, wrapper) {
     const canvas = wrapper.querySelector('canvas');
     setPdfStyle(canvas, 'width', width + 'px');
     setPdfStyle(canvas, 'height', height + 'px');
-    const hideHiddenTextLayer = Boolean(els.container?.classList.contains('pdf-zooming'));
+    // 基于首次排版比例做绝对变换，避免连续缩放累积误差或逐字更新字体。
     const textLayer = wrapper.querySelector(`#text-layer-${pageNum}`);
-    if (textLayer && textLayer._pdfScale && (!hideHiddenTextLayer || textLayer.classList.contains('has-selection'))) {
+    if (textLayer?._pdfScale) {
         const ratio = state.scale / textLayer._pdfScale;
         setPdfStyle(textLayer, 'transform', ratio === 1 ? '' : `scale(${ratio})`);
     }
@@ -287,7 +287,7 @@ function ensurePdfPage(pageNum) {
                 </div>
             </div>
             <canvas id="canvas-${pageNum}" class="block" width="0" height="0"></canvas>
-            <div id="text-layer-${pageNum}" class="textLayer"></div>
+            <div class="pdf-text-viewport"><div id="text-layer-${pageNum}" class="textLayer"></div></div>
             <div id="link-layer-${pageNum}" class="link-layer"></div>
             <div id="annotation-layer-${pageNum}" class="annotation-layer"></div>`;
     }
@@ -347,7 +347,6 @@ function detachPdfPage(pageNum, allowCache = true) {
     observer.unobserve(wrapper);
     for (const node of wrapper.querySelectorAll('.text-annotation')) globalTextResizeObserver.unobserve(node);
     wrapper.querySelector('#search-highlight-layer')?.remove();
-    wrapper.querySelector('.textLayer.text-layer-deferred')?.classList.remove('text-layer-deferred');
     for (const node of wrapper.querySelectorAll('.fallback-highlight')) {
         node.style.backgroundColor = '';
         node.classList.remove('fallback-highlight');

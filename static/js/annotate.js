@@ -1,17 +1,11 @@
         let wheelZoomRafId = 0;
         let pendingWheelZoomDelta = 0;
 
-        function flushPendingWheelZoom() {
-            if (wheelZoomRafId) {
-                cancelAnimationFrame(wheelZoomRafId);
-                wheelZoomRafId = 0;
-            }
-            if (!pendingWheelZoomDelta) return;
-            const delta = pendingWheelZoomDelta;
+        function cancelPendingWheelZoom() {
+            if (wheelZoomRafId) cancelAnimationFrame(wheelZoomRafId);
+            wheelZoomRafId = 0;
             pendingWheelZoomDelta = 0;
-            changeZoom(delta);
         }
-        window.flushPendingWheelZoom = flushPendingWheelZoom;
 
         // 仅在主阅读容器上挂载非被动滚轮拦截，彻底释放侧栏、导图、对话等全站面板的合成器原生丝滑滚动
         (els.container || window).addEventListener('wheel', (e) => {
@@ -940,29 +934,9 @@
                 }
 
                 if (state.currentTool !== 'cursor') {
-                    if (state.isHandToolActive) {
-                        state.isHandToolActive = false;
-                        const handBtn = document.getElementById('hand-tool-btn');
-                        if (handBtn) {
-                            handBtn.classList.remove('text-blue-600', 'bg-blue-50');
-                            handBtn.classList.add('text-gray-600');
-                        }
-                    }
-                    if (state.handDrag) {
-                        state.handDrag.isSpaceDown = false;
-                        state.handDrag.isDragging = false;
-                        els.container?.classList.remove('pdf-hand-dragging');
-                        window.resumePdfWorkAfterHandDrag?.();
-                    }
-                    if (els.container) {
-                        els.container.style.cursor = '';
-                    }
+                    window.resetPdfHandDrag?.({ disableTool: true });
                     if (TOOL_COLORS[state.currentTool]) {
                         updateColorSelection(TOOL_COLORS[state.currentTool]);
-                    }
-                } else {
-                    if (!state.isHandToolActive && !state.handDrag?.isSpaceDown && els.container) {
-                        els.container.style.cursor = '';
                     }
                 }
                 updateToolButtons();
@@ -980,23 +954,7 @@
                 const selectedType = selectBtn.dataset.type;
                 
                 state.currentTool = selectedType;
-                if (state.isHandToolActive) {
-                    state.isHandToolActive = false;
-                    const handBtn = document.getElementById('hand-tool-btn');
-                    if (handBtn) {
-                        handBtn.classList.remove('text-blue-600', 'bg-blue-50');
-                        handBtn.classList.add('text-gray-600');
-                    }
-                }
-                if (state.handDrag) {
-                    state.handDrag.isSpaceDown = false;
-                    state.handDrag.isDragging = false;
-                    els.container?.classList.remove('pdf-hand-dragging');
-                    window.resumePdfWorkAfterHandDrag?.();
-                }
-                if (els.container) {
-                    els.container.style.cursor = '';
-                }
+                window.resetPdfHandDrag?.({ disableTool: true });
                 // 巧妙替换主按钮的灵魂，使其动态变为刚选中的工具
                 document.getElementById('active-marker-btn').dataset.tool = selectedType;
                 
@@ -1197,6 +1155,7 @@
         });
 
         const ZOOM_END_SETTLE_MS = 260;
+        let zoomSettleAt = 0;
         let deferredAnnoSettleFrame = 0;
         let deferredAnnoSettleGen = 0;
 
@@ -1210,13 +1169,8 @@
 
         function finishZoomSettle(zoomLoadToken) {
             if (state.loadToken !== zoomLoadToken || !state.isZooming) return;
-            if (typeof isHandDragBusy === 'function' && isHandDragBusy()) {
-                // 空格抓手平移期间延后收尾与批量重排，避免打断拖拽；同时保留短轮询兜底外部改写状态
-                clearTimeout(state.zoomEndTimer);
-                state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), 120);
-                return;
-            }
-            // 先读几何、再回收离屏页，最后才解除 .pdf-zooming，避免对即将卸载的离屏文本层做无意义样式重算
+            // 抓手松开时由 resumePdfWorkAfterHandDrag 唤醒，不在拖动中轮询。
+            if (isHandDragBusy()) return;
             const settleMetrics = {
                 scrollTop: els.container.scrollTop,
                 offsetTop: els.pagesContainer.offsetTop,
@@ -1224,7 +1178,6 @@
             };
             state.isZooming = false;
             refreshPdfRenderWindow(true, settleMetrics);
-            if (typeof exitPdfZoomVisualState === 'function') exitPdfZoomVisualState(settleMetrics);
 
             // 优先同步重建当前视口页及跨页箭头页的批注；离屏页按每帧 1 页错峰重建，避免长任务掉帧
             const viewTop = settleMetrics.scrollTop - settleMetrics.offsetTop;
@@ -1267,7 +1220,8 @@
             if (!state.isZooming) return;
             clearTimeout(state.zoomEndTimer);
             const zoomLoadToken = state.loadToken;
-            state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), 16);
+            const delay = Math.max(16, zoomSettleAt - performance.now());
+            state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), delay);
         }
         window.settleZoomNowIfReady = settleZoomNowIfReady;
 
@@ -1287,6 +1241,7 @@
             const container = els.container;
             const viewportHeight = container.clientHeight;
             const prevScrollTop = container.scrollTop;
+            const prevScrollLeft = container.scrollLeft;
             const pagesOffsetTop = els.pagesContainer.offsetTop;
             const pagesClientWidth = els.pagesContainer.clientWidth;
 
@@ -1298,10 +1253,7 @@
             const centerRatioY = (offset - pageTopY) / currentPageHeight;
 
             state.isZooming = true;
-            if (typeof enterPdfZoomVisualState === 'function') enterPdfZoomVisualState();
             clearTimeout(state.zoomEndTimer);
-            const zoomLoadToken = state.loadToken;
-            state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), ZOOM_END_SETTLE_MS);
             beginPdfZoom();
 
             state.scale = newScale;
@@ -1313,25 +1265,25 @@
             lastHudScrollTop = -1;
             lastHudViewportHeight = -1;
             
-            // 2. 缩放后：利用缩放后的新尺寸，将屏幕正中央完美还原
-            let nextScrollTop = prevScrollTop;
-            if (state.pageDimensions.length > 0) {
-                const newTargetPageTopY = pdfPageTop(centerPageNum);
-                const newCurrentPageHeight = state.pageDimensions[centerPageNum - 1].height * state.scale + PDF_PAGE_GAP;
-                const newCenterY = newTargetPageTopY + (newCurrentPageHeight * centerRatioY);
-                nextScrollTop = pagesOffsetTop + newCenterY - viewportHeight / 2;
-                
-                // 瞬间物理死锁还原滚动条！
-                container.scrollTop = nextScrollTop;
-                if (state.handDrag?.isDragging) {
-                    state.handDrag.scrollTop += (container.scrollTop - prevScrollTop);
-                }
+            // 保持视口中心。若滚轮和抓手同帧发生，使用浏览器实际限幅后的位移
+            // 修正两个方向的拖动原点，避免下一次 mousemove 跳回旧位置。
+            const newPageHeight = state.pageDimensions[centerPageNum - 1].height * state.scale + PDF_PAGE_GAP;
+            container.scrollTop = pagesOffsetTop + pdfPageTop(centerPageNum) + newPageHeight * centerRatioY - viewportHeight / 2;
+            const scrollTop = container.scrollTop;
+            if (state.handDrag?.isDragging) {
+                state.handDrag.scrollTop += scrollTop - prevScrollTop;
+                state.handDrag.scrollLeft += container.scrollLeft - prevScrollLeft;
             }
 
-            // 缩放手势期间仅挂载紧邻视口的页面、暂不回收，已有批注在手势期间整体变换。
-            refreshPdfRenderWindow(false, { scrollTop: container.scrollTop, offsetTop: pagesOffsetTop, clientHeight: viewportHeight });
+            // 同一位置的 scroll 通知无需再排一次窗口刷新。
+            lastPdfScrollTop = scrollTop;
+            lastPdfViewportHeight = viewportHeight;
+            refreshPdfRenderWindow(false, { scrollTop, offsetTop: pagesOffsetTop, clientHeight: viewportHeight });
 
-            scheduleZoomRefresh();
+            // 从最后一帧结束计时，仅收尾时调度一次可见页重绘。
+            zoomSettleAt = performance.now() + ZOOM_END_SETTLE_MS;
+            const zoomLoadToken = state.loadToken;
+            state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), ZOOM_END_SETTLE_MS);
         }
 
         function changeZoom(delta) { updateZoom(Math.round((state.scale + delta) * 1000) / 1000); }
