@@ -225,7 +225,7 @@ def handle_pdf_meta_post(handler):
         if not file_path or os.path.splitext(file_path)[1].lower() != '.pdf':
             handler._json_response(400, {'ok': False, 'error': '无效的 PDF 路径'})
             return
-        saved = pdf_meta_service.remember_local_fingerprint(file_path, fingerprint)
+        saved = pdf_meta_service.remember_local_fingerprint(file_path, fingerprint, payload.get('expectedEtag'))
         handler._json_response(200, {'ok': saved})
     except Exception as e:
         handler._json_response(400, {'ok': False, 'error': str(e)})
@@ -253,7 +253,7 @@ def handle_save_pdf_meta(handler):
         page_grids_str = str(payload.get('pageGrids') or '{}')
         fingerprint = str(payload.get('fingerprint') or '')
         result = pdf_meta_service.save_pdf_meta_incremental(
-            target_path, annotations_str, page_grids_str, fingerprint
+            target_path, annotations_str, page_grids_str, fingerprint, payload.get('expectedEtag') or handler.headers.get('If-Match')
         )
         if result.get('ok'):
             collapsed = int(result.get('collapsed') or 0)
@@ -276,6 +276,8 @@ def handle_save_pdf_meta(handler):
             handler._json_response(200, {'ok': False, 'fallback': True, 'reason': result.get('reason', '')})
         else:
             handler._json_response(500, {'ok': False, 'error': result.get('error') or '增量保存失败'})
+    except pdf_meta_service.PdfVersionConflict as e:
+        handler._json_response(409, {'ok': False, 'error': str(e)})
     except Exception as e:
         print(f"[本地保存] 增量保存异常: {e}")
         handler._json_response(500, {'ok': False, 'error': str(e)})
@@ -784,30 +786,30 @@ def handle_save_file(handler):
                 if signature != b'%PDF-':
                     raise ValueError('上传内容不是 PDF，原文件未修改')
                 f.flush()
-            # Allow mock on os.replace; retry transient Windows Defender / Explorer locks briefly
             os_replace = getattr(sys.modules.get('server'), 'os', os).replace
-            for _attempt, _delay in enumerate((0.04, 0.1, 0.2, 0.0)):
-                try:
-                    os_replace(temp_target, target_path)
-                    break
-                except OSError as _exc:
-                    if _delay > 0 and getattr(_exc, 'winerror', None) in (5, 32):
-                        import time as _time
-                        _time.sleep(_delay)
-                        continue
-                    raise
+            with pdf_meta_service._get_file_op_lock(target_path):
+                for delay in (0.04, 0.1, 0.2, 0.0):
+                    try:
+                        pdf_meta_service.check_version(target_path, handler.headers.get('If-Match'))
+                        os_replace(temp_target, target_path)
+                        break
+                    except OSError as exc:
+                        if delay > 0 and getattr(exc, 'winerror', None) in (5, 32):
+                            import time as _time
+                            _time.sleep(delay)
+                            continue
+                        raise
+                pdf_meta_service.invalidate_meta(target_path)
+                st_saved = os.stat(target_path)
+                saved_bytes = st_saved.st_size
+                saved_etag = pdf_meta_service.file_etag(st_saved)
+        except pdf_meta_service.PdfVersionConflict as e:
+            handler._json_response(409, {'ok': False, 'error': str(e)})
+            return
         finally:
             if os.path.exists(temp_target):
                 os.unlink(temp_target)
 
-        saved_etag = ''
-        saved_bytes = content_length
-        try:
-            st_saved = os.stat(target_path)
-            saved_bytes = st_saved.st_size
-            saved_etag = f'"{st_saved.st_mtime_ns:x}-{st_saved.st_size:x}"'
-        except OSError:
-            pass
         print(f"[本地保存] 原位覆盖保存成功: {target_path} ({saved_bytes} bytes)")
         handler._json_response(200, {
             'ok': True,

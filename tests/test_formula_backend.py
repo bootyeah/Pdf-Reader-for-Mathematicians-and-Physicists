@@ -251,6 +251,12 @@ class FormulaTest(unittest.TestCase):
                 self.assertEqual(ready['urls'][0], 'https://synthetic-board.trycloudflare.com/?t=' + token)
                 self.assertTrue(ready['qr'].startswith('data:image/png;base64,'))
                 self.assertEqual(state['doc']['strokes'], self.doc['strokes'])
+                entry = bridge._sessions[sid]
+                entry['seen'] -= 86400
+                entry['server'].app.online_ts -= 86400
+                bridge._reap_idle()
+                self.assertFalse(FakeTunnel.instances[0].stopped)
+                self.assertIs(bridge._sessions[sid], entry)
                 _, unchanged = self.post('phone', {'action': 'state', 'session': sid, 'pairingRev': ready['pairingRev']})
                 self.assertNotIn('pairing', unchanged, 'Unchanged polls must not retransmit QR images')
                 self.post('phone', {'action': 'connection', 'session': sid, 'connection': 'internet'})
@@ -522,18 +528,43 @@ class FormulaTest(unittest.TestCase):
             release.set()
             self.post('phone', {'action': 'close', 'session': sid})
 
-    def test_idle_cleanup_keeps_hidden_reader_and_active_phone(self):
-        _, _, sid = self.phone_pair()
-        entry = bridge._sessions[sid]
-        entry['seen'] = time.monotonic() - 300
-        bridge._reap_idle()
-        self.assertIn(sid, bridge._sessions)
-        entry['seen'] = time.monotonic() - 1900
-        entry['server'].app.touch()
-        bridge._reap_idle()
-        self.assertIn(sid, bridge._sessions)
-        entry['server'].app.online_ts = time.time() - 1900
-        bridge._reap_idle()
+    def test_only_abandoned_unpaired_codes_expire(self):
+        origin, token, sid = self.phone_pair(purpose='unified')
+        try:
+            entry = bridge._sessions[sid]
+            entry['seen'] = time.monotonic() - 300
+            bridge._reap_idle()
+            self.assertIn(sid, bridge._sessions)
+            self.request(origin + '/api/state?role=pc&t=' + token)
+            entry['seen'] -= 1801
+            bridge._reap_idle()
+            self.assertNotIn(sid, bridge._sessions)
+        finally:
+            bridge._close(sid)
+
+    def test_paired_phone_resumes_after_both_devices_sleep(self):
+        origin, token, sid = self.phone_pair(purpose='unified')
+        try:
+            entry = bridge._sessions[sid]
+            status, ack = self.request(origin + '/api/update?t=' + token, {'doc': self.doc})
+            self.assertEqual(status, 200)
+            self.assertTrue(ack['accepted'])
+            self.assertGreater(entry['server'].app.online_ts, 0)
+            for hours in (1, 48):
+                entry['seen'] -= hours * 3600
+                entry['server'].app.online_ts -= hours * 3600
+                bridge._reap_idle()
+                self.assertIs(bridge._sessions[sid], entry)
+                self.assertFalse(entry['server'].app.is_online())
+                status, board = self.request(origin + '/api/state?t=' + token)
+                self.assertEqual(status, 200)
+                self.assertEqual(board['doc']['strokes'], self.doc['strokes'])
+                status, current = self.post('phone', {'action': 'state', 'session': sid})
+                self.assertEqual(status, 200)
+                self.assertTrue(current['online'])
+                self.assertEqual(current['pairing']['urls'][0], origin + '/?t=' + token)
+        finally:
+            self.post('phone', {'action': 'close', 'session': sid})
         self.assertNotIn(sid, bridge._sessions)
 
     def test_whiteboard_paragraph_prompt_and_two_models(self):

@@ -56,7 +56,7 @@ B 站直连回归：`python tests/test_bilibili_playback.py` 在系统和环境�
 
 这些测试使用本机 Edge 的无界面模式和临时回环 HTTP 服务，生成自己的 PDF，不启动正式服务、不读写用户教材。测试服务会在结束时关闭。
 
-运行所需：Node.js、Playwright、Sharp。脚本默认使用当前 Codex 自带依赖；其他环境可通过 `READER_TEST_NODE_MODULES` 和 `READER_TEST_BROWSER` 指定依赖目录与浏览器路径。中文测试样本由 `make-cjk-fixture.py` 使用 ReportLab 生成，已保存在 `fixtures/cjk.pdf`。
+运行所需：Node.js、Playwright、Sharp。安装本地依赖后，可通过 `READER_TEST_NODE_MODULES` 和 `READER_TEST_BROWSER` 指定依赖目录与浏览器路径。中文测试样本由 `make-cjk-fixture.py` 使用 ReportLab 生成，已保存在 `fixtures/cjk.pdf`。
 
 ```powershell
 node tests/reader-regression.cjs
@@ -262,3 +262,11 @@ node tests/reader-performance.cjs compare
 
 `python tests/test_shutdown_scope.py` 用模拟 Win32 窗口验证 64 位句柄、随机标记匹配、焦点未切换时不发送快捷键、不关闭整个浏览器窗口；用临时 HTTP 服务检查有效、旧版空请求和无效退出请求。
 
+
+
+## 连续阅读与多窗口
+
+- `node tests/reader-hand-zoom.cjs` 检查长按空格拖动、缩放锚点、选区和中断后的补绘。
+- `node tests/reader-lifecycle.cjs` 检查切换文档、草稿版本冲突、并发保存、窗口退出与手机配对。
+- `python -B tests/reader-soak.py` 使用合成 PDF 循环切换文档、保存、打开子窗口和切换工具。默认 32 轮，可设置 `READER_SOAK_ROUNDS` 增加轮数。
+- `node tests/reader-shutdown.cjs` 使用模拟服务验证退出流程。显式加 `--native` 才运行 Windows 原生窗口关闭测试。

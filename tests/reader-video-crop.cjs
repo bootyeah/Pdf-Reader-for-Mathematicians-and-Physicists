@@ -314,6 +314,22 @@ async function recordFixture(page, width = 800, height = 450) {
         await page.keyboard.press('F9'); await page.keyboard.press('F9');
         assert.equal((await region()).inset, beforeCollapse);
         console.log('PASS crop survives player resizing, collapse/expand and hide/reopen');
+        await page.evaluate(() => {
+            const realTimer = window.setTimeout;
+            window.setTimeout = (fn, ms, ...args) => realTimer(fn, ms === 60000 ? 25 : ms, ...args);
+            window.resetVideoTimer = () => { window.setTimeout = realTimer; };
+        });
+        const time = await page.locator('#video-element').evaluate(video => video.currentTime);
+        await page.keyboard.press('F9');
+        await page.waitForFunction(() => !document.querySelector('#video-element').hasAttribute('src'));
+        await page.evaluate(() => resetVideoTimer());
+        await page.keyboard.press('F9');
+        await page.waitForFunction(time => {
+            const video = document.querySelector('#video-element');
+            return video.readyState >= 2 && video.paused && Math.abs(video.currentTime - time) < 0.2;
+        }, time);
+        assert.equal((await region()).inset, beforeCollapse);
+        console.log('PASS idle decoder release and paused recovery at the original position and crop');
 
         // Test native controls and live thumbnail updates, then pause/seek/collapse cleanup.
         await page.waitForTimeout(200); // Let the reopen animation finish before measuring the control position.

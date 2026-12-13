@@ -2158,7 +2158,9 @@ body.show-sidecars .pdf-virtual-pages .annotation-layer { width: calc(var(--anno
 /* 抓手光标由视口和独立命中层显示，不向整本批注和文字传播。 */
 #pages-container.pdf-virtual-pages, .pdf-text-viewport > .textLayer { cursor: auto; }
 .cursor-crosshair #pages-container.pdf-virtual-pages { cursor: crosshair; }
-.pdf-text-viewport > .textLayer:not(:empty) { will-change: transform; }
+.pdf-text-viewport > .textLayer { mix-blend-mode: normal; }
+.pdf-interacting .pdf-text-viewport { content-visibility: hidden; }
+.pdf-page-detail { position: absolute; pointer-events: none; max-width: none; }
 #pdf-hand-surface { position: fixed; z-index: 1; user-select: none; pointer-events: none; }
 #pdf-hand-surface.active { pointer-events: auto; }
 

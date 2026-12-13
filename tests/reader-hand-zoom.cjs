@@ -21,6 +21,34 @@ const { chromium } = require(path.join(deps, 'playwright'));
         await loadFixture(page, 'dense.pdf');
         await page.evaluate(() => { els.container.scrollTop = pdfPageTop(4) + 35; });
         await page.waitForFunction(() => state.pagesRendered.has(4) && !pageRenderJobs.size && !renderTimers.size);
+        const resumed = await page.evaluate(async () => {
+            const p = await state.pdfDoc.getPage(4);
+            const getLinks = p.getAnnotations;
+            const links = document.getElementById('link-layer-4');
+            delete links._linksKey;
+            let resolveLinks;
+            const gate = new Promise(r => { resolveLinks = r; });
+            let entered;
+            const waiting = new Promise(r => { entered = r; });
+            p.getAnnotations = () => { entered(); return gate; };
+            try {
+                const first = renderPageHighQuality(4, true);
+                await waiting;
+                const canvas = document.getElementById('canvas-4');
+                cancelPageRendering(4);
+                resolveLinks([]);
+                await first;
+                const incomplete = !state.pagesRendered.has(4);
+                p.getAnnotations = getLinks;
+                await renderPageHighQuality(4);
+                return [incomplete, canvas === document.getElementById('canvas-4'), state.pagesRendered.has(4)];
+            } finally {
+                p.getAnnotations = getLinks;
+                resolveLinks([]);
+            }
+        });
+        assert.deepEqual(resumed, [true, true, true]);
+        console.log('PASS 补绘中断后保留已完成的同倍率位图，继续补齐文字和链接层');
         await page.evaluate(() => {
             const layer = document.getElementById('text-layer-4');
             const save = window.saveAnnotationsToStorage;
@@ -73,14 +101,15 @@ const { chromium } = require(path.join(deps, 'playwright'));
         });
         assert.deepEqual(initial, [1, true]);
         await page.waitForFunction(() => state.scale === 1.2);
-        await page.waitForTimeout(320);
+        await page.waitForFunction(() => !state.isZooming && state.pagesRendered.has(4));
+        assert.equal(await page.evaluate(() => state.handDrag.isDragging), true, '停稳后仍保持抓手捕获');
         const afterZoom = await scroll();
         await page.evaluate(() => window.dispatchEvent(new MouseEvent('mousemove', { buttons: 1, clientX: 655, clientY: 560 })));
         assert.equal(await scroll(), afterZoom + 40, '缩放后继续拖动不跳回旧位置');
-        assert.deepEqual(await page.evaluate(() => [state.isZooming, renderTimers.size, pageRenderJobs.size]), [true, 0, 0]);
+        assert.deepEqual(await page.evaluate(() => [state.isZooming, isHandDragBusy(), renderTimers.size]), [false, true, 0]);
         await page.evaluate(() => window.dispatchEvent(new Event('blur')));
         await page.waitForFunction(() => !state.isZooming && !isHandDragBusy() && state.pagesRendered.has(4));
-        assert.equal(await page.evaluate(() => probe.resumes), 5);
+        assert.equal(await page.evaluate(() => probe.resumes), 6);
         console.log('PASS 同帧滚轮合并，拖动时暂停重绘，失焦后恢复');
 
         const box = await page.evaluate(() => {

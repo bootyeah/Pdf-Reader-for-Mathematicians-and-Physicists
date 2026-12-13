@@ -348,13 +348,14 @@
                     return String(a.fileName || a.name || '').localeCompare(String(b.fileName || b.name || ''), 'zh-Hans-CN');
                 });
             }
-            function currentPayload() {
+            function currentPayload(savedAnnotations = null) {
                 if (!state.fileName) return null;
                 return {
                     name: state.fileName,
                     fingerprint: state.fingerprint || '',
                     localPath: state.localFilePath || '',
-                    annotations: JSON.parse(JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations)),
+                    annotations: savedAnnotations ? JSON.parse(savedAnnotations) :
+                        JSON.parse(JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations)),
                 };
             }
 
@@ -410,7 +411,7 @@
                 if (!opts?.confirmed && remoteHint !== null && info.phase === 'remote') {
                     if (!window.confirm('云端版本较新，继续上传将覆盖云端批注，是否继续？')) return;
                 }
-                const payload = currentPayload(), loadToken = state.loadToken;
+                const payload = currentPayload(opts?.savedAnnotations), loadToken = state.loadToken;
                 if (!(await ensureConfigured())) return;
                 try {
                     return await serialized('transfer', QUEUE_STORE + '-transfer', () => uploadOnce(payload, loadToken));

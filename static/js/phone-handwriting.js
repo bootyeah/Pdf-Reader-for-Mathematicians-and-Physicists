@@ -21,7 +21,6 @@
         constructor({ purpose = 'formula', engine, change, error, active = () => true,
                       context = null, sidecarTrack = false }) {
             Object.assign(this, { purpose, engine, change, error, active, context, sidecarTrack });
-            sessions.add(this);
             this.id = ''; this.generation = 0; this.timer = null; this.starting = null;
             this.state = {}; this.pairing = null; this.sidecarDocSeq = 0;
             this.ws = null; this.wsUrl = ''; this.wsRetryTimer = null;
@@ -35,9 +34,16 @@
             } catch (_) {}
             this.pollGeneration = null; this.refreshPending = false; this.failures = 0;
             this._lifecycleBound = false;
+            this._onResume = () => {
+                if (!this.id) return;
+                // 沿用配对地址，立即恢复同步，无需等待下一次后台轮询。
+                this.connectWs(this.pairing?.wsUrl);
+                this.refresh();
+            };
+            this._onPageShow = e => { if (e.persisted) this._onResume(); };
             this._onVisibilityChange = () => {
                 if (!this.id) return;
-                if (!document.hidden) this.refresh();
+                if (!document.hidden) this._onResume();
                 else this.schedule();
             };
             this._onPageHide = e => {
@@ -48,15 +54,21 @@
         }
         _bindLifecycle() {
             if (this._lifecycleBound) return;
+            sessions.add(this);
             this._lifecycleBound = true;
             document.addEventListener('visibilitychange', this._onVisibilityChange);
             window.addEventListener('pagehide', this._onPageHide);
+            window.addEventListener('pageshow', this._onPageShow);
+            window.addEventListener('online', this._onResume);
         }
         _unbindLifecycle() {
             if (!this._lifecycleBound) return;
+            sessions.delete(this);
             this._lifecycleBound = false;
             document.removeEventListener('visibilitychange', this._onVisibilityChange);
             window.removeEventListener('pagehide', this._onPageHide);
+            window.removeEventListener('pageshow', this._onPageShow);
+            window.removeEventListener('online', this._onResume);
         }
         closeWs() {
             clearTimeout(this.wsRetryTimer); this.wsRetryTimer = null;
@@ -216,7 +228,10 @@
                     }
                     return;
                 }
-                if (!this.switching) this.acceptPairing(data.pairing);
+                if (!this.switching) {
+                    if (data.pairing) this.acceptPairing(data.pairing);
+                    else if (!this.ws && !this.wsRetryTimer) this.connectWs(this.pairing?.wsUrl, generation);
+                }
                 this.applyState(data, false);
             } catch (error) {
                 if (generation === this.generation) { this.failures++; this.error(error.message); }

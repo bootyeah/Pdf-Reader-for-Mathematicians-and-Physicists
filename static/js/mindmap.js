@@ -33,6 +33,15 @@
     let startPanX = 0, startPanY = 0;
     let panStartX = 0, panStartY = 0;
     let didPanMove = false;
+    let isRightMouseDown = false;
+    let rightPanMoved = false;
+    // 拦截平移后的 click / dblclick，直至下次按下或会话结束。
+    let suppressPanClick = false;
+    function resetPanGesture() {
+        isPanning = isRightMouseDown = isSpaceDown = false;
+        didPanMove = rightPanMoved = suppressPanClick = false;
+        updateCanvasCursor();
+    }
     // 仅用于视图排版，不写入批注；撤销、保存仍沿用原始树与连线模型。
     let convergenceLayouts = [];
     // 规范化缓存、DOM 脏标记、SVG 预览上下文缓存与公式 HTML 缓存
@@ -5301,10 +5310,37 @@
     // 7. 面板展开/收起与拖拽调宽
     // ==========================================
 
+    function setLoading(loading) {
+        // 占位图与文档中的实际节点没有相同的 ID，不允许在恢复期间提交整棵占位树。
+        const els = getEls();
+        const status = document.getElementById('mindmap-loading');
+        if (status) status.hidden = !loading;
+        els.panel?.setAttribute('aria-busy', String(loading));
+        for (const area of [els.viewport, els.pagesBar, els.panel?.querySelector('.mm-view-group')]) {
+            if (area) area.inert = loading;
+        }
+    }
+
+    let releaseTreeTimer;
+    function releaseHiddenTree() {
+        if (isMindmapOpen) return;
+        const els = getEls();
+        _mindmapDomDirty = true;
+        _lastRenderedMindmapRef = _lastHighlightedRenderRef = _lastRenderIndex = _svgLayoutCache = null;
+        convergenceLayouts = [];
+        els.dockTray?.replaceChildren();
+        els.dockBar?.replaceChildren();
+        els.treeRoot?.replaceChildren();
+        els.svgCanvas?.querySelectorAll('path, g.mm-dynamic')?.forEach(n => n.remove());
+        els.pagesList?.replaceChildren();
+    }
+
     function toggleMindmap(forceOpen = null) {
         const targetState = forceOpen !== null ? forceOpen : !isMindmapOpen;
         if (isMindmapOpen === targetState) return;
 
+        clearTimeout(releaseTreeTimer);
+        if (!targetState) commitActiveEdit();
         isMindmapOpen = targetState;
         const els = getEls();
         if (!els.panel || !els.btn) return;
@@ -5313,6 +5349,7 @@
             els.panel.classList.remove('hidden');
             els.btn.classList.add('text-blue-600', 'bg-blue-50');
             els.btn.classList.remove('text-gray-600');
+            if (state.annotationsLoading) return;
             const data = getMindMapData();
             const needsRender = _mindmapDomDirty ||
                 _lastRenderedMindmapRef !== data ||
@@ -5331,12 +5368,11 @@
             els.panel.classList.add('hidden');
             els.btn.classList.remove('text-blue-600', 'bg-blue-50');
             els.btn.classList.add('text-gray-600');
-            isSpaceDown = false;
-            isPanning = false;
+            resetPanGesture();
             stopInteractiveMergeMode();
             stopInteractiveReparentMode();
-            updateCanvasCursor();
             closeAllPopovers();
+            releaseTreeTimer = setTimeout(releaseHiddenTree, 30000);
         }
     }
 
@@ -5523,10 +5559,6 @@
         if (els.viewport) {
             els.viewport.tabIndex = -1;
             els.viewport.style.outline = 'none';
-            let isRightMouseDown = false;
-            let rightPanMoved = false;
-            // 抓手手势的点击拦截保留到下次按下，覆盖 mouseup 后的 click / dblclick。
-            let suppressPanClick = false;
 
             // overflow:hidden 的视口仍可能被 focus()/选字悄悄滚动，导致平移坐标错位；始终归零
             els.viewport.addEventListener('scroll', () => {
@@ -5887,7 +5919,7 @@
                 return;
             }
 
-            if (!isMindmapOpen) return;
+            if (!isMindmapOpen || state.annotationsLoading) return;
 
             // Ctrl+0 自适应居中
             if ((e.ctrlKey || e.metaKey) && (e.key === '0' || e.code === 'Digit0')) {
@@ -6066,13 +6098,7 @@
             }
         });
 
-        window.addEventListener('blur', () => {
-            if (isSpaceDown || isPanning) {
-                isSpaceDown = false;
-                isPanning = false;
-                updateCanvasCursor();
-            }
-        });
+        window.addEventListener('blur', resetPanGesture);
 
         // 窗口尺寸变化时重新计算 SVG 贝塞尔流线
         window.addEventListener('resize', () => {
@@ -6122,6 +6148,10 @@
 
     function resetForDocument() {
         abortActiveEdits();
+        panX = panY = 0;
+        currentZoom = 1;
+        resetPanGesture();
+        convergenceLayouts = [];
         editingNodeId = null;
         selectedNodeId = null;
         selectedNodeIds.clear();
@@ -6137,6 +6167,11 @@
         stopInteractiveMergeMode();
         stopInteractiveReparentMode();
         closeAllPopovers();
+        clearTimeout(releaseTreeTimer);
+        _lastRenderedMindmapRef = _lastHighlightedRenderRef = _lastNormalizedActivePage = null;
+        _nodeContentHtmlCache.clear();
+        setLoading(state.annotationsLoading);
+        if (!isMindmapOpen) releaseHiddenTree();
         if (isMindmapOpen) {
             const els = getEls();
             els.dock?.classList.remove('is-editing-dim');
@@ -6215,6 +6250,7 @@
         render: renderTree,
         commitActiveEdit: commitActiveEdit,
         onAnnotationsLoaded: onAnnotationsLoaded,
+        setLoading,
         syncFromHistory: syncFromHistory,
         resetForDocument: resetForDocument,
         locatePage: locatePdfPage,

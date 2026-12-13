@@ -5,6 +5,51 @@ const PDF_CACHE_PAGES = 12;
 const pageWrappers = new Map();
 const cachedPdfPages = new Map();
 let cachedPdfBytes = 0;
+
+// Account for mounted pages, the LRU, companion pages and detached renders
+// from allocation through swap/cancellation. This measures RGBA pixels only.
+const pdfBitmapBudget = (() => {
+    const MiB = 1024 * 1024;
+    const limit = 256 * MiB;
+    const allocations = new Map();
+    const deferred = new Set();
+    let used = 0;
+    function release(canvas) {
+        const bytes = allocations.get(canvas) || 0;
+        used -= bytes;
+        if (bytes && deferred.size) {
+            for (const retry of deferred) setTimeout(retry, 0);
+            deferred.clear();
+        }
+        allocations.delete(canvas);
+        if (canvas) canvas.width = canvas.height = 0;
+    }
+    function allocate(canvas, viewport, requested, maxMiB, reserveMiB = 0, onAvailable = null) {
+        const { width, height } = viewport;
+        if (!(width > 0 && height > 0 && Number.isFinite(width * height))) return 0;
+        const desired = Math.min(maxMiB * MiB, width * height * requested * requested * 4);
+        const cap = limit - reserveMiB * MiB;
+        while (used + desired > cap && cachedPdfPages.size) {
+            evictCachedPdfPage(cachedPdfPages.keys().next().value);
+        }
+        const available = Math.min(cap - used, desired);
+        if (available < Math.min(desired, 256 * 1024)) {
+            if (onAvailable) deferred.add(onAvailable);
+            return 0;
+        }
+        const scale = Math.min(requested, 16384 / width, 16384 / height,
+            Math.sqrt(available / (4 * width * height)));
+        const w = Math.max(1, Math.floor(width * scale));
+        const h = Math.max(1, Math.floor(height * scale));
+        if (used + w * h * 4 > limit) return 0;
+        canvas.width = w;
+        canvas.height = h;
+        allocations.set(canvas, w * h * 4);
+        used += w * h * 4;
+        return scale;
+    }
+    return { allocate, release, limit, get used() { return used; }, get count() { return allocations.size; } };
+})();
 let pdfHeightIndex = new Float64Array(0);
 let pdfWindowFrame = 0;
 let pdfWindowWidth = 0;
@@ -216,7 +261,7 @@ function layoutPdfPage(pageNum, wrapper) {
     setPdfStyle(wrapper, 'left', Math.max(0, (pdfWindowWidth - width) / 2) + 'px');
     setPdfStyle(wrapper, 'width', width + 'px');
     setPdfStyle(wrapper, 'height', height + 'px');
-    const canvas = wrapper.querySelector('canvas');
+    const canvas = wrapper.querySelector('canvas.block');
     setPdfStyle(canvas, 'width', width + 'px');
     setPdfStyle(canvas, 'height', height + 'px');
     // 基于首次排版比例做绝对变换，避免连续缩放累积误差或逐字更新字体。
@@ -332,17 +377,14 @@ function evictCachedPdfPage(pageNum) {
 function disposePdfWrapper(wrapper) {
     window.SidecarHandwriting?.unmountWrapper?.(wrapper);
     for (const node of wrapper.querySelectorAll('.text-annotation')) globalTextResizeObserver.unobserve(node);
-    const canvas = wrapper.querySelector('canvas');
-    if (canvas) {
-        canvas.width = 0;
-        canvas.height = 0;
-    }
+    pdfBitmapBudget.release(wrapper.querySelector('canvas.block'));
     wrapper.replaceChildren();
     wrapper._annotationView = null;
 }
 function detachPdfPage(pageNum, allowCache = true) {
     const wrapper = pageWrappers.get(pageNum);
     if (!wrapper) return;
+    cancelPdfDetail(pageNum);
     cancelPageRendering(pageNum);
     observer.unobserve(wrapper);
     for (const node of wrapper.querySelectorAll('.text-annotation')) globalTextResizeObserver.unobserve(node);
@@ -353,7 +395,7 @@ function detachPdfPage(pageNum, allowCache = true) {
     }
     wrapper.remove();
     pageWrappers.delete(pageNum);
-    const canvas = wrapper.querySelector('canvas');
+    const canvas = wrapper.querySelector('canvas.block');
     const bytes = canvas ? canvas.width * canvas.height * 4 : 0;
     if (allowCache && wrapper._pdfCompleteScale === state.scale && bytes > 0 && bytes <= PDF_CACHE_BYTES) {
         evictCachedPdfPage(pageNum);
@@ -466,7 +508,8 @@ function getPdfTextContent(doc, pageNum, page = null) {
         }
         return p.getTextContent();
     }).then(content => {
-        entry.bytes = content.items.reduce((sum, item) => sum + item.str.length * 2 + 200, 0);
+        if (cache.content.get(pageNum) !== entry) return content;
+        entry.bytes = content.items.reduce((sum, item) => sum + (item.str?.length || 0) * 2 + 200, 128);
         cache.bytes += entry.bytes;
         for (const [key, old] of cache.content) {
             if (cache.bytes <= 16 * 1024 * 1024 && cache.content.size <= 256) break;
@@ -475,7 +518,10 @@ function getPdfTextContent(doc, pageNum, page = null) {
             cache.bytes -= old.bytes;
         }
         return content;
-    }, error => { cache.content.delete(pageNum); throw error; }).finally(() => {
+    }, error => {
+        if (cache.content.get(pageNum) === entry) cache.content.delete(pageNum);
+        throw error;
+    }).finally(() => {
         if (ownsPage && fetchedPage) {
             cleanupPdfPageSafely(doc, pageNum, fetchedPage);
         }
@@ -520,7 +566,7 @@ async function getPdfSearchText(doc, pageNum) {
     const text = content.items.map(item => item.str + (item.hasEOL ? ' ' : '')).join('');
     if (!cache.search.has(pageNum)) cache.searchBytes += text.length * 2;
     cache.search.set(pageNum, text);
-    while (cache.searchBytes > 32 * 1024 * 1024 && cache.search.size > 1) {
+    while ((cache.searchBytes > 32 * 1024 * 1024 || cache.search.size > 1024) && cache.search.size > 1) {
         const key = cache.search.keys().next().value;
         cache.searchBytes -= cache.search.get(key).length * 2;
         cache.search.delete(key);

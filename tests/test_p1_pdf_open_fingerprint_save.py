@@ -57,6 +57,17 @@ def _locate_node_and_playwright():
 
 
 class QuietReader(server.PDFReaderHandler):
+    def do_GET(self):
+        if self.path.startswith('/api/cloud-'):
+            return self._json_response(200, {'ok': True, 'configured': False, 'enabled': False})
+        super().do_GET()
+
+    def do_POST(self):
+        if self.path.startswith('/api/cloud-'):
+            self.rfile.read(int(self.headers.get('Content-Length', '0')))
+            return self._json_response(200, {'ok': True, 'configured': False, 'enabled': False})
+        super().do_POST()
+
     def log_message(self, *_):
         pass
 
@@ -65,6 +76,10 @@ class PdfOpenFingerprintSaveTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='reader-p1-pdf-pipeline-')
         self.temp_root = Path(self.temp.name)
+        for name, val in [('_FP_CACHE_PATH', self.temp_root / 'fp.json'), ('_FP_CACHE', None)]:
+            patcher = patch.object(pdf_meta_service, name, val)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.httpd = ThreadingHTTPServer(
             ('127.0.0.1', 0),
             functools.partial(QuietReader, directory=str(ROOT)),
@@ -157,6 +172,12 @@ class PdfOpenFingerprintSaveTests(unittest.TestCase):
 
         fp = 'fedcba9876543210fedcba9876543210'
         for target in (pdf_stm, pdf_tbl):
+            initial = pdf_meta_service.read_pdf_tail_meta(str(target))
+            self.assertFalse(initial['complete'])
+            stale = initial['etag']
+            self.assertTrue(pdf_meta_service.remember_local_fingerprint(str(target), fp, stale))
+            self.assertTrue(pdf_meta_service.read_pdf_tail_meta(str(target))['complete'])
+            original_bytes = target.read_bytes()
             sizes = []
             for idx in range(4):
                 ann = json.dumps({'1': [{'id': f'hl-{idx}', 'type': 'highlight', 'text': '定理 2.1'}]})
@@ -190,6 +211,21 @@ class PdfOpenFingerprintSaveTests(unittest.TestCase):
             self.assertTrue(mdata['ok'] and mdata['complete'])
             self.assertEqual(mdata['fingerprint'], fp)
             self.assertEqual(mdata['annotations']['1'][0]['id'], 'hl-3')
+
+            # A late encoder must never replace the other window's commit.
+            expected = target.read_bytes()
+            for endpoint, payload in [
+                ('/api/save-pdf-meta', json.dumps({'path': str(target), 'expectedEtag': stale}).encode()),
+                ('/api/save-file?path=' + urllib.parse.quote(str(target), safe=''), original_bytes)
+            ]:
+                status, _, _ = self._request(endpoint, method='POST', data=payload, headers={'If-Match': stale})
+                self.assertEqual(status, 409)
+                self.assertEqual(target.read_bytes(), expected)
+            self.assertFalse(pdf_meta_service.remember_local_fingerprint(str(target), 'a' * 32, stale))
+            with patch.object(pdf_meta_service, '_META_CACHE_MAX_BYTES', 128):
+                pdf_meta_service.invalidate_meta(target)
+                pdf_meta_service.read_pdf_tail_meta(str(target))
+                self.assertFalse(any(k[0] == os.path.normcase(str(target)) for k in pdf_meta_service._META_MEM_CACHE))
 
             # Failed os.replace preserves previous file intact with zero leftover temp files
             before_bytes = target.read_bytes()

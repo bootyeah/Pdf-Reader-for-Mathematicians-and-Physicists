@@ -38,7 +38,7 @@
     let doc = { w: 900, h: 360, strokes: [] }, stroke = null, eraser = false;
     let phoneResult = '';
     let phoneDoc = null, phoneHasConnected = false, phoneWasOnline = false, phoneWholeBoard = false;
-    let cropOverlay = null, suppressClickUntil = 0;
+    let cropOverlay = null, pendingCropPointer = null;
     const editing = () => !modal.classList.contains('hidden') && state.isEditingNote && !!state.activeAnnotationId;
     const identity = () => `${state.loadToken}:${state.fingerprint}:${state.activePageNum}:${state.activeAnnotationId}`;
     const valid = token => token === epoch && editing() && identity() === target;
@@ -124,7 +124,6 @@
     function cancelCrop() {
         if (!cropOverlay) return;
         cropOverlay.remove(); cropOverlay = null; modal.style.visibility = '';
-        suppressClickUntil = performance.now() + 400;
     }
     function collapse() {
         epoch++; cancelRequest(); cancelCrop();
@@ -446,6 +445,7 @@
         overlay.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); });
         overlay.addEventListener('pointerdown', e => {
             if (e.button !== 0) return;
+            pendingCropPointer = e.pointerId;
             source = Array.from(document.querySelectorAll('canvas[id^="canvas-"]')).find(c => { const r = c.getBoundingClientRect(); return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom && c.width > 0; });
             if (!source) { overlay.querySelector('.formula-crop-tip').textContent = '请在已显示的 PDF 页面内框选 · Esc 取消'; return; }
             bounds = source.getBoundingClientRect(); start = { x: e.clientX, y: e.clientY }; cropPointerId = e.pointerId;
@@ -501,8 +501,15 @@
         overlay.addEventListener('pointercancel', cancelCrop);
         overlay.addEventListener('lostpointercapture', () => { if (start) cancelCrop(); });
     };
+    // 只拦截框选手势在遮罩移除后补发的 click。新的按下、键盘与程序点击独立处理。
+    document.addEventListener('pointerdown', e => {
+        if (e.pointerId === pendingCropPointer) pendingCropPointer = null;
+    }, true);
     document.addEventListener('click', e => {
-        if (cropOverlay || (performance.now() < suppressClickUntil && !modal.contains(e.target))) { e.preventDefault(); e.stopImmediatePropagation(); }
+        const fromCrop = pendingCropPointer !== null && e.detail > 0 &&
+            (e.pointerId == null || e.pointerId === pendingCropPointer);
+        if (fromCrop) pendingCropPointer = null;
+        if (cropOverlay || fromCrop) { e.preventDefault(); e.stopImmediatePropagation(); }
     }, true);
     document.addEventListener('keydown', e => {
         if (e.target.closest?.('#handwriting-whiteboard')) return;

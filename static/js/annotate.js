@@ -1,10 +1,12 @@
         let wheelZoomRafId = 0;
         let pendingWheelZoomDelta = 0;
+        let wheelPoint = null;
 
         function cancelPendingWheelZoom() {
             if (wheelZoomRafId) cancelAnimationFrame(wheelZoomRafId);
             wheelZoomRafId = 0;
             pendingWheelZoomDelta = 0;
+            wheelPoint = null;
         }
 
         // 仅在主阅读容器上挂载非被动滚轮拦截，彻底释放侧栏、导图、对话等全站面板的合成器原生丝滑滚动
@@ -13,12 +15,14 @@
                 e.preventDefault(); 
                 if (!e.deltaY) return;
                 pendingWheelZoomDelta += (e.deltaY > 0 ? -0.1 : 0.1);
+                wheelPoint = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null;
                 if (!wheelZoomRafId) {
                     wheelZoomRafId = requestAnimationFrame(() => {
                         wheelZoomRafId = 0;
                         const delta = pendingWheelZoomDelta;
                         pendingWheelZoomDelta = 0;
-                        if (delta) changeZoom(delta);
+                        if (delta) changeZoom(delta, wheelPoint);
+                        wheelPoint = null;
                     });
                 }
             } else if (e.deltaX !== 0 && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
@@ -1177,6 +1181,7 @@
                 clientHeight: els.container.clientHeight
             };
             state.isZooming = false;
+            els.pagesContainer.classList.remove('pdf-interacting');
             refreshPdfRenderWindow(true, settleMetrics);
 
             // 优先同步重建当前视口页及跨页箭头页的批注；离屏页按每帧 1 页错峰重建，避免长任务掉帧
@@ -1225,7 +1230,7 @@
         }
         window.settleZoomNowIfReady = settleZoomNowIfReady;
 
-        function updateZoom(newScale) {
+        function updateZoom(newScale, point = null) {
             if (!state.pdfDoc || state.pageDimensions.length === 0) return;
             if (newScale > 5.0) newScale = 5.0; 
             if (newScale < 0.5) newScale = 0.5;
@@ -1245,14 +1250,23 @@
             const pagesOffsetTop = els.pagesContainer.offsetTop;
             const pagesClientWidth = els.pagesContainer.clientWidth;
 
-            const centerY = prevScrollTop + (viewportHeight / 2);
+            const rect = container.getBoundingClientRect();
+            const anchorX = point ? point.x - rect.left - container.clientLeft : container.clientWidth / 2;
+            const anchorY = point ? point.y - rect.top - container.clientTop : viewportHeight / 2;
+            const pagesLeft = els.pagesContainer.getBoundingClientRect().left - rect.left - container.clientLeft + prevScrollLeft;
+            const centerY = prevScrollTop + anchorY;
             const offset = centerY - pagesOffsetTop;
             const centerPageNum = pdfPageAtOffset(offset);
             const pageTopY = pdfPageTop(centerPageNum);
-            const currentPageHeight = state.pageDimensions[centerPageNum - 1].height * state.scale + PDF_PAGE_GAP;
-            const centerRatioY = (offset - pageTopY) / currentPageHeight;
+            const dim = state.pageDimensions[centerPageNum - 1];
+            const centerRatioX = (prevScrollLeft + anchorX - pagesLeft - pdfPageLeft(centerPageNum)) / (dim.width * state.scale);
+            // 只缩放纸面坐标。页间距始终为固定 CSS 像素，锚点落在空隙时也保持原距离。
+            const localY = offset - pageTopY;
+            const pageY = Math.max(0, Math.min(dim.height, localY / state.scale));
+            const gapOffset = localY - pageY * state.scale;
 
             state.isZooming = true;
+            if (getSelection()?.isCollapsed) els.pagesContainer.classList.add('pdf-interacting');
             clearTimeout(state.zoomEndTimer);
             beginPdfZoom();
 
@@ -1267,8 +1281,8 @@
             
             // 保持视口中心。若滚轮和抓手同帧发生，使用浏览器实际限幅后的位移
             // 修正两个方向的拖动原点，避免下一次 mousemove 跳回旧位置。
-            const newPageHeight = state.pageDimensions[centerPageNum - 1].height * state.scale + PDF_PAGE_GAP;
-            container.scrollTop = pagesOffsetTop + pdfPageTop(centerPageNum) + newPageHeight * centerRatioY - viewportHeight / 2;
+            container.scrollTop = pagesOffsetTop + pdfPageTop(centerPageNum) + pageY * newScale + gapOffset - anchorY;
+            container.scrollLeft = pagesLeft + pdfPageLeft(centerPageNum) + dim.width * newScale * centerRatioX - anchorX;
             const scrollTop = container.scrollTop;
             if (state.handDrag?.isDragging) {
                 state.handDrag.scrollTop += scrollTop - prevScrollTop;
@@ -1286,7 +1300,7 @@
             state.zoomEndTimer = setTimeout(() => finishZoomSettle(zoomLoadToken), ZOOM_END_SETTLE_MS);
         }
 
-        function changeZoom(delta) { updateZoom(Math.round((state.scale + delta) * 1000) / 1000); }
+        function changeZoom(delta, point) { updateZoom(Math.round((state.scale + delta) * 1000) / 1000, point); }
 
         let toolbarTransitionTimer = 0;
         let lastPageHudToolbarHeight = -1;
@@ -1411,6 +1425,13 @@
                     updateEmptyStateGuideArrow();
                 }
                 window.dispatchEvent(new Event('resize'));
+                if (state.pdfDoc && state.pageDimensions.length) {
+                    layoutPdfWindow();
+                    refreshPdfRenderWindow(true);
+                    lastHudScrollTop = -1;
+                    lastHudViewportHeight = -1;
+                    updateHUDAndOutline();
+                }
             }, 200);
         }
 

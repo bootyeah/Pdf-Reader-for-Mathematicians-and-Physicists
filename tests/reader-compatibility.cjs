@@ -24,15 +24,33 @@ const { chromium } = require(path.join(deps, 'playwright'));
             });
             hashes[variant] = {};
             for (const scale of [1, 2, 3, .5]) {
-                await page.evaluate(scale => { updateZoom(scale); els.container.scrollTop = 0; }, scale);
+                await page.evaluate(scale => { updateZoom(scale); els.container.scrollTop = els.container.scrollLeft = 0; }, scale);
                 await page.waitForFunction(scale => readerTest.renders.some(r => r.scale === scale && r.page === 1 && r.end) && document.getElementById('text-layer-1').textContent.includes('中文阅读测试'), scale);
                 await page.waitForFunction(() => document.querySelector('#link-layer-1 a'));
-                const snapshot = await page.evaluate(() => {
-                    const canvas = document.getElementById('canvas-1');
+                if (scale === 3 && variant === 'current') {
+                    await page.waitForFunction(() => document.querySelector('#page-wrapper-1 .pdf-page-detail'));
+                    assert.ok(await page.evaluate(() => {
+                        const c = document.querySelector('#canvas-1');
+                        return c.width * c.height * 4 <= 64 * 1024 ** 2 && pdfBitmapBudget.used <= pdfBitmapBudget.limit;
+                    }));
+                }
+                const snapshot = await page.evaluate(scale => {
+                    let canvas = document.getElementById('canvas-1');
+                    // Compare the same full-density pixels. At 300% the viewer
+                    // stores them in a separate viewport patch.
+                    if (scale === 3) {
+                        const patch = document.querySelector('#page-wrapper-1 .pdf-page-detail') || canvas;
+                        const crop = document.createElement('canvas');
+                        crop.width = 2200;
+                        crop.height = 1400;
+                        if (patch.width < crop.width || patch.height < crop.height) throw Error('Incomplete detail patch');
+                        crop.getContext('2d').drawImage(patch, 0, 0);
+                        canvas = crop;
+                    }
                     const layer = document.getElementById('text-layer-1');
                     const link = document.querySelector('#link-layer-1 a');
                     return { image: canvas.toDataURL(), text: layer.textContent, link: [link.style.left, link.style.top, link.style.width, link.style.height] };
-                });
+                }, scale);
                 hashes[variant][scale] = { image: crypto.createHash('sha256').update(snapshot.image).digest('hex'), text: snapshot.text, link: snapshot.link };
             }
             if (variant === 'current') {
@@ -47,7 +65,7 @@ const { chromium } = require(path.join(deps, 'playwright'));
         }
         assert.deepEqual(hashes.current, hashes.baseline);
         pass('CJK, math, text selection content and native-link coordinates match the baseline at 50%, 100%, 200% and 300%');
-        pass('Completed PDF bitmap pixel hashes exactly match the baseline at all four scales');
+        pass('Full-page pixel hashes match at 50–200% and the high-resolution viewport matches at 300%');
 
         const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
         page.on('pageerror', e => errors.push(String(e)));

@@ -7,7 +7,7 @@ const { chromium } = require(path.join(process.env.READER_TEST_NODE_MODULES ||
   'node_modules', 'playwright'));
 const root = path.resolve(__dirname, '..');
 const { PDFDocument } = require(path.join(root, 'static/lib/pdf-lib.min.js'));
-const output = path.join(__dirname, 'results/mindmap');
+const output = process.env.READER_TEST_RESULTS || path.join(__dirname, 'results/mindmap');
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');

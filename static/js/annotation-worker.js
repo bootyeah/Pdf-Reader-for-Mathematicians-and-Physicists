@@ -374,6 +374,9 @@ async function resolveInputBuffer(data) {
     }
     if (data.url) {
         const resp = await fetch(data.url);
+        if (data.expectedEtag && resp.headers.get('ETag') && data.expectedEtag !== resp.headers.get('ETag')) {
+            throw new Error('文件版本已变动，请重新打开。');
+        }
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         return await resp.arrayBuffer();
     }

@@ -365,6 +365,9 @@
                     <span id="tab-snippets" class="cursor-pointer text-gray-400 hover:text-orange-500 transition-colors">素材库</span>
                 </h3>                
                 <div class="flex items-center gap-1.5">
+                    <button id="recover-draft-btn" class="hidden p-1 text-amber-600 rounded" title="恢复冲突草稿" aria-label="恢复冲突草稿">
+                        <i class="ph ph-clock-counter-clockwise text-lg"></i>
+                    </button>
                     <button id="import-anno-btn" class="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition" title="导入批注文件 (.json)">
                         <i class="ph ph-upload-simple text-lg"></i>
                     </button>
@@ -485,6 +488,7 @@
                     </button>
                 </div>
             </div>
+            <div id="mindmap-loading" class="px-3 py-2 text-xs text-gray-500" role="status" hidden>正在读取这份 PDF 的思维导图…</div>
             <!-- 导图主视图容器：独立自由平移与缩放，不影响 PDF -->
             <div id="mindmap-viewport" class="flex-1 overflow-hidden relative select-none">
                 <div id="mindmap-canvas" class="absolute will-change-transform" style="transform-origin: 0 0;">

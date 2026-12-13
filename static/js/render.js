@@ -1775,7 +1775,7 @@
         function renderFullscreenWindowList(windows) {
             _fullscreenWindows = Array.isArray(windows) ? windows : [];
             const anyPinned = _fullscreenWindows.some(w => !!(w && w.pinned));
-            _hasReaderPinnedWindows = anyPinned || _fullscreenWindows.some(w => !!(w && w.pinned_by_reader));
+            _hasReaderPinnedWindows = _fullscreenWindows.some(w => w && (w.pinned_here ?? w.pinned_by_reader));
             if (els.fullscreenBtn) {
                 els.fullscreenBtn.classList.toggle('text-blue-600', anyPinned);
                 els.fullscreenBtn.classList.toggle('text-gray-600', !anyPinned);
@@ -1833,7 +1833,8 @@
             const seq = ++_fullscreenSyncSeq;
             if (isPoll) _fullscreenPollInFlight = true;
             try {
-                const resp = await fetch('/api/windows', { cache: 'no-store' });
+                const resp = await fetch('/api/windows', { cache: 'no-store',
+                    headers: { 'X-Reader-Window': window.readerWindowId || '' } });
                 if (!resp.ok) return _fullscreenWindows;
                 const data = await resp.json();
                 if (seq !== _fullscreenSyncSeq) return _fullscreenWindows;
@@ -1853,7 +1854,7 @@
                 const resp = await fetch('/api/windows', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action, hwnd })
+                    body: JSON.stringify({ action, hwnd, owner: window.readerWindowId })
                 });
                 const data = await resp.json().catch(() => null);
                 if (seq !== _fullscreenSyncSeq) return data;
@@ -1869,7 +1870,7 @@
         }
 
         async function unpinAllFullscreenWindows() {
-            const shouldNotify = _hasReaderPinnedWindows || _fullscreenWindows.some(w => !!(w && (w.pinned || w.pinned_by_reader)));
+            const shouldNotify = _hasReaderPinnedWindows;
             const seq = ++_fullscreenSyncSeq;
             _hasReaderPinnedWindows = false;
             stopFullscreenPinMonitor();
@@ -1882,7 +1883,7 @@
                 const resp = await fetch('/api/windows', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'unpin_all' }),
+                    body: JSON.stringify({ action: 'unpin_all', owner: window.readerWindowId }),
                     keepalive: true
                 });
                 const data = await resp.json().catch(() => null);
@@ -1942,7 +1943,7 @@
             stopFullscreenPinMonitor();
             if (_hasReaderPinnedWindows) {
                 try {
-                    navigator.sendBeacon?.('/api/windows', new Blob([JSON.stringify({ action: 'unpin_all' })], { type: 'application/json' }));
+                    navigator.sendBeacon?.('/api/windows', new Blob([JSON.stringify({ action: 'unpin_all', owner: window.readerWindowId })], { type: 'application/json' }));
                 } catch (_) {}
             }
         });

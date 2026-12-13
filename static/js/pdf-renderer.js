@@ -12,7 +12,7 @@ let renderGeneration = 0;
 let repaintPumpFrame = 0;
 
 function isHandDragBusy() {
-    return Boolean(state.handDrag?.isDragging || state.handDrag?.isSpaceDown);
+    return Boolean(state.handDrag?.isDragging && state.handDrag.moving);
 }
 window.isHandDragBusy = isHandDragBusy;
 
@@ -86,9 +86,18 @@ function pumpRepaints() {
         cancelAnimationFrame(repaintPumpFrame);
         repaintPumpFrame = 0;
     }
+    if (repaintQueue.length) {
+        const top = els.container.scrollTop - els.pagesContainer.offsetTop;
+        const bottom = top + els.container.clientHeight;
+        const center = state.pageDimensions.length ? pdfPageAtOffset((top + bottom) / 2) : 0;
+        for (const { job } of repaintQueue) {
+            job.isVisible = isPageInViewport(job.pageNum, top, bottom);
+            job.priority = job.pageNum === center ? 2 : Number(job.isVisible);
+        }
+    }
     if (repaintQueue.length > 1) {
         repaintQueue.sort((a, b) => {
-            const visDiff = (a.job.isVisible ? 0 : 1) - (b.job.isVisible ? 0 : 1);
+            const visDiff = b.job.priority - a.job.priority;
             if (visDiff !== 0) return visDiff;
             return Math.abs(a.job.pageNum - state.currentPhysicalPage) - Math.abs(b.job.pageNum - state.currentPhysicalPage);
         });
@@ -101,28 +110,35 @@ function pumpRepaints() {
             entry.resolve(false);
             continue;
         }
-        if (dragPaused && (entry.detached || !entry.job.isVisible)) {
+        if ((dragPaused && !entry.job.preview) || (document.hidden && !entry.job.isVisible)) {
             i++;
             continue;
         }
-        if (repaintCount >= 1 || (repaintCount > 0 && repaintBytes + entry.bytes > 64 * 1024 * 1024)) break;
+        if (repaintCount >= 1) break;
         repaintQueue.splice(i, 1);
         repaintCount++;
-        repaintBytes += entry.bytes;
-        entry.job.repaintBytes = entry.bytes;
+        // Pixel bytes are reserved only after the job reaches the head.
+        entry.job.acquired = true;
         entry.resolve(true);
     }
 }
+let repaintPumpTimer;
 function schedulePumpRepaints() {
     if (repaintQueue.length === 0 || repaintPumpFrame || isHandDragBusy()) return;
-    repaintPumpFrame = requestAnimationFrame(() => {
+    const run = () => {
+        clearTimeout(repaintPumpTimer);
+        cancelAnimationFrame(repaintPumpFrame);
         repaintPumpFrame = 0;
         pumpRepaints();
-    });
+    };
+    repaintPumpFrame = requestAnimationFrame(run);
+    clearTimeout(repaintPumpTimer);
+    repaintPumpTimer = setTimeout(run, 80);
 }
 function releaseRepaint(job, deferPump = false) {
-    if (!job.repaintBytes) return;
-    repaintBytes -= job.repaintBytes;
+    if (!job.acquired) return;
+    job.acquired = false;
+    repaintBytes -= job.repaintBytes || 0;
     repaintCount--;
     job.repaintBytes = 0;
     if (deferPump && repaintQueue.length > 0 && !isHandDragBusy()) {
@@ -158,6 +174,9 @@ function releasePage(pageNum, allowCache = true) {
 }
 function resetPdfRendering() { if (typeof hideLinkPreview === 'function') hideLinkPreview(true);
     renderGeneration++;
+    clearTimeout(repaintPumpTimer);
+    cancelPdfDetail();
+    els.pagesContainer.classList.remove('pdf-interacting');
     window.cancelPendingWheelZoom?.();
     clearTimeout(state.zoomEndTimer);
     if (repaintPumpFrame) { cancelAnimationFrame(repaintPumpFrame); repaintPumpFrame = 0; }
@@ -248,23 +267,32 @@ function refreshPdfRenderWindow(reclaim = false, knownMetrics = null) {
     for (const pageNum of near) {
         const wrapper = ensurePdfPage(pageNum);
         if (!wrapper) continue;
-        if (dragging || zooming) continue;
-        schedulePageRender(pageNum, isPageInViewport(pageNum, viewTop, viewBottom) ? 0 : 150);
+        if (dragging || zooming) {
+            if (dragging && !pageRenderJobs.has(pageNum) && isPageInViewport(pageNum, viewTop, viewBottom)
+                && !wrapper.querySelector('canvas.block')?.width) renderPageHighQuality(pageNum, false, true);
+            continue;
+        }
+        const visible = isPageInViewport(pageNum, viewTop, viewBottom);
+        if (visible || !document.hidden) schedulePageRender(pageNum, visible ? 0 : 150);
     }
-    if (reclaim && !zooming && !dragging) {
+    if (reclaim || zooming || dragging) {
         for (const pageNum of [...pageWrappers.keys()]) {
-            if (!near.has(pageNum)) releasePage(pageNum);
+            if (!near.has(pageNum) && (!(dragging || zooming) || pageNum < first - 1 || pageNum > last + 1)) releasePage(pageNum);
         }
     }
     refreshDetachedArrows();
 }
-function beginPdfZoom() { if (typeof hideLinkPreview === 'function') hideLinkPreview(true);
+function beginPdfZoom() {
+    cancelPdfDetail();
+    if (typeof hideLinkPreview === 'function') hideLinkPreview(true);
     renderGeneration++;
     for (const pageNum of [...renderTimers.keys()]) clearPageTimer(pageNum);
     for (const pageNum of [...pageRenderJobs.keys()]) cancelPageRendering(pageNum);
     state.pagesRendered.clear();
 }
 function pausePdfWorkForHandDrag() {
+    cancelPdfDetail();
+
     for (const pageNum of [...renderTimers.keys()]) clearPageTimer(pageNum);
     for (const [pageNum, job] of [...pageRenderJobs]) {
         const canvas = document.getElementById(`canvas-${pageNum}`);
@@ -276,6 +304,7 @@ function pausePdfWorkForHandDrag() {
 }
 function resumePdfWorkAfterHandDrag() {
     if (!state.pdfDoc || isHandDragBusy()) return;
+    if (!state.isZooming) els.pagesContainer.classList.remove('pdf-interacting');
     if (state.isZooming) {
         if (typeof window.settleZoomNowIfReady === 'function') {
             window.settleZoomNowIfReady();
@@ -286,11 +315,12 @@ function resumePdfWorkAfterHandDrag() {
     }
     pumpRepaints();
     refreshPdfRenderWindow(true);
+    schedulePdfDetail();
 }
 window.pausePdfWorkForHandDrag = pausePdfWorkForHandDrag;
 window.resumePdfWorkAfterHandDrag = resumePdfWorkAfterHandDrag;
 
-function renderPageHighQuality(pageNum, forceRender = false) {
+function renderPageHighQuality(pageNum, forceRender = false, preview = false) {
     const doc = state.pdfDoc;
     const wrapper = ensurePdfPage(pageNum);
     if (!doc || !wrapper) return Promise.resolve(false);
@@ -301,7 +331,7 @@ function renderPageHighQuality(pageNum, forceRender = false) {
     const viewTop = els.container.scrollTop - els.pagesContainer.offsetTop;
     const viewBottom = viewTop + els.container.clientHeight;
     const isVisible = isPageInViewport(pageNum, viewTop, viewBottom);
-    const job = { doc, wrapper, pageNum, scale: state.scale, loadToken: state.loadToken, generation: renderGeneration, cancelled: false, isVisible };
+    const job = { doc, wrapper, pageNum, preview, forceRender, scale: state.scale, loadToken: state.loadToken, generation: renderGeneration, cancelled: false, isVisible };
     pageRenderJobs.set(pageNum, job);
     job.promise = drawPdfPage(job);
     return job.promise;
@@ -316,13 +346,11 @@ async function drawPdfPage(job) {
         if (!isCurrentRender(job)) return false;
         const viewport = page.getViewport({ scale: job.scale });
         const { wrapper, pageNum } = job;
-        const outputScale = Math.max(window.devicePixelRatio || 1, 2);
-        const width = Math.floor(viewport.width * outputScale);
-        const height = Math.floor(viewport.height * outputScale);
+
         const oldCanvas = document.getElementById(`canvas-${pageNum}`);
         detached = oldCanvas.width > 0 && oldCanvas.height > 0;
         const acquired = await new Promise(resolve => {
-            repaintQueue.push({ job, detached, bytes: Math.max(1, width * height * 4), resolve });
+            repaintQueue.push({ job, resolve });
             pumpRepaints();
         });
         if (!acquired || !isCurrentRender(job)) return false;
@@ -332,31 +360,47 @@ async function drawPdfPage(job) {
         setPdfStyle(wrapper, 'height', viewport.height + 'px');
         setPdfStyle(oldCanvas, 'width', viewport.width + 'px');
         setPdfStyle(oldCanvas, 'height', viewport.height + 'px');
-        targetCanvas = detached ? document.createElement('canvas') : oldCanvas;
-        targetCanvas.width = width;
-        targetCanvas.height = height;
-        targetCanvas.style.width = viewport.width + 'px';
-        targetCanvas.style.height = viewport.height + 'px';
-        const task = page.render({ canvasContext: targetCanvas.getContext('2d'), viewport,
-            transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null });
-        job.task = task;
-        await task.promise;
-        if (!isCurrentRender(job)) return false;
-        if (detached) {
-            // 同一次 JS 执行内交换完整位图。旧画布直到这一刻都保持可见。
-            targetCanvas.id = oldCanvas.id;
-            targetCanvas.className = oldCanvas.className;
-            oldCanvas.replaceWith(targetCanvas);
-            oldCanvas.width = 0;
-            oldCanvas.height = 0;
+        // 抓手可能只取消了文字或链接的构建。复用同一轮已完成的清晰位图，
+        // 不复用预览、失败任务、旧缩放或显式要求重绘的页面。
+        const resumeLayers = detached && !job.forceRender && !job.preview &&
+            oldCanvas._pdfPaintGeneration === job.generation && renderedPageScales.get(pageNum) === job.scale;
+        if (!resumeLayers) {
+            targetCanvas = detached ? document.createElement('canvas') : oldCanvas;
+            const outputScale = pdfBitmapBudget.allocate(targetCanvas, viewport,
+                job.preview ? 1 : Math.max(window.devicePixelRatio || 1, 2),
+                job.preview ? 4 : 64, job.isVisible ? 0 : 72, job.isVisible ? queuePdfWindowRefresh : null);
+            if (!outputScale) return false;
+            job.repaintBytes = targetCanvas.width * targetCanvas.height * 4;
+            repaintBytes += job.repaintBytes;
+            targetCanvas.style.width = viewport.width + 'px';
+            targetCanvas.style.height = viewport.height + 'px';
+            const task = page.render({ canvasContext: targetCanvas.getContext('2d'), viewport,
+                transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null });
+            job.task = task;
+            await task.promise;
+            if (!isCurrentRender(job)) return false;
+            if (detached) {
+                // 同一次 JS 执行内交换完整位图。旧画布直到这一刻都保持可见。
+                targetCanvas.id = oldCanvas.id;
+                targetCanvas.className = oldCanvas.className;
+                oldCanvas.replaceWith(targetCanvas);
+                pdfBitmapBudget.release(oldCanvas);
+            }
+            if (job.preview) renderedPageScales.delete(pageNum);
+            else {
+                targetCanvas._pdfPaintGeneration = job.generation;
+                renderedPageScales.set(pageNum, job.scale);
+            }
         }
+        state.pagesRendered.delete(pageNum);
         wrapper._pdfCompleteScale = 0;
-        renderedPageScales.set(pageNum, job.scale);
+        job.painted = true;
         releaseRepaint(job, true);
         if (state.firstPagePaint && !state.firstPagePaint.settled && pageIntersectsRoot(wrapper)) {
             state.firstPagePaint.settled = true;
             state.firstPagePaint.resolve(true);
         }
+        if (job.preview) return true;
         const annoView = wrapper._annotationView;
         if (!annoView || annoView._pdZooming || annoView.scale !== job.scale || annoView.width !== viewport.width || annoView.height !== viewport.height) {
             renderAnnotations(pageNum);
@@ -382,7 +426,7 @@ async function drawPdfPage(job) {
             textLayer.style.setProperty('--scale-factor', job.scale);
             textLayer.replaceChildren();
             job.textTask = typeof renderPrecisionTextLayer === 'function'
-                ? renderPrecisionTextLayer(page, textContent, textLayer, viewport)
+                ? renderPrecisionTextLayer(page, textContent, textLayer, viewport, job.priority)
                 : pdfjsLib.renderTextLayer({ textContentSource: textContent, container: textLayer, viewport, textDivs: [] });
             textPromise = job.textTask.promise.then(() => {
                 if (typeof renderPrecisionTextLayer === 'function' && isCurrentRender(job)) {
@@ -416,7 +460,7 @@ async function drawPdfPage(job) {
         return false;
     } finally {
         // 已交换到 DOM 的画布绝不能释放；取消/失败时仅回收未展示的临时画布。
-        if (detached && targetCanvas && !targetCanvas.isConnected) { targetCanvas.width = 0; targetCanvas.height = 0; }
+        if (targetCanvas && !job.painted) pdfBitmapBudget.release(targetCanvas);
         releaseRepaint(job, false);
         if (pageRenderJobs.get(job.pageNum) === job) pageRenderJobs.delete(job.pageNum);
         if (page) {
@@ -426,12 +470,94 @@ async function drawPdfPage(job) {
                 cleanupPdfPageSafely(job.doc, job.pageNum, page, job);
             }
         }
+        if (!job.cancelled && job.wrapper.isConnected && state.loadToken === job.loadToken) {
+            if (job.preview && !isHandDragBusy()) schedulePageRender(job.pageNum, 0);
+            else if (job.painted && job.isVisible) schedulePdfDetail();
+        }
         if (job.retry && !job.cancelled && state.loadToken === job.loadToken && renderGeneration === job.generation &&
             job.wrapper.isConnected && pageIntersectsRoot(job.wrapper, PDF_PRELOAD_MARGIN)) {
             schedulePageRender(job.pageNum, 150);
         }
     }
 }
+
+
+// At extreme zoom keep a bounded full-page preview and one sharp viewport
+// patch. The text, links and annotations continue to use PDF coordinates.
+let pdfDetail = null;
+let detailTimer;
+function cancelPdfDetail(pageNum) {
+    if (pageNum != null && pdfDetail?.pageNum !== pageNum) return;
+    clearTimeout(detailTimer);
+    if (!pdfDetail) return;
+    const { canvas, task } = pdfDetail;
+    pdfDetail = null;
+    if (task) task.cancel();
+    else pdfBitmapBudget.release(canvas);
+    canvas.remove();
+}
+function schedulePdfDetail() {
+    clearTimeout(detailTimer);
+    if (document.hidden || state.isZooming || isHandDragBusy()) return;
+    detailTimer = setTimeout(async () => {
+        if (!state.pdfDoc || document.hidden || state.isZooming || isHandDragBusy()) return;
+        const view = els.container.getBoundingClientRect();
+        const pageNum = pdfPageAtOffset(els.container.scrollTop - els.pagesContainer.offsetTop + els.container.clientHeight / 2);
+        const wrapper = pageWrappers.get(pageNum);
+        const page = hotPdfPages.get(pageNum)?.page;
+        if (!wrapper || !page || wrapper._pdfCompleteScale !== state.scale) return;
+        const rect = wrapper.getBoundingClientRect();
+        const dpr = Math.max(2, devicePixelRatio || 1);
+        const base = wrapper.querySelector('canvas.block');
+        if (base.width >= rect.width * dpr - 1) return;
+        const x = Math.max(0, Math.floor(view.left - rect.left - 48));
+        const y = Math.max(0, Math.floor(view.top - rect.top - 48));
+        const width = Math.min(rect.width - x, view.width + 96);
+        const height = Math.min(rect.height - y, view.height + 96);
+        if (width < 1 || height < 1) return;
+        const key = [pageNum, state.scale, x, y, width, height].join(':');
+        if (pdfDetail?.key === key) return;
+        cancelPdfDetail();
+        const canvas = document.createElement('canvas');
+        const ratio = pdfBitmapBudget.allocate(canvas, { width, height }, dpr, 24, 16);
+        if (ratio <= base.width / rect.width) return pdfBitmapBudget.release(canvas);
+        const detail = pdfDetail = { key, canvas, pageNum };
+        canvas.className = 'pdf-page-detail';
+        canvas.style.cssText = 'left:' + x + 'px;top:' + y + 'px;width:' + width + 'px;height:' + height + 'px';
+        try {
+            detail.task = page.render({ canvasContext: canvas.getContext('2d'),
+                viewport: page.getViewport({ scale: state.scale }),
+                transform: [ratio, 0, 0, ratio, -x * ratio, -y * ratio] });
+            await detail.task.promise;
+            detail.task = null;
+            if (pdfDetail === detail && base.isConnected) base.after(canvas);
+        } catch (error) {
+            if (pdfDetail === detail) console.warn('视口高清补绘失败', error);
+        } finally {
+            if (!canvas.isConnected) {
+                pdfBitmapBudget.release(canvas);
+                if (pdfDetail === detail) pdfDetail = null;
+            }
+        }
+    }, 135);
+}
+els.container.addEventListener('scroll', schedulePdfDetail, { passive: true });
+function resumeVisiblePdf() {
+    if (!state.pdfDoc || document.hidden || !state.pageDimensions.length) return;
+    if (state.isZooming && !isHandDragBusy()) window.settleZoomNowIfReady?.();
+    pumpRepaints();
+    refreshPdfRenderWindow(true);
+    schedulePdfDetail();
+}
+window.addEventListener('focus', resumeVisiblePdf);
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        cancelPdfDetail();
+        for (const pageNum of [...renderTimers.keys()]) clearPageTimer(pageNum);
+        for (const [n, job] of [...pageRenderJobs]) if (!job.isVisible) cancelPageRendering(n);
+        for (const n of [...cachedPdfPages.keys()]) evictCachedPdfPage(n);
+    } else resumeVisiblePdf();
+});
 
 async function renderNativeLinks(page, pageNum, viewport, isCurrent, loadToken = state.loadToken) {
     const div = document.getElementById(`link-layer-${pageNum}`);

@@ -66,6 +66,8 @@
     let videoBlobUrl = null;
     let playlist = [];
     let playlistIndex = -1;
+    let suspendedPlayback = null;
+    let releaseVideoTimer;
     let videoFolder = '';
     let pickingVideo = false;
     let subtitleBlobUrl = null;
@@ -1078,7 +1080,7 @@
                 biliActual.title = data.quality < Number(biliQuality.value) ?
                     (data.loggedIn ? '按账号与视频实际可用的清晰度播放' : '扫码登录后重试高清') : '';
             }
-            const resume = resumeCurrent ? { time: video.currentTime, paused: video.paused,
+            const resume = resumeCurrent ? suspendedPlayback || { time: video.currentTime, paused: video.paused,
                 crop: cropRegion && Object.assign({}, cropRegion) } : null;
             biliRequest = null;
             playlist = items;
@@ -1171,6 +1173,8 @@
 
     function loadVideo(file, resume) {
         if (!file) return;
+        suspendedPlayback = null;
+        clearTimeout(releaseVideoTimer);
         if (file.kind !== 'bilibili') { biliActual.textContent = ''; biliActual.title = ''; }
 
         clearCrop();
@@ -1179,7 +1183,7 @@
         if (videoBlobUrl) { URL.revokeObjectURL(videoBlobUrl); videoBlobUrl = null; }
         if (!resume) clearSubtitle();
 
-        const rate = video.playbackRate;
+        const rate = resume?.rate || video.playbackRate;
         if (restorePlaybackListener) video.removeEventListener('loadedmetadata', restorePlaybackListener);
         restorePlaybackListener = null;
         if (dashPlayer) {
@@ -1531,8 +1535,24 @@
         if (curTop > maxTop) panel.style.top = maxTop + 'px';
     }
 
+    function suspendPlayback() {
+        if (panelVisible || !video || !playlist[playlistIndex] || suspendedPlayback) return;
+        suspendedPlayback = { time: video.currentTime, paused: true, rate: video.playbackRate,
+            crop: cropRegion && Object.assign({}, cropRegion) };
+        if (restorePlaybackListener) video.removeEventListener('loadedmetadata', restorePlaybackListener);
+        restorePlaybackListener = null;
+        const oldPlayer = dashPlayer;
+        dashPlayer = null;
+        oldPlayer?.reset();
+        video.removeAttribute('src');
+        video.load();
+        if (videoBlobUrl) URL.revokeObjectURL(videoBlobUrl);
+        videoBlobUrl = null;
+    }
+
     function showPanel() {
         ensureDom();
+        clearTimeout(releaseVideoTimer);
         if (!panelVisible) {
             panel.style.display = 'flex';
             panelVisible = true;
@@ -1554,6 +1574,7 @@
                 clampViewportBounds();
                 window.FloatingWindowLayers?.resetViewportBase(panel);
             }
+            if (suspendedPlayback && !biliRequest) playPlaylistItem(playlistIndex, playlist, true);
         }
         updateHint();
         updateCropLayout();
@@ -1567,6 +1588,10 @@
         syncToolbarButton(false);
         // 收起时若正在播放则暂停，避免「看不见却有声音」
         if (video && !video.paused) video.pause();
+        biliRequest?.abort();
+        biliRequest = null;
+        clearTimeout(releaseVideoTimer);
+        if (playlist[playlistIndex]) releaseVideoTimer = setTimeout(suspendPlayback, 60000);
         refreshCropPreview();
     }
 

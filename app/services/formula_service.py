@@ -169,25 +169,29 @@ def recognize(body, deepseek=None):
         _ocr_slots.release()
 
 
-def _close(sid):
+def _close(sid, *, idle_unpaired_only=False):
     with _lock:
-        entry = _sessions.pop(sid, None)
-        if entry:
-            entry['closed'] = True
-    if entry:
-        if entry.get('tunnel'):
-            entry['tunnel'].stop()
-        app = entry['server'].app
-        app.set_mode('pc', save=False)
-        with app.ws_lock:
-            clients = list(app.ws_clients.values())
-        for sock, _ in clients:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-                sock.close()
-            except OSError:
-                pass
-        entry['server'].stop()
+        entry = _sessions.get(sid)
+        if not entry:
+            return
+        # online_ts 在手机首次访问时写入。之后即使两端同时休眠，也保留原令牌、画板和隧道。
+        if idle_unpaired_only and (entry['server'].app.online_ts or time.monotonic() - entry['seen'] <= 1800):
+            return
+        _sessions.pop(sid)
+        entry['closed'] = True
+    if entry.get('tunnel'):
+        entry['tunnel'].stop()
+    app = entry['server'].app
+    app.set_mode('pc', save=False)
+    with app.ws_lock:
+        clients = list(app.ws_clients.values())
+    for sock, _ in clients:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+        except OSError:
+            pass
+    entry['server'].stop()
 
 
 def close_all():
@@ -259,11 +263,9 @@ def _reap():
 
 def _reap_idle():
     with _lock:
-        stale = [sid for sid, entry in _sessions.items()
-                 if time.monotonic() - entry['seen'] > 1800
-                 and not entry['server'].app.is_online(timeout=1800)]
-    for sid in stale:
-        _close(sid)
+        ids = list(_sessions)
+    for sid in ids:
+        _close(sid, idle_unpaired_only=True)
 
 
 def _set_engine(entry, engine, deepseek):

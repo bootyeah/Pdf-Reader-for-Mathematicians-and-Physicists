@@ -213,25 +213,75 @@
         return { em: sum, matchedChars };
     }
 
-    function renderPrecisionTextLayer(page, textContent, container, viewport) {
+    // A dense page can expand 64 PDF items into thousands of positioned
+    // spans. Inserting them all at once makes the next layout a long task.
+    // Share one insertion budget across pages, favouring the current viewport.
+    const textBatches = [];
+    let textFrame = 0, textDeadline = 0;
+    function queueTextBatch(callback, priority, cancelled) {
+        textBatches.push({ callback, priority, cancelled });
+        if (textFrame) return;
+        function next() {
+            clearTimeout(textDeadline);
+            cancelAnimationFrame(textFrame);
+            textDeadline = textFrame = 0;
+            // Cancellations must not consume a frame each after a long drag.
+            for (let i = textBatches.length - 1; i >= 0; i--) {
+                if (textBatches[i].cancelled()) textBatches.splice(i, 1)[0].callback();
+            }
+            let index = 0;
+            for (let i = 1; i < textBatches.length; i++) {
+                if (textBatches[i].priority > textBatches[index].priority) index = i;
+            }
+            const batch = textBatches.splice(index, 1)[0];
+            if (textBatches.length) schedule();
+            batch?.callback();
+        }
+        function schedule() {
+            textFrame = requestAnimationFrame(next);
+            textDeadline = setTimeout(next, 80);
+        }
+        schedule();
+    }
+
+    async function installTextLayer(container, frag, cancelled, priority) {
+        spanGeoCache.delete(container);
+        if (frag.childNodes.length <= 640 || !container.isConnected) {
+            container.replaceChildren(frag);
+            return;
+        }
+        container.replaceChildren();
+        while (frag.firstChild) {
+            await new Promise(resolve => queueTextBatch(resolve, priority, cancelled));
+            if (cancelled() || !container.isConnected) return;
+            const chunk = document.createDocumentFragment();
+            for (let i = 0; i < 320 && frag.firstChild; i++) chunk.appendChild(frag.firstChild);
+            spanGeoCache.delete(container);
+            container.appendChild(chunk);
+        }
+    }
+
+    function renderPrecisionTextLayer(page, textContent, container, viewport, priority = 1) {
         let cancelled = false;
+        let fallback;
         const task = {
-            cancel() { cancelled = true; },
-            promise: Promise.resolve().then(() => {
+            cancel() { cancelled = true; fallback?.cancel?.(); },
+            promise: Promise.resolve().then(async () => {
                 if (cancelled || !container || !textContent || !viewport) return;
                 try {
-                    renderSync(page, textContent, container, viewport);
+                    await renderInBatches(page, textContent, container, viewport, () => cancelled, priority);
                 } catch (err) {
                     if (cancelled) return;
                     console.warn('高精度文本层渲染回退至默认实现:', err);
                     container.replaceChildren();
                     if (typeof pdfjsLib !== 'undefined' && pdfjsLib.renderTextLayer) {
-                        return pdfjsLib.renderTextLayer({
+                        fallback = pdfjsLib.renderTextLayer({
                             textContentSource: textContent,
                             container,
                             viewport,
                             textDivs: []
-                        }).promise;
+                        });
+                        return fallback.promise;
                     }
                 }
             })
@@ -239,7 +289,7 @@
         return task;
     }
 
-    function renderSync(page, textContent, container, viewport) {
+    async function renderInBatches(page, textContent, container, viewport, cancelled, priority) {
         if (typeof pdfjsLib !== 'undefined' && typeof pdfjsLib.setLayerDimensions === 'function') {
             pdfjsLib.setLayerDimensions(container, viewport);
         }
@@ -291,7 +341,15 @@
             return meta;
         }
 
+        let sliceStart = performance.now();
         for (let idx = 0; idx < items.length; idx++) {
+            if (idx && !(idx % 4) && performance.now() - sliceStart >= 4) {
+                if (globalThis.scheduler?.yield) await scheduler.yield();
+                else await new Promise(resolve => setTimeout(resolve, 0));
+                if (cancelled()) return;
+                sliceStart = performance.now();
+                prevCtxFont = ''; // the measurement canvas is shared between tasks
+            }
             const item = items[idx];
             if (item.str === undefined) continue;
             const style = styles[item.fontName] || { fontFamily: 'sans-serif', vertical: false };
@@ -464,8 +522,7 @@
         const endOfContent = document.createElement('div');
         endOfContent.className = 'endOfContent';
         frag.appendChild(endOfContent);
-        spanGeoCache.delete(container);
-        container.replaceChildren(frag);
+        await installTextLayer(container, frag, cancelled, priority);
     }
 
     // ---------- 拖选稳定器：修正空白区跳选与空格/边界起拖丢锚点 ----------

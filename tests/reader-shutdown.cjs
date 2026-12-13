@@ -139,4 +139,4 @@ async function native() {
     } finally { await browser.close(); await fixture.stop(); }
 }
 
-(async () => { await frontend(); await native(); })().catch(error => { console.error(error); process.exitCode = 1; });
+(async () => { await frontend(); if (process.argv.includes('--native')) await native(); })().catch(error => { console.error(error); process.exitCode = 1; });

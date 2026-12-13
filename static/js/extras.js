@@ -48,11 +48,12 @@ async function _requestServerShutdown(token) {
     } catch (_) {}
 }
 
-function _broadcastShutdown(token) {
-    const message = { action: 'APP_SHUTDOWN', token };
+function _broadcastShutdown(token, action, ok) {
+    const message = { action, token, sender: tabId, ok };
     try { _readerShutdownChannel?.postMessage(message); } catch (_) {}
     try { localStorage.setItem('reader_app_shutdown_trigger', JSON.stringify(message)); } catch (_) {}
-    // Notify child pages before closing, so their local draft writes can finish.
+    // postMessage also reaches same-origin children without BroadcastChannel.
+    pruneReaderWindows();
     for (const child of window._readerChildWindows || []) {
         try { if (child && !child.closed) child.postMessage(message, location.origin); } catch (_) {}
     }
@@ -85,59 +86,160 @@ function _closeCurrentReaderTab() {
     }, 4000);
 }
 
-async function _handleRemoteShutdown(token) {
-    if (!_markReaderClosing(token)) return;
-    try { await saveAnnotationsToStorage(); } catch (_) {}
-    try { window.PhoneHandwriting?.stop?.(); } catch (_) {}
-    _closeCurrentReaderTab();
+// A held Web Lock records a live tab even if its timers are throttled.
+const tabId = _newShutdownToken();
+window.readerWindowId = tabId;
+const tabLockPrefix = 'reader-window:';
+let releaseRegistration;
+function registerReader() {
+    if (!navigator.locks) return;
+    navigator.locks.request(tabLockPrefix + tabId, () => new Promise(resolve => {
+        releaseRegistration = resolve;
+    })).catch(() => {});
+}
+registerReader();
+window.addEventListener('pageshow', e => { if (e.persisted) registerReader(); });
+// A tab closed with Ctrl+W cannot wait for asynchronous IndexedDB writes.
+// Ask the browser to guard only the interval in which edits are still volatile.
+window.addEventListener('beforeunload', event => {
+    if (_readerClosingToken) return;
+    if (state.pdfDoc) commitEditors();
+    if (state.isSaving || failedDrafts.size || (state.unsavedChanges &&
+        (annotationStorageWrites.size || pageGridStorageWrites.size))) {
+        event.preventDefault();
+        event.returnValue = '';
+    }
+});
+window.addEventListener('pagehide', () => {
+    releaseRegistration?.();
+    if (!_readerClosingToken && state.pdfDoc) {
+        commitEditors();
+        if (state.unsavedChanges) saveAnnotationsToStorage();
+        if (state.pageGridsDirty) savePageGridsToStorage();
+    }
+});
+
+let preparation = null;
+window.readerExitPending = () => Boolean(preparation || _readerClosingToken);
+function commitEditors() {
+    if (state.isEditingNote) commitNoteEdit();
+    window.MindMap?.commitActiveEdit?.();
+    if (state.resizingText) finishTextResize();
 }
 
-if (_readerShutdownChannel) {
-    _readerShutdownChannel.onmessage = e => {
-        if (e.data?.action === 'APP_SHUTDOWN') _handleRemoteShutdown(e.data.token);
-    };
+function cancelPreparation(token) {
+    if (preparation?.token !== token || _readerClosingToken) return;
+    clearTimeout(preparation.expiry);
+    document.body.inert = preparation.wasInert;
+    preparation = null;
+    _readerExitRequested = false;
+    if (els.closeAppBtn) els.closeAppBtn.disabled = false;
 }
+
+async function prepareForExit(record) {
+    commitEditors();
+    document.body.inert = true;
+    // 开始退出时的保存可能在枚举窗口的间隙结束，也要核对它的结果。
+    const writes = await Promise.all([record.activeSave, flushPendingSpaceSave(), _activeSavePromise]);
+    if (writes.includes(false)) throw new Error('PDF 写入未完成，已取消退出。请核对后重试。');
+    if (state.isSaving) throw new Error('有窗口正在保存。');
+    if (state.pdfDoc && state.annotationsLoading) await state.annotationsReady;
+    if (preparation !== record) return false;
+    const saved = await Promise.all([saveAnnotationsToStorage(), savePageGridsToStorage()]);
+    if (saved.includes(false) || !await flushDraftWrites()) throw new Error('草稿保存失败或存在版本冲突。');
+    if (typeof CloudSync !== 'undefined') {
+        await Promise.race([CloudSync.flushQueue(), new Promise(resolve => setTimeout(resolve, 8000))]);
+    }
+    return preparation === record && !state.isSaving;
+}
+
+function startPreparation(token) {
+    const record = { token, activeSave: _activeSavePromise, wasInert: document.body.inert, waiting: new Set(), replies: new Map() };
+    preparation = record;
+    record.expiry = setTimeout(() => cancelPreparation(token), 30000);
+    return record;
+}
+
+async function handleShutdownMessage(message) {
+    const { action, token, sender, ok } = message || {};
+    if (!/^[a-f0-9]{32}$/.test(token || '') || !sender || sender === tabId || _readerClosingToken) return;
+    if (action === 'EXIT_PREPARE') {
+        if (preparation?.token === token) return;
+        if (preparation) return _broadcastShutdown(token, 'EXIT_READY', false);
+        const record = startPreparation(token);
+        _broadcastShutdown(token, 'EXIT_PRESENT');
+        try { record.ready = await prepareForExit(record); }
+        catch (error) { console.warn('准备退出失败', error); }
+        if (preparation === record) _broadcastShutdown(token, 'EXIT_READY', !!record.ready);
+        return;
+    }
+    if (preparation?.token !== token) return;
+    if (action === 'EXIT_CANCEL') return cancelPreparation(token);
+    if (action === 'EXIT_PRESENT') preparation.waiting.add(sender);
+    if (action === 'EXIT_READY') preparation.replies.set(sender, ok);
+    if (action === 'APP_SHUTDOWN' && preparation.ready && _markReaderClosing(token)) {
+        window.PhoneHandwriting?.stop?.();
+        _closeCurrentReaderTab();
+    }
+}
+
+if (_readerShutdownChannel) _readerShutdownChannel.onmessage = e => handleShutdownMessage(e.data);
 window.addEventListener('storage', e => {
     if (e.key !== 'reader_app_shutdown_trigger') return;
-    try {
-        const message = JSON.parse(e.newValue);
-        if (message?.action === 'APP_SHUTDOWN') _handleRemoteShutdown(message.token);
-    } catch (_) {}
+    try { handleShutdownMessage(JSON.parse(e.newValue)); } catch (_) {}
 });
 window.addEventListener('message', e => {
-    if (e.origin !== location.origin) return;
-    if (e.data?.action === 'APP_SHUTDOWN' || e.data?.type === 'APP_SHUTDOWN') _handleRemoteShutdown(e.data.token);
+    if (e.origin === location.origin) handleShutdownMessage(e.data);
 });
 
 async function closeAppAndServer() {
-    if (_readerExitRequested || _readerClosingToken) return;
-    if (typeof flushPendingSpaceSave === 'function') {
-        await flushPendingSpaceSave();
-    }
-    if (state.isSaving) {
-        alert('正在保存，请等保存完成后再关闭。');
-        return;
-    }
-    if (state.unsavedChanges && !confirm('检测到当前有未保存的修改，是否确定关闭页面并退出后台引擎？')) return;
+    if (preparation || _readerClosingToken || _readerExitRequested) return;
+    if (state.isSaving && !_activeSavePromise) return alert('正在保存，请等保存完成后再关闭。');
+    commitEditors();
+    if (state.unsavedChanges && !confirm('检测到未保存的修改，保留本地草稿并退出所有阅读器窗口？')) return;
     _readerExitRequested = true;
     if (els.closeAppBtn) els.closeAppBtn.disabled = true;
-    try { await saveAnnotationsToStorage(); } catch (_) {}
-    if (typeof CloudSync !== 'undefined') {
-        try {
-            await Promise.race([CloudSync.flushQueue(), new Promise(resolve => setTimeout(resolve, 8000))]);
-        } catch (_) {}
-    }
-    if (state.isSaving) {
-        _readerExitRequested = false;
-        if (els.closeAppBtn) els.closeAppBtn.disabled = false;
-        alert('正在保存，请等保存完成后再关闭。');
-        return;
-    }
     const token = _newShutdownToken();
-    if (!_markReaderClosing(token)) return;
-    _broadcastShutdown(token);
-    await _requestServerShutdown(token);
-    _closeCurrentReaderTab();
+    const record = startPreparation(token);
+    const deadline = Date.now() + 20000;
+    const timeoutMessage = '部分窗口没有确认草稿保存成功，已取消退出。请检查其他阅读器窗口后重试。';
+    let timer;
+    try {
+        async function findPeers() {
+            if (!navigator.locks?.query) return;
+            for (const lock of (await navigator.locks.query()).held) {
+                if (lock.name.startsWith(tabLockPrefix) && lock.name !== tabLockPrefix + tabId) {
+                    record.waiting.add(lock.name.slice(tabLockPrefix.length));
+                }
+            }
+        }
+        await findPeers();
+        _broadcastShutdown(token, 'EXIT_PREPARE');
+        const ownReady = await Promise.race([prepareForExit(record), new Promise(resolve => {
+            timer = setTimeout(() => resolve(false), 20000);
+        })]);
+        if (!ownReady) throw new Error(timeoutMessage);
+        await new Promise(resolve => setTimeout(resolve, navigator.locks ? 80 : 500));
+        await findPeers();
+        while (true) {
+            if (preparation !== record || Date.now() > deadline || [...record.replies.values()].includes(false)) {
+                throw new Error(timeoutMessage);
+            }
+            if ([...record.waiting].every(id => record.replies.get(id))) break;
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        if (!_markReaderClosing(token)) return;
+        _broadcastShutdown(token, 'APP_SHUTDOWN');
+        window.PhoneHandwriting?.stop?.();
+        await _requestServerShutdown(token);
+        _closeCurrentReaderTab();
+    } catch (error) {
+        _broadcastShutdown(token, 'EXIT_CANCEL');
+        cancelPreparation(token);
+        alert(error.message || timeoutMessage);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 if (els.closeAppBtn) {
@@ -186,9 +288,7 @@ function scheduleSpaceSave(delayMs = 450) {
             _spaceSaveTimer = setTimeout(tick, 220);
             return;
         }
-        if (!state.isSaving) {
-            performSave();
-        }
+        performSave();
     };
     _spaceSaveTimer = setTimeout(tick, delayMs);
 }
@@ -197,48 +297,80 @@ async function flushPendingSpaceSave() {
     if (_spaceSaveTimer === null) return;
     const expectedToken = _spaceSaveLoadToken;
     cancelPendingSpaceSave();
-    if (state.loadToken === expectedToken && state.pdfDoc && state.unsavedChanges && !state.isSaving) {
-        await performSave();
+    if (state.loadToken === expectedToken && state.pdfDoc && state.unsavedChanges) {
+        return performSave();
     }
 }
 window.flushPendingSpaceSave = flushPendingSpaceSave;
 
 // 🛡️ 保存重入闸门：大文件编码 + 写盘需要数秒，期间保存按钮 / Ctrl+S / 空格 都可能再次触发，
 //    两个保存并发会对同一份 PDF 做两次「截断 + 写入」，足以写坏你唯一的那份文件。
-async function performSave() {
+let _activeSavePromise = null;
+let queuedSaveToken = null;
+function performSave() {
     cancelPendingSpaceSave();
-    if (state.isSaving || !state.pdfDoc) return;
+    if (!state.pdfDoc) return;
+    if (_activeSavePromise) {
+        queuedSaveToken = state.loadToken;
+        return _activeSavePromise;
+    }
+    if (state.isSaving) return;
     state.isSaving = true;
     els.saveStatusBtn.disabled = true;
+    _activeSavePromise = drainSaveRequests(state.loadToken);
+    return _activeSavePromise;
+}
+
+async function drainSaveRequests(token) {
     try {
-        const saveLoadToken = state.loadToken;
-        window.MindMap?.commitActiveEdit?.();
-        await state.annotationsReady;
-        if (state.loadToken !== saveLoadToken) return;
-        window.MindMap?.commitActiveEdit?.();
-        if (state.isEditingNote) {
-            const anno = commitNoteEdit();
-            if (anno) renderNotePreview(els.noteInput.value, anno, state.activePageNum);
-        }
-        if (state.currentPhysicalPage > 0) {
-            state.annotations.settings ||= {};
-            state.annotations.settings.lastPage = state.currentPhysicalPage;
-        }
-        saveAnnotationsToStorage();
-        if (typeof savePageGridsToStorage === 'function') savePageGridsToStorage();
-        const context = {
-            loadToken: saveLoadToken, rawFile: state.rawFile,
-            fileHandle: state.fileHandle, localPath: state.localFilePath,
-            fileName: state.fileName, fingerprint: state.fingerprint,
-            annotations: JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations),
-            pageGrids: JSON.stringify(typeof serializePageGridsClean === 'function' ? serializePageGridsClean(state.pageGrids) : (state.pageGrids || {}))
-        };
-        if (typeof CloudSync !== 'undefined') CloudSync.upload();
-        await performSaveInner(context);
+        let saved;
+        do {
+            queuedSaveToken = null;
+            saved = await saveDocumentSnapshot(token);
+            token = queuedSaveToken;
+        } while (token != null && state.loadToken === token && state.pdfDoc && state.unsavedChanges);
+        return saved === true;
+    } catch (error) {
+        console.error('保存任务失败', error);
+        if (state.loadToken === token) alert('保存没有完成，请重试。' + error.message);
+        return false;
     } finally {
+        _activeSavePromise = null;
         state.isSaving = false;
         els.saveStatusBtn.disabled = !state.pdfDoc;
     }
+}
+
+async function saveDocumentSnapshot(saveLoadToken) {
+    window.MindMap?.commitActiveEdit?.();
+    await state.annotationsReady;
+    if (state.loadToken !== saveLoadToken) return;
+    window.MindMap?.commitActiveEdit?.();
+    if (state.isEditingNote) {
+        const anno = commitNoteEdit();
+        if (anno) renderNotePreview(els.noteInput.value, anno, state.activePageNum);
+    }
+    if (state.currentPhysicalPage > 0) {
+        state.annotations.settings ||= {};
+        state.annotations.settings.lastPage = state.currentPhysicalPage;
+    }
+    const drafts = Promise.all([saveAnnotationsToStorage(), savePageGridsToStorage()]);
+    const context = {
+        loadToken: saveLoadToken, rawFile: state.rawFile, expectedEtag: state.rawFile?.__etag || '',
+        fileHandle: state.fileHandle, localPath: state.localFilePath,
+        fileName: state.fileName, fingerprint: state.fingerprint,
+        annotations: JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations),
+        pageGrids: JSON.stringify(typeof serializePageGridsClean === 'function' ? serializePageGridsClean(state.pageGrids) : (state.pageGrids || {}))
+    };
+    await drafts;
+    if (state.loadToken !== saveLoadToken) return;
+    if (draftSession.conflict || draftSession.readError) {
+        queuedSaveToken = null;
+        alert('当前文档有未核对的版本或读取失败，已暂停覆盖保存。请重新打开文档后核对草稿。');
+        return;
+    }
+    await performSaveInner(context);
+    return context.written === true;
 }
 
 async function encodeSavedPdfBytes(context, isCurrent = () => true) {
@@ -247,7 +379,7 @@ async function encodeSavedPdfBytes(context, isCurrent = () => true) {
             const payload = context.rawFile?.__streamUrl
                 ? {
                     action: 'save',
-                    url: context.rawFile.__streamUrl,
+                    url: context.rawFile.__streamUrl, expectedEtag: context.expectedEtag,
                     fingerprint: context.fingerprint,
                     annotations: context.annotations,
                     pageGrids: context.pageGrids
@@ -263,6 +395,7 @@ async function encodeSavedPdfBytes(context, isCurrent = () => true) {
             return data?.pdfBytes || null;
         } catch (workerErr) {
             if (!isCurrent()) return null;
+            if (workerErr.name === 'TimeoutError') throw workerErr;
             console.warn('保存 worker 不可用，回退至主线程编码:', workerErr);
         }
     }
@@ -304,6 +437,13 @@ async function encodeSavedPdfBytes(context, isCurrent = () => true) {
 async function performSaveInner(context) {
     const isCurrent = () => state.loadToken === context.loadToken;
     if (!context.rawFile && !context.localPath) return;
+    function versionConflict() {
+        if (!isCurrent()) return;
+        queuedSaveToken = null;
+        updateSaveStatus(true);
+        saveAnnotationsToStorage();
+        alert('其他窗口或程序已经修改此 PDF，已停止覆盖。请先导出批注备份，再重新打开核对本地草稿。');
+    }
 
     // 此时用户的“点击”或“Ctrl+S”动作是绝对新鲜的，绝不会触发超时拦截。
     if (context.fileHandle) {
@@ -332,6 +472,7 @@ async function performSaveInner(context) {
             if (!isCurrent()) return;
             if (nextRawFile) state.rawFile = nextRawFile;
             state.fileHandle = handle;
+            context.written = true;
             state.annotationBase = context.annotations;
             state.pageGridBase = context.pageGrids || '{}';
             // 编码/写盘期间仍允许编辑；只清除此次快照实际覆盖的修改。
@@ -341,6 +482,7 @@ async function performSaveInner(context) {
             saveAnnotationsToStorage();
             if (typeof savePageGridsToStorage === 'function') savePageGridsToStorage();
             updateDocMeta();
+            if (typeof CloudSync !== 'undefined') CloudSync.upload({ savedAnnotations: context.annotations });
         }
 
         // 🚀 极速通道：本地路径保存优先走后端 O(1) 增量修订（零前端全书重编码、零百兆上传、零常驻内存副本）
@@ -351,12 +493,13 @@ async function performSaveInner(context) {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        path: localPath,
+                        path: localPath, expectedEtag: context.expectedEtag,
                         fingerprint: context.fingerprint,
                         annotations: context.annotations,
                         pageGrids: context.pageGrids
                     })
                 });
+                if (fastResp.status === 409 || fastResp.status === 412) return versionConflict();
                 if (fastResp.status === 404 || fastResp.status === 501) {
                     needFullFallback = true;
                 } else {
@@ -371,7 +514,7 @@ async function performSaveInner(context) {
                         // 若增量保存使磁盘文件变短（如删除大批注/分格或合并冗余修订），热切换 PDF.js 流长度避免后续懒加载 416 / Bad end offset
                         if (context.rawFile?.__streamUrl && nextBytes > 0 && prevBytes > 0 && nextBytes < prevBytes
                             && typeof window.refreshActiveLocalPdfStream === 'function') {
-                            window.refreshActiveLocalPdfStream(refreshedFile, context.loadToken);
+                            await window.refreshActiveLocalPdfStream(refreshedFile, context.loadToken);
                         }
                         return;
                     }
@@ -396,46 +539,57 @@ async function performSaveInner(context) {
         const blob = new Blob([pdfBytes], { type: 'application/pdf' });
 
         async function writeHandle(handle) {
+            if (handle === context.fileHandle && handle.getFile && context.rawFile?.lastModified) {
+                const current = await handle.getFile();
+                if (current.lastModified !== context.rawFile.lastModified || current.size !== context.rawFile.size) {
+                    versionConflict();
+                    return false;
+                }
+                if (!isCurrent()) return false;
+            }
             const writable = await handle.createWritable();
             try {
                 await writable.write(blob);
                 await writable.close();
+                return true;
             } catch (error) {
                 try { await writable.abort(); } catch (_) {}
                 throw error;
             }
         }
-        function saved(handle = context.fileHandle, savedMeta = null) {
+        async function saved(handle = context.fileHandle, savedMeta = null) {
             const nextBytes = Number(savedMeta?.bytes || blob.size || 0);
-            const nextFile = (localPath && !handle && typeof window.createLocalStreamFile === 'function')
-                ? window.createLocalStreamFile(localPath, context.fileName, nextBytes, savedMeta?.etag || '')
-                : new File([blob], context.fileName, { type: 'application/pdf' });
+            const nextFile = handle?.getFile ? await handle.getFile() :
+                (localPath && !handle && typeof window.createLocalStreamFile === 'function')
+                    ? window.createLocalStreamFile(localPath, context.fileName, nextBytes, savedMeta?.etag || '')
+                    : new File([blob], context.fileName, { type: 'application/pdf' });
             commitSavedState(nextFile, handle);
             // 全量 pdf-lib 重写会改变文件内所有对象偏移，若当前正在 Range 流式读取，必须热切换 PDF.js 文档实例
             if (localPath && !handle && context.rawFile?.__streamUrl
                 && typeof window.refreshActiveLocalPdfStream === 'function') {
-                window.refreshActiveLocalPdfStream(nextFile, context.loadToken);
+                await window.refreshActiveLocalPdfStream(nextFile, context.loadToken);
             }
         }
 
         if (context.fileHandle) {
-            await writeHandle(context.fileHandle);
-            saved();
+            if (await writeHandle(context.fileHandle)) await saved();
         } else if (localPath) {
             // 兜底：当加密/异构 PDF 不适用尾部增量修订时，回退至全量原子替换
             try {
                 const saveUrl = '/api/save-file?path=' + encodeURIComponent(localPath);
                 const saveResp = await fetch(saveUrl, {
                     method: 'POST',
-                    headers: { 
-                        'Content-Type': 'application/octet-stream', 
-                        'X-File-Path': encodeURIComponent(localPath) 
+                    headers: {
+                        'Content-Type': 'application/octet-stream',
+                        ...(context.expectedEtag ? { 'If-Match': context.expectedEtag } : {}),
+                        'X-File-Path': encodeURIComponent(localPath)
                     },
                     body: blob
                 });
+                if (saveResp.status === 409 || saveResp.status === 412) return versionConflict();
                 const saveResult = await saveResp.json();
                 if (saveResp.ok && saveResult.ok) {
-                    saved(null, saveResult);
+                    await saved(null, saveResult);
                 } else {
                     throw new Error(saveResult.error || "未知错误");
                 }
@@ -448,10 +602,9 @@ async function performSaveInner(context) {
                 try {
                     const handle = await window.showSaveFilePicker({ suggestedName: context.fileName, types: [{ description: 'PDF', accept: {'application/pdf': ['.pdf']} }] });
                     if (!isCurrent()) return;
-                    await writeHandle(handle);
-                    saved(handle);
-                } catch (e) { if (isCurrent() && e.name !== 'AbortError') download(blob); }
-            } else download(blob);
+                    if (await writeHandle(handle)) await saved(handle);
+                } catch (e) { if (isCurrent() && e.name !== 'AbortError') await download(blob); }
+            } else await download(blob);
         }
 
         function download(b) { 
@@ -460,7 +613,7 @@ async function performSaveInner(context) {
             l.download = context.fileName; 
             l.click(); 
             setTimeout(() => URL.revokeObjectURL(l.href), 60000);
-            saved(null);
+            return saved(null);
         }
     } catch (err) { 
         console.error(err); 
@@ -714,7 +867,9 @@ function syncHandSurface() {
 
 function endHandDrag({ releaseSpace = false, resume = true } = {}) {
     const drag = state.handDrag;
-    const busy = drag.isDragging || drag.isSpaceDown;
+    const busy = drag.isDragging;
+    clearTimeout(drag.idleTimer);
+    drag.moving = false;
     if (releaseSpace) drag.isSpaceDown = false;
     drag.isDragging = false;
     const pointerId = handPointerId;
@@ -723,7 +878,8 @@ function endHandDrag({ releaseSpace = false, resume = true } = {}) {
         handSurface.releasePointerCapture(pointerId);
     }
     syncHandSurface();
-    if (resume && busy && !drag.isSpaceDown) window.resumePdfWorkAfterHandDrag?.();
+    if (resume && busy) window.resumePdfWorkAfterHandDrag?.();
+    if (!resume) els.pagesContainer.classList.remove('pdf-interacting');
 }
 
 function resetPdfHandDrag({ disableTool = false, resume = true } = {}) {
@@ -795,11 +951,9 @@ window.addEventListener('keydown', (e) => {
         if (document.activeElement && document.activeElement !== document.body) {
             document.activeElement.blur();
         }
-        const wasDragging = state.handDrag.isDragging;
         state.handDrag.isSpaceDown = true;
         syncHandSurface();
         switchToHandCursor();
-        if (!wasDragging) window.pausePdfWorkForHandDrag?.();
         if (spaceSaveToggle?.getAttribute('aria-pressed') !== 'false' && state.unsavedChanges) {
             scheduleSpaceSave();
         }
@@ -852,9 +1006,22 @@ window.addEventListener('mousedown', e => {
     drag.scrollLeft = els.container.scrollLeft;
     drag.scrollTop = els.container.scrollTop;
     drag.isDragging = true;
-    if (!drag.isSpaceDown) window.pausePdfWorkForHandDrag?.();
+    markHandMovement();
     syncHandSurface();
 }, { capture: true });
+
+function markHandMovement() {
+    const drag = state.handDrag;
+    if (!drag.moving) {
+        drag.moving = true;
+        window.pausePdfWorkForHandDrag?.();
+    }
+    clearTimeout(drag.idleTimer);
+    drag.idleTimer = setTimeout(() => {
+        drag.moving = false;
+        if (drag.isDragging) window.resumePdfWorkAfterHandDrag?.();
+    }, 110);
+}
 
 // 3. 鼠标移动：更新滚动条
 window.addEventListener('mousemove', (e) => {
@@ -872,6 +1039,7 @@ window.addEventListener('mousemove', (e) => {
         const dx = e.clientX - state.handDrag.startX;
         const dy = e.clientY - state.handDrag.startY;
 
+        markHandMovement();
         els.container.scrollLeft = state.handDrag.scrollLeft - dx;
         els.container.scrollTop = state.handDrag.scrollTop - dy;
     }

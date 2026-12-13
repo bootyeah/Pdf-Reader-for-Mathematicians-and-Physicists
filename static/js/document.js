@@ -31,15 +31,9 @@
 
                     // 正常接收：包含高级门禁卡的传送方案
                     if (e.data.type === 'TRANSFER_FILE') {
-                        state.fileHandle = e.data.handle || null;
-                        state.localFilePath = null;   // 投递过来的文件只带 文件/句柄，没有磁盘路径
-                        updateDocMeta();
-                        await loadPDFFromFile(e.data.file);
+                        await loadPDFFromFile(e.data.file, { handle: e.data.handle });
                     } 
                     else if (e.data.type === 'TRANSFER_BUFFER') {
-                        state.fileHandle = null;
-                        state.localFilePath = null;
-                        updateDocMeta();
                         
                         // 将二进制流当场重塑为 Blob 对象，伪装成 File 喂给阅读器
                         const blob = new Blob([e.data.buffer], { type: 'application/pdf' });
@@ -282,8 +276,8 @@
             let embeddedGrids = {};
             let localAnnos = {};
             let localDraft = null;
-            let pendingAnnos = null;
-            let pendingDraftMeta = null;
+            const session = draftSession;
+            let pendingDrafts = [];
             let localGrids = {};
             let localGridDraft = null;
             const pendingKey = getPendingDraftKey(file, state.localFilePath);
@@ -298,12 +292,15 @@
                 embeddedAnnos = result.annotations || {};
                 embeddedGrids = result.pageGrids || {};
                 fingerprint = result.fingerprint || '';
+                session.readError = !!result.annotationError;
             } catch (e) {
                 fingerprint = '';
+                session.readError = true;
                 console.warn('文档身份及内嵌批注读取失败，已跳过本地缓存恢复:', e);
             }
             if (isStale()) return;
-            state.fingerprint = fingerprint;
+            state.fingerprint = session.fingerprint = fingerprint;
+            showRecoveryButton(fingerprint);
             if (!isAnnotationTable(embeddedAnnos)) embeddedAnnos = {};
             if (typeof isPageGridTable === 'function' && !isPageGridTable(embeddedGrids)) embeddedGrids = {};
 
@@ -329,24 +326,24 @@
                     localDraft = localAnnos.__readerLocalState;
                     delete localAnnos.__readerLocalState;
                 }
+                session.annos = localDraft?.revision;
                 if (pendingData) {
-                    const parsedPending = typeof pendingData === 'string' ? JSON.parse(pendingData) : pendingData;
-                    if (parsedPending && typeof parsedPending === 'object') {
-                        pendingDraftMeta = parsedPending.__readerPendingState || null;
-                        delete parsedPending.__readerPendingState;
-                        if (isAnnotationTable(parsedPending)) pendingAnnos = parsedPending;
-                    }
+                    const identity = await pendingIdentity(file);
+                    if (isStale()) return;
+                    pendingDrafts = Object.values(pendingData).filter(d =>
+                        d.identity === identity && d.sessionId !== session.id && isAnnotationTable(d.annotations));
                 }
                 if (localGridData) {
                     localGrids = typeof localGridData === 'string' ? JSON.parse(localGridData) : localGridData;
                     localGridDraft = localGrids?.__readerLocalState;
+                    session.grids = localGridDraft?.revision;
                     if (localGrids && typeof localGrids === 'object') delete localGrids.__readerLocalState;
                     if (typeof isPageGridTable === 'function' && !isPageGridTable(localGrids)) localGrids = {};
                 }
 
             } catch (e) { 
                 localAnnos = {}; localDraft = null;
-                pendingAnnos = null; pendingDraftMeta = null;
+                pendingDrafts = [];
                 localGrids = {}; localGridDraft = null;
                 console.warn('本地批注缓存读取失败:', e);
             }
@@ -367,6 +364,9 @@
                     if (!Object.prototype.hasOwnProperty.call(cleanLocalGrids, k)) delete restoredGrids[k];
                 }
                 if (JSON.stringify(restoredGrids) !== state.pageGridBase) updateSaveStatus(true);
+            }
+            for (const draft of pendingDrafts) {
+                if (draft.grids) Object.assign(restoredGrids, cleanGridsMap(draft.grids));
             }
             Object.assign(restoredGrids, liveEditsBeforeRestore);
             state.pageGrids = restoredGrids;
@@ -392,18 +392,10 @@
                     updateSaveStatus(true);
                 } catch (error) { console.warn('本地草稿恢复失败:', error); }
             }
-            const hasInterruptedPendingDraft = Boolean(
-                pendingAnnos &&
-                pendingDraftMeta &&
-                pendingDraftMeta.sessionId !== currentSessionLoadId &&
-                (!pendingDraftMeta.savedAt || (Date.now() - Number(pendingDraftMeta.savedAt)) < 7 * 86400 * 1000)
-            );
-            if (hasInterruptedPendingDraft) {
-                try {
-                    restored = JSON.parse(JSON.stringify(cleanAnnosMap(restored)));
-                    applyAnnotationChanges(restored, {}, cleanAnnosMap(pendingAnnos));
-                    updateSaveStatus(true);
-                } catch (error) { console.warn('解析期临时草稿恢复失败:', error); }
+            if (pendingDrafts.length) {
+                restored = clonePlainSnapshot(cleanAnnosMap(restored));
+                for (const draft of pendingDrafts) applyAnnotationChanges(restored, {}, cleanAnnosMap(draft.annotations));
+                updateSaveStatus(true);
             }
             restoreAnnotationsPreservingEdits(cleanAnnosMap(restored));
             updateCrossPageArrows();
@@ -441,11 +433,25 @@
                 state.annotations['settings'].lastPage = localAnnos['settings'].lastPage;
             }
 
-            if (Object.keys(embeddedAnnos).length > 0 || state.unsavedChanges) saveAnnotationsToStorage();
-            if (fingerprint && pendingKey && typeof localforage?.removeItem === 'function') {
-                localforage.removeItem(pendingKey).catch(() => {});
+            const writes = [];
+            if (Object.keys(embeddedAnnos).length || state.unsavedChanges) writes.push(saveAnnotationsToStorage());
+            if (Object.keys(embeddedGrids).length || Object.keys(state.pageGrids).length) writes.push(savePageGridsToStorage());
+            if (fingerprint && pendingKey && (pendingDrafts.length || session.pending)) {
+                // A crash between the two writes must leave the original recovery copy intact.
+                Promise.all([...writes, session.pending]).then(results => {
+                    if (results.includes(false)) return;
+                    return withDraftLock(pendingKey, async () => {
+                        const bucket = await localforage.getItem(pendingKey);
+                        if (!bucket) return;
+                        for (const d of pendingDrafts) {
+                            if (bucket[d.sessionId]?.revision === d.revision) delete bucket[d.sessionId];
+                        }
+                        delete bucket[session.id];
+                        if (Object.keys(bucket).length) await localforage.setItem(pendingKey, bucket);
+                        else await localforage.removeItem(pendingKey);
+                    });
+                }).catch(error => console.warn('保留临时草稿', error));
             }
-            if (Object.keys(embeddedGrids).length > 0 || Object.keys(state.pageGrids).length > 0) savePageGridsToStorage();
             const restoreScrollTop = els.container.scrollTop;
             if (restoreScrollTop > 5) return; // 已经开始阅读时，不让迟到的恢复把用户拉回去。
             // 等待首屏布局稳定后恢复：150ms 先快速到位；700ms 后若用户未手动滚动则再校准一次
@@ -475,13 +481,29 @@
             lastRestoreScrollTop = targetScrollTop;
         }
 
-        const currentSessionLoadId = 'sess_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        const draftId = () => crypto.randomUUID?.() || Date.now() + '-' + Math.random().toString(36).slice(2);
+        let draftSession = { id: draftId() };
         function getPendingDraftKey(file = state.rawFile, localPath = state.localFilePath) {
-            if (localPath) return `pdf_annos_pending_path_${localPath}`;
-            const name = file?.name || state.fileName || '';
-            const size = Number(file?.__byteSize ?? file?.size ?? state.rawFile?.__byteSize ?? state.rawFile?.size ?? 0);
-            if (!name) return '';
-            return `pdf_annos_pending_file_${name}::${Number.isFinite(size) ? size : 0}`;
+            if (!file) return '';
+            if (localPath && file.__etag) return 'pdf_annos_pending_v2_path_' + localPath + '|' + file.__etag;
+            return 'pdf_annos_pending_v2_file_' + file.name + '|' + (file.__byteSize || file.size);
+        }
+
+        // Name/size locate a bucket only. Verify all bytes in bounded blocks, and
+        // pay the cost only on early edits or when such a bucket actually exists.
+        const pendingIdentities = new WeakMap();
+        function pendingIdentity(file) {
+            if (file.__etag && file.__localPath) return file.__localPath + '|' + file.__etag;
+            if (!pendingIdentities.has(file)) pendingIdentities.set(file, (async () => {
+                const block = 4 * 1024 * 1024;
+                if (file.__streamUrl || !file.slice) return readerContentHash(await file.arrayBuffer());
+                const hashes = [];
+                for (let i = 0; i < file.size; i += block) {
+                    hashes.push(await readerContentHash(await file.slice(i, i + block).arrayBuffer()));
+                }
+                return readerContentHash(new TextEncoder().encode(hashes.join('')));
+            })());
+            return pendingIdentities.get(file);
         }
 
         function chooseLocalRangeChunkSize(byteSize = 0) {
@@ -549,11 +571,13 @@
             const file = new File([], safeName, { type: 'application/pdf' });
             Object.defineProperties(file, {
                 __localPath: { value: localPath, configurable: true },
+                __etag: { value: etag, configurable: true },
                 __streamUrl: { value: streamUrl, configurable: true },
                 __byteSize: { value: Number(byteSize) || 0, configurable: true },
                 arrayBuffer: {
                     value: async function () {
                         const resp = await fetch(streamUrl);
+                        if (etag && resp.headers.get('ETag') && etag !== resp.headers.get('ETag')) throw new Error('文件版本已变动，请重新打开。');
                         if (!resp.ok) throw new Error(`读取文件失败 (HTTP ${resp.status})`);
                         return await resp.arrayBuffer();
                     },
@@ -588,25 +612,170 @@
                 throw new Error(`读取文件失败 (HTTP ${fileResp.status})`);
             }
             const blob = await fileResp.blob();
-            return new File([blob], safeName, { type: 'application/pdf' });
+            const file = new File([blob], safeName, { type: 'application/pdf' });
+            file.__etag = fileResp.headers.get('ETag') || '';
+            return file;
         }
         window.openLocalStreamFile = openLocalStreamFile;
         const annotationStorageWrites = new Map();
         const pageGridStorageWrites = new Map();
-        function enqueueStorageWrite(storeMap, key, snapshot, errLabel) {
+        function withDraftLock(key, write) {
+            return navigator.locks ? navigator.locks.request('pdf-draft:' + key, write) : write();
+        }
+
+        const recoveryButton = document.getElementById('recover-draft-btn');
+        function showRecoveryButton(fingerprint) {
+            recoveryButton?.classList.add('hidden');
+            if (!fingerprint) return;
+            localforage.getItem('pdf_conflicts_' + fingerprint).then(versions => {
+                if (state.fingerprint === fingerprint && versions && Object.keys(versions).length) {
+                    recoveryButton?.classList.remove('hidden');
+                }
+            }).catch(error => console.warn('冲突草稿读取失败', error));
+        }
+
+        async function preserveConflict(session, kind, snapshot) {
+            const key = 'pdf_conflicts_' + session.fingerprint;
+            await withDraftLock(key, async () => {
+                const versions = await localforage.getItem(key) || {};
+                const branch = versions[session.id] ||= {};
+                branch[kind] = snapshot;
+                branch.savedAt = Date.now();
+                branch.revision = draftId();
+                await localforage.setItem(key, versions);
+            });
+            if (session === draftSession) recoveryButton?.classList.remove('hidden');
+            if (!session.conflict) {
+                session.conflict = true;
+                alert('另一窗口已更改这份文档。已单独保留当前修改。请重新打开文档，在批注列表中点击“恢复冲突草稿”核对。');
+            }
+        }
+
+        recoveryButton?.addEventListener('click', async () => {
+            const session = draftSession;
+            if (session.conflict) return alert('请先重新打开文档，加载其他窗口保存的版本。');
+            const key = 'pdf_conflicts_' + session.fingerprint;
+            try {
+                const branches = await localforage.getItem(key) || {};
+                for (const [id, branch] of Object.entries(branches)) {
+                    if (session !== draftSession) return;
+                    const when = new Date(branch.savedAt).toLocaleString();
+                    if (!confirm('恢复 ' + when + ' 的冲突草稿？同一条批注或分格的改动将以草稿为准，包含删除操作。取消可保留草稿。')) continue;
+                    if (branch.annos) {
+                        const { __readerLocalState: meta, ...incoming } = branch.annos;
+                        window.MindMap?.commitActiveEdit?.();
+                        if (state.isEditingNote) commitNoteEdit();
+                        performAction(() => applyAnnotationChanges(state.annotations, JSON.parse(meta.base || '{}'), incoming));
+                        window.MindMap?.onAnnotationsLoaded?.();
+                    }
+                    if (branch.grids) {
+                        const { __readerLocalState: meta, ...incoming } = branch.grids;
+                        const base = JSON.parse(meta.base || '{}');
+                        for (const n of new Set([...Object.keys(base), ...Object.keys(incoming)])) {
+                            if (JSON.stringify(incoming[n]) === JSON.stringify(base[n])) continue;
+                            if (incoming[n]) state.pageGrids[n] = incoming[n];
+                            else delete state.pageGrids[n];
+                            window.PageAutoGrid?.refreshPageTextLayer?.(Number(n));
+                        }
+                    }
+                    updateSaveStatus(true);
+                    const writes = await Promise.all([saveAnnotationsToStorage(), savePageGridsToStorage()]);
+                    if (writes.includes(false) || session.conflict) return;
+                    await withDraftLock(key, async () => {
+                        const latest = await localforage.getItem(key);
+                        if (latest?.[id]?.revision !== branch.revision) return;
+                        delete latest[id];
+                        if (Object.keys(latest).length) await localforage.setItem(key, latest);
+                        else await localforage.removeItem(key);
+                    });
+                }
+                if (session === draftSession) showRecoveryButton(session.fingerprint);
+            } catch (error) { alert('冲突草稿仍保留在本机。' + error.message); }
+        });
+
+        async function writeDraft(key, { snapshot, session, kind, file }) {
+            const identity = file ? await pendingIdentity(file) : null;
+            return withDraftLock(key, async () => {
+                const current = await localforage.getItem(key);
+                if (file) {
+                    const bucket = current || {};
+                    bucket[session.id] = { ...snapshot, identity, sessionId: session.id, revision: draftId() };
+                    await localforage.setItem(key, bucket);
+                    return;
+                }
+                const previous = typeof current === 'string' ? JSON.parse(current) : current;
+                const prior = previous?.__readerLocalState;
+                const meta = snapshot.__readerLocalState;
+                if (session.conflict && meta.unsaved) {
+                    await preserveConflict(session, kind, snapshot);
+                    return;
+                }
+                // A passive tab never clears a different editor's pending changes.
+                if (prior && prior.revision !== session[kind]) {
+                    if (!meta.unsaved) return;
+                    if (prior.unsaved || prior.base !== meta.base) {
+                        await preserveConflict(session, kind, snapshot);
+                        return;
+                    }
+                }
+                // An unedited reopen must not advance the revision or steal
+                // ownership from a tab that is still editing the same draft.
+                if (prior && prior.unsaved === meta.unsaved && prior.base === meta.base) {
+                    delete previous.__readerLocalState;
+                    const { __readerLocalState, ...data } = snapshot;
+                    if (JSON.stringify(previous) === JSON.stringify(data)) return;
+                }
+                meta.revision = draftId();
+                await localforage.setItem(key, snapshot);
+                session[kind] = meta.revision;
+            });
+        }
+
+        const failedDrafts = new Map();
+        function enqueueStorageWrite(storeMap, key, snapshot, errLabel, file = null) {
+            const session = draftSession;
+            const kind = storeMap === pageGridStorageWrites ? 'grids' : 'annos';
+            const job = { snapshot, session, kind, file };
             let entry = storeMap.get(key);
-            if (entry) { entry.pending = snapshot; return entry.promise; }
-            entry = { pending: snapshot };
+            if (entry) {
+                if (entry.queue.at(-1)?.session === session) entry.queue.pop();
+                entry.queue.push(job);
+                return entry.promise;
+            }
+            entry = { queue: [job] };
             storeMap.set(key, entry);
             entry.promise = Promise.resolve().then(async () => {
-                while (entry.pending) {
-                    const next = entry.pending;
-                    entry.pending = null;
-                    try { await localforage.setItem(key, next); }
-                    catch (error) { console.error(errLabel, error); }
+                let ok = true;
+                while (entry.queue.length) {
+                    const next = entry.queue.shift();
+                    try {
+                        if (await writeDraft(key, next) === false) ok = false;
+                        failedDrafts.delete(key);
+                    } catch (error) {
+                        ok = false;
+                        if (next.file || next.snapshot.__readerLocalState?.unsaved) failedDrafts.set(key, next);
+                        console.error(errLabel, error);
+                        if (!next.session.warned) {
+                            next.session.warned = true;
+                            alert('本地草稿写入失败，请检查可用空间并保存 PDF 后再关闭。');
+                        }
+                    }
                 }
-            }).finally(() => { storeMap.delete(key); });
+                storeMap.delete(key);
+                return ok;
+            });
             return entry.promise;
+        }
+
+        async function flushDraftWrites() {
+            while (annotationStorageWrites.size || pageGridStorageWrites.size) {
+                await Promise.all([...annotationStorageWrites.values(), ...pageGridStorageWrites.values()].map(e => e.promise));
+            }
+            for (const [key, job] of failedDrafts) {
+                if (await writeDraft(key, job) === false) return false;
+                if (failedDrafts.get(key) === job) failedDrafts.delete(key);
+            }
+            return !failedDrafts.size;
         }
         function clonePlainSnapshot(obj) {
             if (typeof structuredClone === 'function') {
@@ -615,7 +784,7 @@
             return JSON.parse(JSON.stringify(obj));
         }
         function savePageGridsToStorage() {
-            if (!state.fingerprint || state.annotationsLoading) return;
+            if (!state.fingerprint || state.annotationsLoading) return savePendingDraft();
             const key = `pdf_grids_${state.fingerprint}`;
             const cleanGrids = typeof serializePageGridsClean === 'function' ? serializePageGridsClean(state.pageGrids) : (state.pageGrids || {});
             const serialized = JSON.stringify(cleanGrids);
@@ -628,18 +797,19 @@
             return enqueueStorageWrite(pageGridStorageWrites, key, snapshot, 'Local page grid save error');
         }
         window.savePageGridsToStorage = savePageGridsToStorage;
+        function savePendingDraft() {
+            if (!state.pdfDoc || !(state.unsavedChanges || state.pageGridsDirty)) return;
+            const key = getPendingDraftKey();
+            if (!key) return false;
+            const snapshot = clonePlainSnapshot({
+                annotations: serializeAnnotationsClean(state.annotations),
+                grids: typeof serializePageGridsClean === 'function' ? serializePageGridsClean(state.pageGrids) : state.pageGrids
+            });
+            return draftSession.pending = enqueueStorageWrite(annotationStorageWrites, key, snapshot, '临时草稿写入失败', state.rawFile);
+        }
+
         function saveAnnotationsToStorage() {
-            if (!state.fingerprint || state.annotationsLoading) {
-                if (state.pdfDoc && state.annotationsLoading && state.unsavedChanges) {
-                    const pendingKey = getPendingDraftKey();
-                    if (pendingKey) {
-                        const pendingSnap = clonePlainSnapshot(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations);
-                        pendingSnap.__readerPendingState = { sessionId: currentSessionLoadId, savedAt: Date.now() };
-                        return enqueueStorageWrite(annotationStorageWrites, pendingKey, pendingSnap, 'Local pending data save error');
-                    }
-                }
-                return;
-            }
+            if (!state.fingerprint || state.annotationsLoading) return savePendingDraft();
             
             // ================= 新增：条件拦截记录最后阅读位置 =================
             // 只有在文档处于有新修改（unsavedChanges 为真）状态时，正常保存才会带上页码。
@@ -701,8 +871,21 @@
             url.searchParams.set('_readerLoad', window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`);
             return url;
         }
-        function trackChildWindow(win) {
+        function pruneReaderWindows() {
             window._readerChildWindows = (window._readerChildWindows || []).filter(w => w && !w.closed);
+        }
+        window.addEventListener('focus', pruneReaderWindows);
+        window.addEventListener('message', event => {
+            if (event.origin !== location.origin || event.data?.action !== 'READER_CHILD_CLOSED') return;
+            window._readerChildWindows = (window._readerChildWindows || []).filter(w => w !== event.source && !w.closed);
+        });
+        window.addEventListener('pagehide', event => {
+            if (!event.persisted && window.opener) {
+                try { window.opener.postMessage({ action: 'READER_CHILD_CLOSED' }, readerMessageOrigin()); } catch (_) {}
+            }
+        });
+        function trackChildWindow(win) {
+            pruneReaderWindows();
             if (win) window._readerChildWindows.push(win);
             return win;
         }
@@ -772,15 +955,7 @@
                 };
                 window.addEventListener('message', messageHandler);
             } else {
-                // 🚀 当前页打开模式（原逻辑还原）
-                state.fileHandle = handle || null;
-                // 原位保存路径只跟随「当前窗口真正打开的这份文档」：带路径打开才绑定，其余一律解绑，
-                // 杜绝把这份文档的批注写进上一份文件
-                state.localFilePath = localPath || null;
-                updateDocMeta();
-                // await：让调用方（快捷入口）能等真正加载完再放开防连点闸门，
-                // 避免两份 PDF 并发 loadPDFFromFile 互相 revoke blobUrl、交错写 state
-                await loadPDFFromFile(file);
+                await loadPDFFromFile(file, { handle, localPath });
             }
         }
 
@@ -1228,7 +1403,9 @@
             els.fileInput.value = ''; // 清空选择，允许下次继续选中同一文件
         });
 
-        async function loadPDFFromFile(file) {
+        let openSequence = 0;
+        async function loadPDFFromFile(file, { handle = null, localPath = file.__localPath || null } = {}) {
+            if (window.readerExitPending?.()) return;
             if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name || '')) { alert('请选择 PDF 文件'); return; }
 
             // 换文档前完成旧笔记与思维导图内联编辑，并终止与旧文本块关联的识别/手机连接。
@@ -1236,8 +1413,11 @@
             if (!els.noteModal.classList.contains('hidden') && typeof commitNoteEdit === 'function') commitNoteEdit();
             window.MindMap?.commitActiveEdit?.();
             if (state.resizingText) finishTextResize();
-            saveAnnotationsToStorage();
-            savePageGridsToStorage();
+            const request = ++openSequence;
+            if (state.pdfDoc && (state.unsavedChanges || state.pageGridsDirty)) {
+                const saved = await Promise.all([saveAnnotationsToStorage(), savePageGridsToStorage()]);
+                if (request !== openSequence || saved.includes(false) || window.readerExitPending?.()) return;
+            }
             window.PageAutoGrid?.reset?.();
             clearTimeout(state.zoomEndTimer);
             state.isZooming = false;
@@ -1261,6 +1441,10 @@
             //    后一次加载会 revoke 前一次的 blobUrl、并交错写 pdfDoc / pageDimensions / 骨架。
             //    每个 await 之后比对令牌，过期的那次就地退出（并把它的 PDFDocument 释放掉）。
             const loadToken = ++state.loadToken;
+            draftSession = { id: draftId() };
+            recoveryButton?.classList.add('hidden');
+            state.fileHandle = handle || null;
+            state.localFilePath = localPath || null;
             const isStale = () => state.loadToken !== loadToken;
 
             const oldLoadingTask = state.loadingTask;
@@ -1284,6 +1468,7 @@
             state.fingerprint = '';
             state.fileName = file.name;
             state.rawFile = file; // 挂载物理文件引用（置于子模块重置之前，供只读占位标题读取）
+            updateDocMeta();
             state.annotationsReady = null;
             state.annotationsLoading = true;
             if (typeof CloudSync !== 'undefined') CloudSync.resetForDocument();   // 换文档：上一份的「云端有更新」提示必须立刻消失
@@ -1400,8 +1585,17 @@
                 // 不使用 await，让它在后台静默运行
                 // 完整文档身份由批注 worker 确认；不能提前使用 PDF.js 的前缀指纹。
                 state.annotationsReady = runAsyncWakeUpTail(file, state.fingerprint, loadToken, firstPaint)
-                    .catch(error => { if (!isStale()) console.error('批注恢复失败:', error); })
-                    .finally(() => { if (!isStale()) state.annotationsLoading = false; });
+                    .catch(error => {
+                        if (!isStale()) {
+                            draftSession.readError = true;
+                            console.error('批注恢复失败:', error);
+                        }
+                    })
+                    .finally(() => {
+                        if (isStale()) return;
+                        state.annotationsLoading = false;
+                        window.MindMap?.setLoading?.(false);
+                    });
                 // ☁️ 等批注恢复完毕再问云端：一是此时才知道该跟什么比，二是别跟首屏抢带宽。
                 //    它只负责「补传离线积压」和「提示云端有更新」，绝不自动改动本地批注。
                 state.annotationsReady.then(() => {
@@ -1424,6 +1618,7 @@
                 if (isStale()) return;
                 state.firstPagePaint?.resolve(false);
                 resetPdfRendering();
+                state.annotationsLoading = false;
                 window.MindMap?.resetForDocument?.();
                 state.loadingTask?.destroy().catch(() => {});
                 state.loadingTask = null;
@@ -1437,7 +1632,6 @@
                 els.saveStatusBtn.disabled = true;
                 els.docTitle.textContent = file.name + '（打开失败）';
                 els.emptyState.classList.remove('hidden');
-                state.annotationsLoading = false;
                 console.error(err);
                 alert("无法打开 PDF 文件");
             }

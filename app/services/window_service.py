@@ -5,6 +5,13 @@ import threading
 
 _LOCK = threading.Lock()
 _PINNED_HWNDS = set()
+_PIN_OWNERS = {}
+
+
+def _forget_pin(hwnd):
+    _PINNED_HWNDS.discard(hwnd)
+    _PIN_OWNERS.pop(hwnd, None)
+
 
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
@@ -267,7 +274,7 @@ def _window_dimensions(ctypes, wintypes, user32, hwnd):
     return max(0, rect.right - rect.left), max(0, rect.bottom - rect.top)
 
 
-def list_windows():
+def list_windows(owner=None):
     """Return a list of user-facing desktop windows available to summon and pin."""
     apis = _win32_apis()
     if apis is None:
@@ -277,6 +284,7 @@ def list_windows():
 
     with _LOCK:
         pinned_snapshot = set(_PINNED_HWNDS)
+        own_pins = {h for h in pinned_snapshot if owner is None or _PIN_OWNERS.get(h) == owner}
 
     unpinned_now = set()
     for h in list(pinned_snapshot):
@@ -293,7 +301,7 @@ def list_windows():
     if unpinned_now:
         with _LOCK:
             for h in unpinned_now:
-                _PINNED_HWNDS.discard(h)
+                _forget_pin(h)
         pinned_snapshot.difference_update(unpinned_now)
 
     visible_items = []
@@ -341,7 +349,7 @@ def list_windows():
             )
             ex_style &= ~WS_EX_TOPMOST
             with _LOCK:
-                _PINNED_HWNDS.discard(hwnd)
+                _forget_pin(hwnd)
             pinned_snapshot.discard(hwnd)
 
         if use_pid_cache:
@@ -372,6 +380,7 @@ def list_windows():
                 'topmost': bool(ex_style & WS_EX_TOPMOST),
                 'minimized': True,
                 'pinned_by_reader': hwnd in pinned_snapshot,
+                'pinned_here': hwnd in pinned_snapshot and hwnd in own_pins,
             })
             return True
 
@@ -385,6 +394,7 @@ def list_windows():
             'topmost': topmost,
             'minimized': minimized,
             'pinned_by_reader': hwnd in pinned_snapshot,
+            'pinned_here': hwnd in pinned_snapshot and hwnd in own_pins,
         })
         return True
 
@@ -428,7 +438,7 @@ def _activate_window(ctypes, wintypes, user32, kernel32, hwnd):
             user32.AttachThreadInput(own_thread, fg_thread, False)
 
 
-def pin_window(hwnd):
+def pin_window(hwnd, owner=None):
     """Restore/show a desktop window, pin it Always-on-Top, and bring it to foreground."""
     try:
         hwnd = int(hwnd)
@@ -442,7 +452,7 @@ def pin_window(hwnd):
 
     if not user32.IsWindow(hwnd):
         with _LOCK:
-            _PINNED_HWNDS.discard(hwnd)
+            _forget_pin(hwnd)
         return {'ok': False, 'error': '目标窗口已关闭'}
 
     if not user32.IsWindowVisible(hwnd):
@@ -459,13 +469,15 @@ def pin_window(hwnd):
     ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     is_topmost = bool(ex_style & WS_EX_TOPMOST)
     with _LOCK:
-        _PINNED_HWNDS.add(hwnd)
+        if is_topmost:
+            _PINNED_HWNDS.add(hwnd)
+            _PIN_OWNERS[hwnd] = owner
 
     return {
         'ok': True,
         'action': 'pin',
         'hwnd': hwnd,
-        'pinned': is_topmost or True,
+        'pinned': is_topmost,
     }
 
 
@@ -482,7 +494,7 @@ def unpin_window(hwnd, sink=True):
     _, _, user32, _, _, _ = apis
 
     with _LOCK:
-        _PINNED_HWNDS.discard(hwnd)
+        _forget_pin(hwnd)
 
     if not user32.IsWindow(hwnd):
         return {'ok': True, 'action': 'unpin', 'hwnd': hwnd, 'pinned': False}
@@ -505,7 +517,7 @@ def unpin_window(hwnd, sink=True):
     }
 
 
-def toggle_window(hwnd):
+def toggle_window(hwnd, owner=None):
     """Toggle a desktop window between active Always-on-Top and unpinned background."""
     try:
         hwnd = int(hwnd)
@@ -519,7 +531,7 @@ def toggle_window(hwnd):
 
     if not user32.IsWindow(hwnd):
         with _LOCK:
-            _PINNED_HWNDS.discard(hwnd)
+            _forget_pin(hwnd)
         return {'ok': False, 'error': '目标窗口已关闭'}
 
     ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
@@ -530,14 +542,15 @@ def toggle_window(hwnd):
     )
     if is_active_pinned:
         return unpin_window(hwnd, sink=True)
-    return pin_window(hwnd)
+    return pin_window(hwnd, owner)
 
 
-def unpin_all():
-    """Unpin all windows that were pinned by the PDF reader during this session."""
+def unpin_all(owner=None):
+    """Only process shutdown and legacy callers release pins across windows."""
     with _LOCK:
-        targets = list(_PINNED_HWNDS)
-        _PINNED_HWNDS.clear()
+        targets = [h for h in _PINNED_HWNDS if owner is None or _PIN_OWNERS.get(h) == owner]
+        for hwnd in targets:
+            _forget_pin(hwnd)
 
     apis = _win32_apis()
     count = 0
@@ -557,7 +570,7 @@ def unpin_all():
 
 
 def handle_get(handler):
-    handler._json_response(200, {'ok': True, 'windows': list_windows()})
+    handler._json_response(200, {'ok': True, 'windows': list_windows(handler.headers.get('X-Reader-Window'))})
 
 
 def handle_post(handler):
@@ -577,23 +590,24 @@ def handle_post(handler):
         return
 
     action = str(payload.get('action') or 'toggle').strip().lower()
+    owner = str(payload.get('owner') or '')[:64] or None
     if action == 'unpin_all':
-        result = unpin_all()
-        result['windows'] = list_windows()
+        result = unpin_all(owner)
+        result['windows'] = list_windows(owner)
         handler._json_response(200, result)
         return
 
     hwnd = payload.get('hwnd')
     if action == 'pin':
-        result = pin_window(hwnd)
+        result = pin_window(hwnd, owner)
     elif action == 'unpin':
         result = unpin_window(hwnd, sink=bool(payload.get('sink', True)))
     elif action == 'toggle':
-        result = toggle_window(hwnd)
+        result = toggle_window(hwnd, owner)
     else:
         handler._json_response(400, {'ok': False, 'error': f'未知的操作: {action}'})
         return
 
-    result['windows'] = list_windows()
+    result['windows'] = list_windows(owner)
     status = 200 if result.get('ok') else 400
     handler._json_response(status, result)

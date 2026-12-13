@@ -97,8 +97,8 @@
     const CP_PAGE_GAP = 16;
     const CP_MOUNT_BUFFER = 6;
     let pageWrappers = new Map(); // pageNum -> { wrapper, canvas, textLayer, rendered, rendering, renderTask }
-    let cpPageOffsets = new Float64Array(1);
-    let cpPageHeights = new Float64Array(0);
+    let heightCorrections = new Float64Array(1);
+    let wheelFrame = 0, wheelDelta = 0, wheelPoint = null;
     let cpCustomSizePages = new Set();
     let cpMaxBaseWidth = 595;
     let cpTopSpacer = null;
@@ -261,6 +261,7 @@
                     <button type="button" id="cp-collapse-btn" class="cp-hbtn" title="折叠为标题栏 (P)" aria-label="折叠" aria-expanded="true">
                         <i class="ph ph-caret-up"></i>
                     </button>
+                    <button type="button" id="cp-unload-btn" class="cp-hbtn" hidden title="关闭文档并释放内存" aria-label="关闭副文档"><i class="ph ph-file-x"></i></button>
                     <button type="button" id="cp-close-btn" class="cp-hbtn cp-hbtn-close" title="关闭小窗" aria-label="关闭">
                         <i class="ph ph-x"></i>
                     </button>
@@ -503,6 +504,7 @@
         }
 
         // 关闭
+        panel.querySelector('#cp-unload-btn').onclick = closeDocument;
         closeBtn.addEventListener('click', e => { e.stopPropagation(); hide(); });
 
         // 半屏贴靠 / 浮动切换
@@ -647,8 +649,15 @@
             if (e.ctrlKey) {
                 e.preventDefault();
                 e.stopPropagation();
-                const delta = e.deltaY < 0 ? 0.25 : -0.25;
-                zoomStep(delta, { x: e.clientX, y: e.clientY });
+                if (!e.deltaY || !companionDoc) return;
+                wheelDelta += e.deltaY < 0 ? 0.25 : -0.25;
+                wheelPoint = { x: e.clientX, y: e.clientY };
+                if (!wheelFrame) wheelFrame = requestAnimationFrame(() => {
+                    wheelFrame = 0;
+                    if (wheelDelta && isOpen && !isCollapsed) zoomStep(wheelDelta, wheelPoint);
+                    wheelDelta = 0;
+                    wheelPoint = null;
+                });
                 return;
             }
             e.stopPropagation();
@@ -1064,12 +1073,18 @@
         errorEl.hidden = false;
     }
 
+    function cancelCompanionFrames() {
+        cancelAnimationFrame(wheelFrame);
+        cancelAnimationFrame(zoomFrame);
+        cancelAnimationFrame(renderFrame);
+        zoomFrame = renderFrame = null;
+        wheelFrame = wheelDelta = 0;
+        wheelPoint = null;
+    }
+
     function cancelPageWork() {
-        for (const info of pageWrappers.values()) {
-            info.version++;
-            try { info.renderTask?.cancel(); } catch (_) {}
-            try { info.textTask?.cancel(); } catch (_) {}
-        }
+        cancelCompanionFrames();
+        for (const pageNum of pageWrappers.keys()) recyclePage(pageNum);
         clearTimeout(scrollDebounceTimer);
         clearTimeout(navigatingTimer);
         isNavigating = false;
@@ -1094,6 +1109,37 @@
         nextBtn.classList.toggle('cp-btn-disabled', currentPage >= numPages);
     }
 
+    function closeDocument() {
+        if (!panel) return;
+        saveState();
+        ++loadGeneration;
+        cancelPageWork();
+        if (loadingTask) loadingTask.destroy().catch(() => {});
+        loadingTask = null;
+        destroyDocument(companionDoc);
+        if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
+        currentBlobUrl = currentFile = companionDoc = null;
+        pageWrappers.clear();
+        cpCustomSizePages.clear();
+        heightCorrections = new Float64Array(1);
+        cpTopSpacer = cpBottomSpacer = null;
+        pageDimensions = [];
+        numPages = 0;
+        currentPage = 1;
+        pagesContainer.replaceChildren();
+        toggleOutline(false);
+        outlineItems = [];
+        outlineList.replaceChildren();
+        outlineBtn.style.display = viewportEl.style.display = 'none';
+        titleEl.textContent = titleEl.title = '小窗对照阅读';
+        panel.querySelector('#cp-unload-btn').hidden = true;
+        controls.hidden = loadingMask.hidden = errorEl.hidden = true;
+        panel.setAttribute('aria-busy', 'false');
+        emptyState.style.display = '';
+        viewportEl.scrollTop = viewportEl.scrollLeft = 0;
+        if (fileInputEl) fileInputEl.value = '';
+    }
+
     // ---------- 加载 PDF 文档 ----------
     async function loadFile(file) {
         if (!file || (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name))) {
@@ -1108,6 +1154,8 @@
         const saved = loadSavedState();
         show();
         if (isCollapsed) setCollapsed(false);
+        cancelCompanionFrames();
+        panel.querySelector('#cp-unload-btn').hidden = false;
         const generation = ++loadGeneration;
         const obsoleteTask = loadingTask;
         if (obsoleteTask) Promise.resolve(obsoleteTask.destroy()).catch(() => {});
@@ -1212,6 +1260,7 @@
             }
             if (generation === loadGeneration) {
                 loadingTask = null;
+                panel.querySelector('#cp-unload-btn').hidden = !companionDoc;
                 loadingMask.hidden = true;
                 panel.setAttribute('aria-busy', 'false');
             }
@@ -1219,17 +1268,20 @@
     }
 
     // ---------- 构建虚拟页面窗口与按需挂载调度 ----------
-    function recomputeCompanionOffsets() {
-        cpPageOffsets = new Float64Array(numPages + 1);
-        cpPageHeights = new Float64Array(numPages);
-        let acc = 0;
-        for (let i = 0; i < numPages; i++) {
-            cpPageOffsets[i] = acc;
-            const h = Math.round((pageDimensions[i]?.height || 842) * effectiveScale);
-            cpPageHeights[i] = h;
-            acc += h + (i + 1 < numPages ? CP_PAGE_GAP : 0);
-        }
-        cpPageOffsets[numPages] = acc;
+    // Store deviations from the first page in PDF units. Zoom only changes
+    // the multiplier. Cumulative rounding keeps mixed-size spacers aligned.
+    function adjustHeight(pageNum, delta) {
+        for (let i = pageNum; i <= numPages; i += i & -i) heightCorrections[i] += delta;
+    }
+    function cpOffset(count) {
+        let delta = 0;
+        for (let i = count; i > 0; i -= i & -i) delta += heightCorrections[i];
+        const h = Math.round((pageDimensions[0]?.height || 842) * effectiveScale);
+        return count * (h + CP_PAGE_GAP) + Math.round(delta * effectiveScale)
+            - (count === numPages && count > 0 ? CP_PAGE_GAP : 0);
+    }
+    function cpHeight(pageNum) {
+        return cpOffset(pageNum) - cpOffset(pageNum - 1) - (pageNum < numPages ? CP_PAGE_GAP : 0);
     }
 
     function updateCompanionSpacers() {
@@ -1239,14 +1291,14 @@
             cpTopSpacer.style.height = '0px';
         } else {
             cpTopSpacer.hidden = false;
-            cpTopSpacer.style.height = Math.max(0, cpPageOffsets[cpMountStart - 1] - CP_PAGE_GAP) + 'px';
+            cpTopSpacer.style.height = Math.max(0, cpOffset(cpMountStart - 1) - CP_PAGE_GAP) + 'px';
         }
         if (!numPages || cpMountEnd < 1 || cpMountEnd >= numPages) {
             cpBottomSpacer.hidden = true;
             cpBottomSpacer.style.height = '0px';
         } else {
             cpBottomSpacer.hidden = false;
-            cpBottomSpacer.style.height = Math.max(0, cpPageOffsets[numPages] - cpPageOffsets[cpMountEnd]) + 'px';
+            cpBottomSpacer.style.height = Math.max(0, cpOffset(numPages) - cpOffset(cpMountEnd)) + 'px';
         }
     }
 
@@ -1262,7 +1314,7 @@
         if (isCustomSize) {
             cpCustomSizePages.add(pageNum);
             wrapper.style.width = Math.round(dim.width * effectiveScale) + 'px';
-            wrapper.style.height = Math.round(dim.height * effectiveScale) + 'px';
+            wrapper.style.height = cpHeight(pageNum) + 'px';
         }
 
         const canvas = document.createElement('canvas');
@@ -1361,12 +1413,14 @@
 
         const baseDefaultDim = pageDimensions[0] || { width: 595, height: 842 };
         cpMaxBaseWidth = baseDefaultDim.width;
+        heightCorrections = new Float64Array(numPages + 1);
         for (let i = 0; i < numPages; i++) {
             const dim = pageDimensions[i];
             if (!dim) continue;
             if (dim.width > cpMaxBaseWidth) cpMaxBaseWidth = dim.width;
             if (Math.abs(dim.width - baseDefaultDim.width) > 0.5 || Math.abs(dim.height - baseDefaultDim.height) > 0.5) {
                 cpCustomSizePages.add(i + 1);
+                adjustHeight(i + 1, dim.height - baseDefaultDim.height);
             }
         }
 
@@ -1384,7 +1438,6 @@
         cpBottomSpacer.hidden = true;
 
         pagesContainer.append(cpTopSpacer, cpBottomSpacer);
-        recomputeCompanionOffsets();
         syncMountedPageWindow(currentPage, currentPage);
     }
 
@@ -1406,7 +1459,8 @@
             const viewport = page.getViewport({ scale });
             const prevDim = pageDimensions[pageNum - 1];
             if (!prevDim || Math.abs(prevDim.width - baseVp.width) > 0.5 || Math.abs(prevDim.height - baseVp.height) > 0.5) {
-                const oldHeightPx = cpPageHeights[pageNum - 1] || Math.round((prevDim?.height || baseVp.height) * scale);
+                const oldHeightPx = cpHeight(pageNum) || Math.round((prevDim?.height || baseVp.height) * scale);
+                adjustHeight(pageNum, baseVp.height - (prevDim?.height || baseVp.height));
                 pageDimensions[pageNum - 1] = { width: baseVp.width, height: baseVp.height };
                 if (baseVp.width > cpMaxBaseWidth) cpMaxBaseWidth = baseVp.width;
                 const baseDefaultDim = pageDimensions[0] || { width: 595, height: 842 };
@@ -1419,17 +1473,18 @@
                 if (isCustomSize) {
                     cpCustomSizePages.add(pageNum);
                     info.wrapper.style.width = Math.round(viewport.width) + 'px';
-                    info.wrapper.style.height = Math.round(viewport.height) + 'px';
+                    info.wrapper.style.height = cpHeight(pageNum) + 'px';
                 } else {
                     cpCustomSizePages.delete(pageNum);
                     info.wrapper.style.removeProperty('width');
                     info.wrapper.style.removeProperty('height');
                 }
-                recomputeCompanionOffsets();
                 updateCompanionSpacers();
-                const heightDiff = (cpPageHeights[pageNum - 1] || 0) - oldHeightPx;
+                const heightDiff = (cpHeight(pageNum) || 0) - oldHeightPx;
                 if (heightDiff && viewportEl && pageNum < currentPage) {
+                    const oldTop = viewportEl.scrollTop;
                     viewportEl.scrollTop += heightDiff;
+                    if (handDrag.isDragging) handDrag.scrollTop += viewportEl.scrollTop - oldTop;
                 }
                 if (pagesContainer && viewportEl) {
                     const currentMax = parseFloat(pagesContainer.style.width) || 0;
@@ -1445,10 +1500,8 @@
             const canvas = offscreenCanvas = document.createElement('canvas');
             canvas.className = 'cp-page-canvas';
             const ctx = canvas.getContext('2d', { alpha: false });
-            const dpr = window.devicePixelRatio || 1;
-
-            canvas.width = Math.floor(viewport.width * dpr);
-            canvas.height = Math.floor(viewport.height * dpr);
+            const dpr = pdfBitmapBudget.allocate(canvas, viewport, window.devicePixelRatio || 1, 32, 24, scheduleVisiblePages);
+            if (!dpr) return;
 
             // 🚀 使用标准 transform 参数实现 Retina/高分屏视网膜高清渲染
             const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null;
@@ -1467,7 +1520,7 @@
             if (!isCurrent()) return;
             info.canvas.replaceWith(canvas);
             info.textLayer.replaceWith(textLayer);
-            info.canvas.width = info.canvas.height = 1;
+            pdfBitmapBudget.release(info.canvas);
             info.canvas = canvas;
             info.textLayer = textLayer;
             info.rendered = true;
@@ -1478,8 +1531,7 @@
             }
         } finally {
             if (offscreenCanvas && !offscreenCanvas.isConnected) {
-                offscreenCanvas.width = 0;
-                offscreenCanvas.height = 0;
+                pdfBitmapBudget.release(offscreenCanvas);
             }
             info.renderTask = null;
             info.textTask = null;
@@ -1536,8 +1588,8 @@
         }
         try { info.textTask?.cancel(); } catch (_) {}
         const canvas = info.canvas;
-        canvas.width = 1;
-        canvas.height = 1;
+        pdfBitmapBudget.release(canvas);
+        canvas.width = canvas.height = 1;
         info.textLayer.replaceChildren();
         info.rendered = false;
         delete info.wrapper.dataset.renderedScale;
@@ -1560,9 +1612,9 @@
         const containerRect = pagesContainer.getBoundingClientRect();
         const dim = pageDimensions[pageNum - 1] || pageDimensions[0] || { width: 595, height: 842 };
         const w = Math.round(dim.width * effectiveScale);
-        const h = cpPageHeights[pageNum - 1] || Math.round(dim.height * effectiveScale);
+        const h = cpHeight(pageNum) || Math.round(dim.height * effectiveScale);
         const left = containerRect.left + Math.max(0, (containerRect.width - w) / 2);
-        const top = delta + (cpPageOffsets[pageNum - 1] || 0);
+        const top = delta + (cpOffset(pageNum - 1) || 0);
         return { left, top, right: left + w, bottom: top + h, width: w, height: h };
     }
 
@@ -1577,7 +1629,7 @@
         if (delta !== null) {
             let found = findFirstPageBottomAfter(y, delta);
             if (found !== -1) {
-                const bottom = delta + (cpPageOffsets[found - 1] || 0) + (cpPageHeights[found - 1] || 0);
+                const bottom = delta + (cpOffset(found - 1) || 0) + (cpHeight(found) || 0);
                 if (bottom <= y && found < numPages) {
                     found++;
                 }
@@ -1610,6 +1662,8 @@
     function applyZoom(position = null, force = false) {
         if (!companionDoc || !numPages || !isOpen || isCollapsed || !viewportEl.clientWidth) return;
 
+        const previousTop = viewportEl.scrollTop;
+        const previousLeft = viewportEl.scrollLeft;
         const viewportWidth = Math.max(100, viewportEl.clientWidth - 28);
         const viewportHeight = Math.max(100, viewportEl.clientHeight - 28);
         const targetPage = currentPage;
@@ -1636,7 +1690,6 @@
         pagesContainer.style.setProperty('--cp-page-w', defaultW + 'px');
         pagesContainer.style.setProperty('--cp-page-h', defaultH + 'px');
 
-        recomputeCompanionOffsets();
 
         const maxWidth = Math.max(defaultW, Math.round(cpMaxBaseWidth * effectiveScale));
         for (const [pageNum, info] of pageWrappers) {
@@ -1645,7 +1698,7 @@
             const isCustomSize = info.customSize || cpCustomSizePages.has(pageNum);
             if (isCustomSize) {
                 info.wrapper.style.width = Math.round(dim.width * effectiveScale) + 'px';
-                info.wrapper.style.height = Math.round(dim.height * effectiveScale) + 'px';
+                info.wrapper.style.height = cpHeight(pageNum) + 'px';
             }
             if (changed && (info.rendered || info.rendering || info.wrapper.dataset.renderedScale)) {
                 info.version++;
@@ -1659,6 +1712,10 @@
         updateCompanionSpacers();
         pagesContainer.style.width = Math.max(viewportEl.clientWidth - 24, maxWidth) + 'px';
         restorePosition(position);
+        if (handDrag.isDragging) {
+            handDrag.scrollTop += viewportEl.scrollTop - previousTop;
+            handDrag.scrollLeft += viewportEl.scrollLeft - previousLeft;
+        }
         scheduleVisiblePages();
     }
 
@@ -1705,7 +1762,8 @@
                 } else {
                     if (!info.rendered && !info.rendering && info.canvas.width <= 1) continue;
                     const rect = info.wrapper.getBoundingClientRect();
-                    if (rect.bottom < view.top - 1200 || rect.top > view.bottom + 1200) recyclePage(pageNum);
+                    const margin = pdfBitmapBudget.used > pdfBitmapBudget.limit * 0.7 ? 0 : 1200;
+                    if (rect.bottom < view.top - margin || rect.top > view.bottom + margin) recyclePage(pageNum);
                 }
             }
         });
@@ -1718,13 +1776,13 @@
     }
 
     function findFirstPageBottomAfter(targetY, delta) {
-        if (!numPages || cpPageHeights.length < numPages) return -1;
+        if (!numPages || heightCorrections.length <= numPages) return -1;
         let lo = 1;
         let hi = numPages;
         let ans = -1;
         while (lo <= hi) {
             const mid = (lo + hi) >> 1;
-            const bottom = delta + cpPageOffsets[mid - 1] + cpPageHeights[mid - 1];
+            const bottom = delta + cpOffset(mid - 1) + cpHeight(mid);
             if (bottom >= targetY) {
                 ans = mid;
                 hi = mid - 1;
@@ -1744,7 +1802,7 @@
         const startPage = findFirstPageBottomAfter(viewRect.top - 100, delta);
         if (startPage !== -1) {
             for (let p = startPage; p <= numPages; p++) {
-                const top = delta + cpPageOffsets[p - 1];
+                const top = delta + cpOffset(p - 1);
                 if (top > viewRect.bottom + 100) break;
                 visible.push(p);
             }
@@ -1788,7 +1846,7 @@
         navigatingTimer = setTimeout(() => { isNavigating = false; }, 350);
 
         syncMountedPageWindow(targetPage, targetPage);
-        const targetTop = cpPageOffsets[targetPage - 1] || 0;
+        const targetTop = cpOffset(targetPage - 1) || 0;
         const nearby = Math.abs(targetTop - viewportEl.scrollTop) < viewportEl.clientHeight * 1.5;
         viewportEl.scrollTo({
             top: targetTop,
@@ -2067,11 +2125,7 @@
         panel.hidden = true;
         isOpen = false;
         panel.classList.remove('cp-focused');
-        for (const pageNum of pageWrappers.keys()) {
-            if (Math.abs(pageNum - currentPage) > 1) {
-                recyclePage(pageNum);
-            }
-        }
+        cancelPageWork();
         syncOpenButton();
         if (hadFocus) returnFocus?.focus?.({ preventScroll: true });
     }
@@ -2089,6 +2143,7 @@
         show,
         hide,
         toggle,
+        closeDocument,
         loadFile,
         openFilePicker,
         goToPage,

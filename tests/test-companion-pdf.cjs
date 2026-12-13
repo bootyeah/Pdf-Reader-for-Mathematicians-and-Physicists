@@ -108,7 +108,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(TestHandler, direct
         });
 
         await page.goto(origin + '/index.html');
-        const resultsDir = path.join(root, 'tests/results');
+        const resultsDir = process.env.READER_TEST_RESULTS || path.join(root, 'tests/results');
         fs.mkdirSync(resultsDir, { recursive: true });
         const loadCompanion = (b64, name = 'companion-notes.pdf') => page.evaluate(async ({ b64, name }) => {
             await CompanionPdf.loadFile(new File([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], name, { type: 'application/pdf' }));

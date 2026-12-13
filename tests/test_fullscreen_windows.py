@@ -2,7 +2,6 @@
 import functools
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -254,6 +253,15 @@ class WindowServiceBackendTests(unittest.TestCase):
             self.assertFalse(items[0]['pinned'])
             self.assertTrue(items[0]['minimized'])
 
+    def test_closing_one_reader_keeps_other_windows_pinned(self):
+        with patch.object(window_service, '_win32_apis', return_value=self._build_mock_apis()):
+            window_service.pin_window(2001, 'first')
+            window_service.pin_window(2002, 'second')
+            self.assertEqual(window_service.unpin_all('first')['unpinned'], 1)
+            self.assertEqual(window_service._PINNED_HWNDS, {2002})
+            self.assertEqual(window_service.unpin_all('first')['unpinned'], 0)
+            self.assertEqual(window_service.unpin_all('second')['unpinned'], 1)
+
     def test_toggle_pin_unpin_and_unpin_all_via_http_api(self):
         apis = self._build_mock_apis()
         with patch.object(window_service, '_win32_apis', return_value=apis), \
@@ -371,17 +379,12 @@ class WindowServiceBackendTests(unittest.TestCase):
 
 
 class FullscreenWindowFrontendTests(unittest.TestCase):
-    def _find_edge(self) -> Path:
-        for candidate in (
-            Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-            Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-        ):
-            if candidate.exists():
-                return candidate
-        self.skipTest("Microsoft Edge not found for headless browser verification")
-
     def test_fullscreen_hover_dropdown_ui_and_interactions(self):
-        edge_path = self._find_edge()
+        from test_p1_pdf_open_fingerprint_save import _locate_node_and_playwright
+
+        node, playwright_dir, edge_path = _locate_node_and_playwright()
+        if not (node and playwright_dir and edge_path):
+            self.skipTest('Node / Playwright / Edge runtime not available')
         index_html = (ROOT / "static/index.html").read_text(encoding="utf-8")
         base_tag = f'<base href="{(ROOT / "static").as_uri()}/">'
 
@@ -526,20 +529,25 @@ window.addEventListener('load', () => {
             temp_path = f.name
 
         try:
-            cmd = [
-                str(edge_path),
-                "--headless=new",
-                "--disable-gpu",
-                "--window-size=1440,920",
-                "--virtual-time-budget=4500",
-                "--dump-dom",
-                temp_path,
-            ]
-            res = subprocess.run(cmd, capture_output=True, timeout=25)
-            stdout = res.stdout.decode("utf-8", errors="replace")
-            m = re.search(r"<title>(.*?)</title>", stdout, re.S)
-            self.assertIsNotNone(m, "Headless browser did not produce a <title>")
-            self.assertEqual(m.group(1), "FULLSCREEN_WINDOWS_TEST_OK")
+            # Use a temporary Playwright profile. On Windows --dump-dom may
+            # return before Edge's child process has written the page to stdout.
+            script = r"""
+const { chromium } = require(process.env.PW_PATH);
+(async () => {
+    const browser = await chromium.launch({ executablePath: process.argv[1], headless: true });
+    try {
+        const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
+        await page.goto(process.argv[2]);
+        await page.waitForFunction(() => document.title.startsWith('FULLSCREEN_WINDOWS_TEST_'), null, {timeout: 15000});
+        console.log(await page.title());
+    } finally { await browser.close(); }
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+            res = subprocess.run([str(node), '-e', script, str(edge_path), Path(temp_path).as_uri()],
+                                 env={**os.environ, 'PW_PATH': str(playwright_dir)},
+                                 cwd=ROOT, capture_output=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr.decode('utf-8', errors='replace'))
+            self.assertEqual(res.stdout.decode('utf-8', errors='replace').strip(), "FULLSCREEN_WINDOWS_TEST_OK")
         finally:
             try:
                 os.unlink(temp_path)

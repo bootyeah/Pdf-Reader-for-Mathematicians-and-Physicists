@@ -7,11 +7,22 @@ const vm = require('node:vm');
 (async () => {
     let now = 0, timerId = 0, active = true, fail = false, latex = '', held = null;
     const timers = new Map(), events = new Map(), calls = [], changes = [], errors = [];
-    const document = { hidden: false, addEventListener: (name, fn) => events.set(name, fn) };
-    const window = { addEventListener() {} };
+    const target = {
+        addEventListener(name, fn) { events.set(name, fn); },
+        removeEventListener(name, fn) { if (events.get(name) === fn) events.delete(name); }
+    };
+    const document = { hidden: false, ...target };
+    const window = { ...target };
     const storage = new Map();
-    let serverPairing = { connection: 'lan', status: 'ready', urls: ['test'], qr: 'test', pairingRev: 1 };
-    const context = vm.createContext({ document, window, AbortController, Blob, navigator: { sendBeacon() {} },
+    const sockets = [], beacons = [];
+    class TestSocket {
+        constructor(url) { this.url = url; this.readyState = 1; sockets.push(this); }
+        close() { this.readyState = 3; this.onclose?.(); }
+    }
+    let serverPairing = { connection: 'lan', status: 'ready', urls: ['test'], qr: 'test',
+        wsUrl: 'ws://127.0.0.1/monitor', pairingRev: 1 };
+    const context = vm.createContext({ document, window, AbortController, Blob, WebSocket: TestSocket,
+        navigator: { sendBeacon(url, body) { beacons.push(body); } },
         localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
         setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, due: now + delay }); return id; },
         clearTimeout(id) { timers.delete(id); },
@@ -88,12 +99,40 @@ const vm = require('node:vm');
     assert.equal(calls.filter(c => c.action === 'start').length, 1, 'Switching network preserves the phone session');
     assert.equal(storage.get('pdf_reader_phone_connection_formula'), 'internet');
     assert.equal(changes.at(-1).result.latex, '$while-hidden$', 'Switching preserves recognition results');
+    document.hidden = true;
+    events.get('visibilitychange')();
+    await advance(2 * 3600 * 1000);
+    events.get('pagehide')({ persisted: true });
+    assert.equal(beacons.length, 0);
+    sockets.at(-1).close();
+    latex = '$resumed$';
+    events.get('online')();
+    await flush();
+    assert.equal(sockets.length, 2, 'Network recovery restores the monitor immediately');
+    assert.equal(sockets[1].url, sockets[0].url);
+    assert.equal(changes.at(-1).result.latex, '$resumed$');
+    document.hidden = false;
+    events.get('pageshow')({ persisted: true });
+    await flush();
+    await advance(3000);
+    assert.equal(sockets.length, 2, 'No duplicate socket after a pending retry or page restore');
+    assert.equal(calls.filter(c => c.action === 'start').length, 1);
+    assert.ok(calls.every(c => c.action !== 'close' && (c.action === 'start' || c.session === 'keep-pairing')));
+    console.log('PASS Two hours hidden, network recovery and page restoration keep the same pairing');
     session.close(); await flush(); const closedCount = stateCalls(); await advance(60000);
     assert.equal(stateCalls(), closedCount, 'Closing stops future polls');
+    assert.equal(events.size, 0, 'Disconnect releases pagehide and visibility listeners');
     console.log('PASS Phone sessions preserve pairing, slow inactive polling, resume immediately, merge refreshes, and back off failures');
     const reopened = new window.PhoneHandwriting.Session({ engine: () => '', change() {}, error() {} });
     assert.equal(reopened.connection, 'internet', 'Reopening restores the selected connection mode');
     await reopened.start(); assert.equal(calls.filter(c => c.action === 'start').at(-1).connection, 'internet');
     reopened.close(); await flush();
+    const closedGeneration = reopened.generation;
+    window.PhoneHandwriting.stop();
+    assert.equal(reopened.generation, closedGeneration, 'Disconnected sessions are removed from the live set');
+    await reopened.start();
+    window.PhoneHandwriting.stop();
+    assert.equal(reopened.id, '', 'A restarted session is tracked again');
+    assert.equal(events.size, 0, 'Reopening and closing must not leave duplicate listeners');
     console.log('PASS Internet mode preserves sessions/results, rejects stale pairing responses, and restores the saved preference');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -197,8 +197,14 @@ async function makePdf(label, idHex, embeddedAnnos = null) {
                 await window.__openB64(window.__fixtures.b, 'beta.pdf', false);
                 window.MindMap.toggle(true);
                 const duringLoadHasMindmapKey = Object.prototype.hasOwnProperty.call(state.annotations, 'mindmap');
+                const guarded = document.getElementById('mindmap-viewport').inert &&
+                    document.getElementById('mindmap-pages-bar').inert &&
+                    !document.getElementById('mindmap-loading').hidden &&
+                    !document.querySelector('#mindmap-tree-root .mm-card');
                 await state.annotationsReady;
                 return {
+                    guarded, ready: !document.getElementById('mindmap-viewport').inert &&
+                        document.getElementById('mindmap-loading').hidden,
                     duringLoadHasMindmapKey,
                     afterRootText: state.annotations.mindmap?.root?.text,
                     afterChildren: (state.annotations.mindmap?.root?.children || []).length
@@ -207,9 +213,24 @@ async function makePdf(label, idHex, embeddedAnnos = null) {
                 readEmbeddedAnnotations = orig;
             }
         });
+        assert.equal(loadingOpenCheck.guarded, true, 'The placeholder tree must not be editable while loading');
+        assert.equal(loadingOpenCheck.ready, true, 'Editing must resume after document recovery');
         assert.equal(loadingOpenCheck.duringLoadHasMindmapKey, false, 'Opening mindmap while annotationsLoading must not write empty default into state.annotations');
         assert.equal(loadingOpenCheck.afterRootText, '拓扑学核心脉络');
         assert.equal(loadingOpenCheck.afterChildren, 2);
+
+        const reopened = await page.evaluate(async () => {
+            const timer = window.setTimeout;
+            // 缩短后台等待，不改变回收与重建逻辑。
+            window.setTimeout = (fn, ms, ...args) => timer(fn, ms === 30000 ? 5 : ms, ...args);
+            try { MindMap.toggle(false); } finally { window.setTimeout = timer; }
+            await new Promise(resolve => timer(resolve, 50));
+            const released = !document.querySelector('#mindmap-tree-root .mm-card, #mm-dock-bar button');
+            MindMap.toggle(true);
+            return [released, document.querySelectorAll('#mindmap-tree-root .mm-card').length,
+                !!document.querySelector('#mm-dock-bar button'), state.annotations.mindmap.root.text];
+        });
+        assert.deepEqual(reopened, [true, 3, true, '拓扑学核心脉络']);
 
         // =========================================================================
         // 1C. 内联编辑未回车直接切文档：旧文档修改落库、不串写新文档；切文档自动回收虚拟光标
@@ -401,6 +422,17 @@ async function makePdf(label, idHex, embeddedAnnos = null) {
         await page.mouse.up();
         assert.equal(await page.locator('#formula-crop-overlay').count(), 0, 'lostpointercapture must cancel active formula crop cleanly');
         await page.locator('#close-note-btn').click();
+        const cropClicks = await page.evaluate(() => {
+            // 在同一事件循环中模拟下一次手势，避免靠执行速度触发框选后吞点击的回归。
+            const probe = document.createElement('button');
+            document.body.appendChild(probe);
+            try {
+                const ev = { pointerId: 1, bubbles: true, cancelable: true, detail: 1 };
+                probe.dispatchEvent(new PointerEvent('pointerdown', ev));
+                return probe.dispatchEvent(new PointerEvent('click', ev));
+            } finally { probe.remove(); }
+        });
+        assert.equal(cropClicks, true, 'A new click after losing crop capture must not be swallowed');
 
         // =========================================================================
         // 2C. 快捷键作用域收口：子面板 Ctrl+S 统一触发阅读器保存、视频 Shift 聚焦/悬停限定、导图仅聚焦响应删改
@@ -489,6 +521,7 @@ async function makePdf(label, idHex, embeddedAnnos = null) {
 
         // 真正点击卡片标题栏获得焦点（不触发二次点击正文进入行内编辑）后按 Delete 正常删除
         await page.locator('.mm-card[data-id="hover_guard_1"] .mm-card-head').click();
+        assert.equal(await page.evaluate(() => document.querySelector('.mm-card.selected:focus')?.dataset.id), 'hover_guard_1');
         await page.keyboard.press('Delete');
         assert.equal(await page.locator('.mm-card[data-id="hover_guard_1"]').count(), 0,
             'Focused mindmap card should delete on Delete key');

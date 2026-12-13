@@ -85,21 +85,39 @@ const { chromium } = require(path.join(deps, 'playwright'));
         await page.waitForFunction(() => state.pagesRendered.has(20));
         const anchor = await page.evaluate(async () => {
             const position = () => {
-                const center = els.container.scrollTop + els.container.clientHeight / 2;
-                let y = 0;
-                for (let i = 0; i < state.pageDimensions.length; i++) {
-                    const height = state.pageDimensions[i].height * state.scale + 24;
-                    if (y + height >= center) return { page: i + 1, ratio: (center - y) / height };
-                    y += height;
+                const viewer = els.container.getBoundingClientRect();
+                const y = viewer.top + els.container.clientTop + els.container.clientHeight / 2;
+                for (const [page, wrapper] of pageWrappers) {
+                    const box = wrapper.getBoundingClientRect();
+                    if (y >= box.top && y <= box.bottom) return { page, ratio: (y - box.top) / box.height };
                 }
             };
             const before = position();
-            for (const scale of [1.8, 3, .8, 1]) { updateZoom(scale); await new Promise(r => setTimeout(r, 45)); }
-            const after = position();
-            return { before, after };
+            const samples = [];
+            for (const scale of [1.8, 3, .8, 1]) {
+                updateZoom(scale);
+                await new Promise(r => setTimeout(r, 45));
+                samples.push(position());
+            }
+            return { before, samples };
         });
-        assert.equal(anchor.before.page, anchor.after.page);
-        assert(Math.abs(anchor.before.ratio - anchor.after.ratio) < .004);
+        assert.ok(anchor.before);
+        for (const sample of anchor.samples) {
+            assert.equal(sample.page, anchor.before.page);
+            assert(Math.abs(anchor.before.ratio - sample.ratio) < .002, JSON.stringify(anchor));
+        }
+        const inGap = await page.evaluate(() => {
+            const viewer = els.container;
+            viewer.scrollTop = els.pagesContainer.offsetTop + pdfPageTop(21) - 12 - viewer.clientHeight / 2;
+            const distances = [];
+            for (const scale of [1, 2.5, .8, 1]) {
+                updateZoom(scale);
+                const center = viewer.getBoundingClientRect().top + viewer.clientTop + viewer.clientHeight / 2;
+                distances.push(pageWrappers.get(21).getBoundingClientRect().top - center);
+            }
+            return distances;
+        });
+        assert(inGap.every(distance => Math.abs(distance - 12) <= 1), String(inGap));
         pass('Zoom preserves the page and relative vertical reading position');
 
         await page.evaluate(async () => {

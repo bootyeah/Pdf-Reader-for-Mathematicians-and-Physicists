@@ -21,8 +21,11 @@ _META_CACHE_LOCK = threading.Lock()
 _META_MEM_CACHE = OrderedDict()  # (norm_path, st_size, st_mtime_ns) -> dict
 _META_MEM_CACHE_MAX = 128
 
-_FILE_OP_LOCKS_GUARD = threading.Lock()
-_FILE_OP_LOCKS = {}  # norm_path -> threading.Lock
+_META_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_META_WEIGHTS = {}
+# A waiter can hold a reference to an unlocked mutex. Never recycle it by
+# inspecting locked(), or two writers for one file may enter concurrently.
+_FILE_OP_LOCKS = tuple(threading.RLock() for _ in range(128))
 
 _FP_CACHE_LOCK = threading.Lock()
 _FP_CACHE = None  # key -> fingerprint (32-char hex)
@@ -41,17 +44,43 @@ _MAX_INC_COLLAPSE_DEPTH = 2048
 
 
 def _get_file_op_lock(norm_path):
-    with _FILE_OP_LOCKS_GUARD:
-        lock = _FILE_OP_LOCKS.get(norm_path)
-        if lock is None:
-            if len(_FILE_OP_LOCKS) > 256:
-                # Reclaim unlocked entries so the dict stays bounded
-                stale = [k for k, v in _FILE_OP_LOCKS.items() if not v.locked()]
-                for k in stale[:128]:
-                    _FILE_OP_LOCKS.pop(k, None)
-            lock = threading.Lock()
-            _FILE_OP_LOCKS[norm_path] = lock
-        return lock
+    return _FILE_OP_LOCKS[hash(os.path.normcase(os.path.realpath(norm_path))) % len(_FILE_OP_LOCKS)]
+
+
+class PdfVersionConflict(Exception):
+    pass
+
+
+def file_etag(st):
+    return f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+
+def check_version(path, expected):
+    if expected:
+        try:
+            if file_etag(os.stat(path)) == expected:
+                return
+        except FileNotFoundError:
+            pass
+        raise PdfVersionConflict('文件已被其他窗口或程序修改，请重新打开并核对本地草稿。')
+
+
+def invalidate_meta(path):
+    norm = os.path.normcase(os.path.abspath(path))
+    with _META_CACHE_LOCK:
+        for key in list(_META_WEIGHTS):
+            if key[0] == norm or key not in _META_MEM_CACHE:
+                _META_MEM_CACHE.pop(key, None)
+                _META_WEIGHTS.pop(key, None)
+
+
+def _meta_bytes(value):
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        return size + sum(sys.getsizeof(k) + _meta_bytes(v) for k, v in value.items())
+    if isinstance(value, list):
+        return size + sum(map(_meta_bytes, value))
+    return size
 
 
 def _fp_stat_key(norm_path, st_size, st_mtime_ns):
@@ -87,7 +116,7 @@ def _save_fp_cache_unlocked():
         pass
 
 
-def remember_local_fingerprint(file_path, fingerprint):
+def remember_local_fingerprint(file_path, fingerprint, expected_etag=''):
     """Cache verified 32-hex content fingerprint for a local file's current stat."""
     if not file_path or not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', fingerprint):
         return False
@@ -96,6 +125,8 @@ def remember_local_fingerprint(file_path, fingerprint):
         norm_path = os.path.normcase(os.path.abspath(os.path.normpath(file_path)))
         st = os.stat(file_path)
     except OSError:
+        return False
+    if expected_etag and expected_etag != file_etag(st):
         return False
     key = _fp_stat_key(norm_path, st.st_size, st.st_mtime_ns)
     with _FP_CACHE_LOCK:
@@ -110,6 +141,7 @@ def remember_local_fingerprint(file_path, fingerprint):
         cached = _META_MEM_CACHE.get(mem_key)
         if cached:
             cached['fingerprint'] = fingerprint
+            cached['complete'] = bool(cached['tailParsed'] and fingerprint)
     return True
 
 
@@ -482,6 +514,11 @@ def _find_last_startxref(f, file_size):
 
 def read_pdf_tail_meta(file_path):
     """Fast O(tail) extraction of ReaderProAnnos, ReaderProGrids, and ReaderProFp."""
+    with _get_file_op_lock(file_path):
+        return _read_tail_locked(file_path)
+
+
+def _read_tail_locked(file_path):
     norm_path = os.path.normcase(os.path.abspath(os.path.normpath(file_path)))
     st = os.stat(file_path)
     mem_key = (norm_path, st.st_size, st.st_mtime_ns)
@@ -495,6 +532,7 @@ def read_pdf_tail_meta(file_path):
     result = {
         'ok': True,
         'size': st.st_size,
+        'etag': file_etag(st),
         'mtimeNs': st.st_mtime_ns,
         'annotations': {},
         'pageGrids': {},
@@ -541,12 +579,17 @@ def read_pdf_tail_meta(file_path):
     if result['tailParsed'] and result['fingerprint']:
         result['complete'] = True
         if result['fingerprint'] != cached_fp:
-            remember_local_fingerprint(file_path, result['fingerprint'])
+            remember_local_fingerprint(file_path, result['fingerprint'], result['etag'])
 
-    with _META_CACHE_LOCK:
-        _META_MEM_CACHE[mem_key] = dict(result)
-        while len(_META_MEM_CACHE) > _META_MEM_CACHE_MAX:
-            _META_MEM_CACHE.popitem(last=False)
+    weight = _meta_bytes(result) + _meta_bytes(norm_path) + 256
+    invalidate_meta(file_path)
+    if weight <= _META_CACHE_MAX_BYTES:
+        with _META_CACHE_LOCK:
+            _META_MEM_CACHE[mem_key] = dict(result)
+            _META_WEIGHTS[mem_key] = weight
+            while len(_META_MEM_CACHE) > _META_MEM_CACHE_MAX or sum(_META_WEIGHTS.values()) > _META_CACHE_MAX_BYTES:
+                evicted, _ = _META_MEM_CACHE.popitem(last=False)
+                _META_WEIGHTS.pop(evicted, None)
     return result
 
 
@@ -728,7 +771,7 @@ def _build_inc_rev_tail(src, base_eof, base_xref, base_sec, info_inner_bytes, id
     return leading_nl + marker_line + info_obj_bytes + xref_stream_obj
 
 
-def _atomic_rewrite_with_tail(target_path, base_eof, tail_payload):
+def _atomic_rewrite_with_tail(target_path, base_eof, tail_payload, expected_etag=''):
     """Atomically write `target_path[:base_eof] + tail_payload` over `target_path`."""
     fd, temp_target = tempfile.mkstemp(
         prefix='.reader-save-', suffix='.tmp', dir=os.path.dirname(target_path)
@@ -764,7 +807,9 @@ def _atomic_rewrite_with_tail(target_path, base_eof, tail_payload):
         os_replace = getattr(sys.modules.get('server'), 'os', os).replace
         for _delay in (0.04, 0.1, 0.2, 0.0):
             try:
+                check_version(target_path, expected_etag)
                 os_replace(temp_target, target_path)
+                invalidate_meta(target_path)
                 break
             except OSError as exc:
                 if _delay > 0 and getattr(exc, 'winerror', None) in (5, 32):
@@ -851,7 +896,7 @@ def compact_stacked_inc_revs_if_needed(target_path):
                     if re.fullmatch(r'[0-9a-f]{32}', fp_cand):
                         old_fp = fp_cand
 
-            _atomic_rewrite_with_tail(target_path, base_eof, tail_payload)
+            _atomic_rewrite_with_tail(target_path, base_eof, tail_payload, file_etag(st_before))
             st_after = os.stat(target_path)
             if old_fp:
                 remember_local_fingerprint(target_path, old_fp)
@@ -862,11 +907,11 @@ def compact_stacked_inc_revs_if_needed(target_path):
                 'newBytes': st_after.st_size,
                 'etag': f'"{st_after.st_mtime_ns:x}-{st_after.st_size:x}"',
             }
-        except OSError as exc:
+        except (OSError, PdfVersionConflict) as exc:
             return {'compacted': False, 'reason': 'io_error', 'error': str(exc)}
 
 
-def save_pdf_meta_incremental(target_path, annotations_str, page_grids_str='{}', fingerprint=''):
+def save_pdf_meta_incremental(target_path, annotations_str, page_grids_str='{}', fingerprint='', expected_etag=''):
     """Atomically update ReaderProAnnos/ReaderProGrids/ReaderProFp via incremental PDF revision.
 
     Locates previous `%ReaderProIncRev` block(s) directly via XRef `/Info` offsets
@@ -875,12 +920,14 @@ def save_pdf_meta_incremental(target_path, annotations_str, page_grids_str='{}',
     Returns `{'ok': True, ...}` on success, or `{'ok': False, 'fallback': True}` if unsupported.
     """
     target_path = os.path.abspath(os.path.normpath(target_path))
+    check_version(target_path, expected_etag)
     if not os.path.isfile(target_path):
         return {'ok': False, 'fallback': True, 'reason': 'missing_file'}
 
     norm_path = os.path.normcase(target_path)
     lock = _get_file_op_lock(norm_path)
     with lock:
+        check_version(target_path, expected_etag)
         with open(target_path, 'rb') as src:
             file_size = os.fstat(src.fileno()).st_size
             if file_size < 32 or src.read(5) != b'%PDF-':
@@ -942,7 +989,7 @@ def save_pdf_meta_incremental(target_path, annotations_str, page_grids_str='{}',
             if tail_payload is None:
                 return {'ok': False, 'fallback': True, 'reason': 'build_tail_failed'}
 
-        _atomic_rewrite_with_tail(target_path, base_eof, tail_payload)
+        _atomic_rewrite_with_tail(target_path, base_eof, tail_payload, expected_etag)
         st_after = os.stat(target_path)
         if has_valid_fp:
             remember_local_fingerprint(target_path, clean_fp)
