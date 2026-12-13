@@ -17,6 +17,7 @@
     let pausedByFold = false;
     let activePage = 0;
     let autoFollow = true;
+    let withPdf = false;
     let phoneOnline = false;
     let phoneWasOnline = false;
     let phoneConnectedOnce = false;
@@ -188,24 +189,47 @@
         });
     }
 
-    // ---------- 截取第 pageNum 页右侧无界草稿纸的真实界面 ----------
-    async function captureSidecarSnapshot(pageNum) {
+    // 优先复用已完成的页面位图。手机翻到尚未渲染的页时，单独绘制快照，不改变桌面视口。
+    async function drawPdfBackground(ctx, pageNum, wrapper, width, height) {
+        const source = wrapper?.querySelector('canvas.block');
+        if (state.pagesRendered.has(pageNum) && source?.width >= width && source.height) {
+            ctx.drawImage(source, 0, 0, width, height);
+            return;
+        }
+        const pdf = state.pdfDoc;
+        const page = await pdf.getPage(pageNum);
+        try {
+            const viewport = page.getViewport({ scale: 1 });
+            await page.render({
+                canvasContext: ctx, viewport,
+                transform: [width / viewport.width, 0, 0, height / viewport.height, 0, 0]
+            }).promise;
+        } finally {
+            window.cleanupPdfPageSafely?.(pdf, pageNum, page);
+        }
+    }
+
+    // ---------- 只截取草稿，或将同页 PDF 和草稿拼成一张等高背景 ----------
+    async function captureSidecarSnapshot(pageNum, includePdf = withPdf) {
         if (!currentDocLoaded() || pageNum < 1 || pageNum > state.pdfDoc.numPages) return '';
         const wrapper = typeof ensurePdfPage === 'function'
             ? ensurePdfPage(pageNum)
             : document.getElementById(`page-wrapper-${pageNum}`);
         const dim = state.pageDimensions[pageNum - 1] || { width: 595, height: 842 };
         const scale = state.scale || 1;
-        const cssW = Math.max(1, parseFloat(wrapper?.style.width) || (dim.width * scale));
+        const pageW = Math.max(1, parseFloat(wrapper?.style.width) || (dim.width * scale));
         const cssH = Math.max(1, parseFloat(wrapper?.style.height) || (dim.height * scale));
+        const originX = includePdf ? 0 : pageW;
+        const cssW = includePdf ? pageW * 2 : pageW;
 
         const maxSide = 1600;
-        let snapW = 1100;
-        let snapH = Math.max(200, Math.round(snapW * (cssH / cssW)));
+        let paperW = 1100;
+        let snapH = Math.max(200, Math.round(paperW * (cssH / pageW)));
         if (snapH > maxSide) {
             snapH = maxSide;
-            snapW = Math.max(200, Math.round(snapH * (cssW / cssH)));
+            paperW = Math.max(200, Math.round(snapH * (pageW / cssH)));
         }
+        const snapW = includePdf ? paperW * 2 : paperW;
         const snapScale = snapW / cssW;
 
         const canvas = document.createElement('canvas');
@@ -215,8 +239,19 @@
         if (!ctx) return '';
 
         const eyeMode = document.body.classList.contains('eye-protection-mode');
+        if (includePdf) {
+            await drawPdfBackground(ctx, pageNum, wrapper, paperW, snapH);
+            if (eyeMode) {
+                ctx.globalCompositeOperation = 'multiply';
+                ctx.fillStyle = '#F4EFE6';
+                ctx.fillRect(0, 0, paperW, snapH);
+                ctx.globalCompositeOperation = 'source-over';
+            }
+        }
+        ctx.save();
+        ctx.translate(snapW - paperW, 0);
         ctx.fillStyle = eyeMode ? '#FAF7F2' : '#FDFCF9';
-        ctx.fillRect(0, 0, snapW, snapH);
+        ctx.fillRect(0, 0, paperW, snapH);
 
         // 康奈尔横线网格（与 .sidecar-bg 32px 行距一致）
         const lineStep = Math.max(8, 32 * snapScale);
@@ -226,12 +261,11 @@
         for (let y = lineStep; y < snapH; y += lineStep) {
             const py = Math.round(y) + 0.5;
             ctx.moveTo(0, py);
-            ctx.lineTo(snapW, py);
+            ctx.lineTo(paperW, py);
         }
         ctx.stroke();
 
         // 左侧虚线装订边
-        ctx.save();
         ctx.strokeStyle = eyeMode ? '#D1CDA8' : '#CBD5E1';
         ctx.lineWidth = Math.max(1.5, 2 * snapScale);
         ctx.setLineDash([6 * snapScale, 5 * snapScale]);
@@ -242,29 +276,27 @@
         ctx.restore();
 
         const annoLayer = wrapper?.querySelector(`#annotation-layer-${pageNum}`);
-        if (annoLayer) {
+        if (annoLayer && !document.body.classList.contains('hide-annotations')) {
             // 1. 矢量图形与跨区箭头（含从左页正文指向草稿纸的箭头）
             const vectorSvgs = [...annoLayer.querySelectorAll('svg.vector-svg')];
             for (const svgEl of vectorSvgs) {
                 try {
                     const clone = svgEl.cloneNode(true);
-                    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
                     clone.setAttribute('width', String(snapW));
                     clone.setAttribute('height', String(snapH));
-                    clone.setAttribute('viewBox', `${cssW} 0 ${cssW} ${cssH}`);
+                    clone.setAttribute('viewBox', `${originX} 0 ${cssW} ${cssH}`);
                     const xml = new XMLSerializer().serializeToString(clone);
                     const img = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml));
                     ctx.drawImage(img, 0, 0, snapW, snapH);
                 } catch (_) {}
             }
 
-            // 2. 草稿纸区域的文本块（含 KaTeX 公式、TikZ 图）、标记与气泡锚点
+            // 2. 视野内的文本块（含 KaTeX 公式、TikZ 图）、高亮、标记与气泡锚点
             const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
             const domNodes = [...annoLayer.children].filter(el => {
                 if (el.tagName?.toLowerCase() === 'svg' || el.classList.contains('text-placeholder')) return false;
                 const left = parseFloat(el.style.left);
-                const width = el.offsetWidth || 24;
-                return Number.isFinite(left) && (left + width > cssW * sidecarMin);
+                return Number.isFinite(left) && (includePdf || left + (el.offsetWidth || 24) > pageW * sidecarMin);
             });
 
             if (domNodes.length > 0) {
@@ -273,11 +305,14 @@
                     const hasKatex = domNodes.some(el => el.querySelector?.('.katex'));
                     const katexCss = hasKatex ? await getEmbeddedKatexCss() : '';
                     const host = document.createElement('div');
-                    host.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
                     host.style.cssText = `position:relative;width:${cssW}px;height:${cssH}px;overflow:hidden;font-family:ui-sans-serif,system-ui,"Microsoft YaHei",sans-serif;`;
 
                     const styleEl = document.createElement('style');
                     styleEl.textContent = `${katexCss}
+                        .absolute,.highlight-rect,.underline-rect{position:absolute;}
+                        .highlight-rect{opacity:0.35;border-radius:4px;}
+                        .underline-rect{border-bottom-style:solid;box-sizing:border-box;}
+                        .w-full.h-full{width:100%;height:100%;}
                         .text-annotation{position:absolute;background:rgba(255,255,255,0.42);line-height:1.5;white-space:pre-wrap;word-wrap:break-word;box-sizing:border-box;border-radius:6px;}
                         .compact-prose p{margin:0.25em 0;}
                         .katex-display{margin:0.35em 0;overflow:visible;}
@@ -287,7 +322,7 @@
                     for (const el of domNodes) {
                         const clone = el.cloneNode(true);
                         const origLeft = parseFloat(el.style.left) || 0;
-                        clone.style.left = (origLeft - cssW) + 'px';
+                        clone.style.left = (origLeft - originX) + 'px';
                         // 移除非 data: 的外部图片链接以确保画布洁净不污染
                         clone.querySelectorAll?.('img').forEach(img => {
                             const src = img.getAttribute('src') || '';
@@ -308,7 +343,7 @@
                     ctx.scale(snapScale, snapScale);
                     for (const el of domNodes) {
                         if (!el.classList.contains('text-annotation')) continue;
-                        const x = (parseFloat(el.style.left) || cssW) - cssW;
+                        const x = parseFloat(el.style.left) - originX;
                         const y = parseFloat(el.style.top) || 0;
                         const fs = parseFloat(el.style.fontSize) || (8 * scale);
                         ctx.fillStyle = el.style.color || '#111827';
@@ -323,7 +358,7 @@
 
         // 右下角轻量页码水印，便于手机缩放挪动时辨认当前所属页
         ctx.save();
-        const fontPx = Math.max(12, Math.round(snapW * 0.015));
+        const fontPx = Math.max(12, Math.round(paperW * 0.015));
         ctx.font = `600 ${fontPx}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
         ctx.fillStyle = eyeMode ? 'rgba(120, 113, 108, 0.36)' : 'rgba(148, 163, 184, 0.45)';
         ctx.textAlign = 'right';
@@ -385,7 +420,7 @@
                 }
             }
         }
-        PhoneHandwriting.drawMapped(canvas, board, options);
+        PhoneHandwriting.drawMapped(canvas, board, { ...options, withPdf });
     }
 
     function scheduleDrawPageInk(pageNum) {
@@ -507,12 +542,13 @@
         const toWorldRect = (cssRect, bounds, doc) => {
             const bw = doc?.w || 1000;
             const bh = doc?.h || 1414;
-            const sx = bw / Math.max(1, bounds.width);
+            const origin = withPdf ? bounds.width / 2 : 0;
+            const sx = bw / Math.max(1, bounds.width - origin);
             const sy = bh / Math.max(1, bounds.height);
             return {
-                left: cssRect.left * sx,
+                left: (cssRect.left - origin) * sx,
                 top: cssRect.top * sy,
-                right: cssRect.right * sx,
+                right: (cssRect.right - origin) * sx,
                 bottom: cssRect.bottom * sy
             };
         };
@@ -684,6 +720,7 @@
             const p = Number(layer.dataset.pageNum);
             const trigger = layer.querySelector('.sidecar-hw-trigger');
             const isCurrent = sidecarActive && p === activePage;
+            layer.classList.toggle('with-pdf', withPdf);
             layer.classList.toggle('is-active-page', isCurrent);
             layer.classList.toggle('is-region-selecting', isCurrent && regionSelectMode);
             if (!trigger) return;
@@ -722,6 +759,12 @@
             const txt = pairBtn.querySelector('.sidecar-hw-pair-text');
             if (txt) txt.textContent = phoneOnline ? `已连 · P${activePage}` : `扫码 · P${activePage}`;
             pairBtn.title = phoneOnline ? '手机已连接（点击查看二维码或切换网络）' : '点击显示配对二维码';
+        }
+
+        const pdfBtn = $('pdf');
+        if (pdfBtn) {
+            pdfBtn.setAttribute('aria-pressed', String(withPdf));
+            pdfBtn.title = withPdf ? '关闭 PDF 同步，仅显示草稿' : '在手机上并排显示 PDF 和草稿';
         }
 
         const followBtn = $('follow');
@@ -819,7 +862,7 @@
                 }
 
                 ensureDock();
-                PhoneHandwriting.renderPairing(phone, pairing, {
+                if (dock.isConnected) PhoneHandwriting.renderPairing(phone, pairing, {
                     qr: $('qr'),
                     link: $('url'),
                     modes: $('modes'),
@@ -929,10 +972,12 @@
         dock.innerHTML = `
             <div class="sidecar-hw-bar">
                 <button type="button" id="sidecar-hw-pair" class="sidecar-hw-btn sidecar-hw-pair-btn" data-online="false" aria-expanded="false" title="手机连接状态 / 二维码">
+                    <i class="ph ph-device-mobile" aria-hidden="true"></i>
                     <span class="sidecar-hw-dot" data-online="false"></span>
                     <span class="sidecar-hw-pair-text">扫码</span>
                     <i class="ph ph-qr-code"></i>
                 </button>
+                <button type="button" id="sidecar-hw-pdf" class="sidecar-hw-btn" aria-label="同步 PDF 正文" aria-pressed="false">PDF</button>
                 <button type="button" id="sidecar-hw-follow" class="sidecar-hw-btn sidecar-hw-icon-btn" aria-pressed="true" title="滚动时自动切换草稿纸页码">
                     <i class="ph ph-arrows-down-up"></i>
                 </button>
@@ -994,6 +1039,12 @@
 
         const q = selector => dock.querySelector(selector);
         q('#sidecar-hw-pair').onclick = () => showPairingPopover(q('#sidecar-hw-pairing').hidden);
+        q('#sidecar-hw-pdf').onclick = () => {
+            if ($('status')?.dataset.kind === 'warning') statusToast('');
+            withPdf = !withPdf;
+            updateTriggersAndDock();
+            syncActivePageToPhone(true);
+        };
         q('#sidecar-hw-follow').onclick = () => {
             autoFollow = !autoFollow;
             updateTriggersAndDock();
@@ -1169,8 +1220,20 @@
         const { w, h } = worldSizeForPage(targetPage);
         const existing = pageDocs.get(targetPage);
         if (existing) { existing.w = w; existing.h = h; }
-        const bgImage = await captureSidecarSnapshot(targetPage);
+        let bgImage;
+        try {
+            bgImage = await captureSidecarSnapshot(targetPage);
+        } catch (error) {
+            if (myGen !== syncGeneration) return;
+            console.warn('手写同步背景生成失败', error);
+        }
         if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id) return;
+        if (!bgImage && withPdf) {
+            withPdf = false;
+            updateTriggersAndDock();
+            statusToast('PDF 画面加载失败，已切回仅同步草稿', 'warning');
+            return syncActivePageToPhone(includeInitialDoc);
+        }
 
         if (p.id !== syncedSessionId) {
             syncedSessionId = p.id;
@@ -1182,6 +1245,7 @@
             totalPages: state.pdfDoc.numPages,
             width: w,
             height: h,
+            withPdf,
             bgImage
         };
         if (includeInitialDoc && existing?.strokes?.length && !syncedPages.has(targetPage)) {
@@ -1295,6 +1359,7 @@
         if (sidecarActive) {
             updateTriggersAndDock();
         } else {
+            layer.classList.toggle('with-pdf', withPdf);
             const trigger = layer.querySelector('.sidecar-hw-trigger');
             if (trigger) {
                 trigger.hidden = false;
@@ -1386,6 +1451,7 @@
 
     function resetForDocument() {
         pausedByFold = false;
+        withPdf = false;
         for (const id of drawFrames.values()) cancelAnimationFrame(id);
         drawFrames.clear();
         pageDocs.clear();
@@ -1408,10 +1474,10 @@
         }
     }
 
-    // 护眼模式切换时同步更新手机上的草稿纸底色快照
-    document.getElementById('eye-protection-btn')?.addEventListener('click', () => {
-        if (sidecarActive && activePage > 0) notifyAnnotationsChanged(activePage);
-    });
+    // 护眼模式与批注可见性跟随桌面。
+    for (const id of ['eye-protection-btn', 'toggle-visibility-btn']) {
+        document.getElementById(id)?.addEventListener('click', () => notifyAnnotationsChanged(activePage));
+    }
     window.addEventListener('reader-model-labels-changed', () => {
         if (dock && !dock.hidden) updateTriggersAndDock();
     });

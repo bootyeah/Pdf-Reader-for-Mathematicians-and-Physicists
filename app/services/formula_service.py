@@ -401,6 +401,7 @@ def phone(body, deepseek=None):
             w=body.get('width', 1000),
             h=body.get('height', 1414),
             bg_image=body.get('bgImage'),
+            with_pdf=body.get('withPdf') is True,
             initial_doc=body.get('doc'),
         )
     elif action == 'sidecar_clear':

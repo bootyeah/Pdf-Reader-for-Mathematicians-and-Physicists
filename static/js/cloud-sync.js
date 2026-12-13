@@ -27,6 +27,7 @@
             const QUEUE_STORE = 'pdf_cloud_queue_v1';   // localforage：离线待传队列（可能装着大批注）
             const SYNC_KEY = 'pdf_cloud_sync_v1';       // localStorage：{指纹: {timestamp, key, device}}
             const DISMISS_KEY = 'pdf_cloud_dismiss_v1'; // localStorage：{指纹: 已被忽略的云端时间戳}
+            const LOCAL_ONLY_PREFIX = 'pdf_cloud_local_only_v1:';
             const MAX_QUEUE = 5;                        // 队列上限：只保留最新的几份，防止无限膨胀
             const OK_HIDE_MS = 6000;                    // 「已同步」提示自动淡出的时间
             // 本地服务最长等多久。只用来兜住「服务彻底卡死」这一种情况，
@@ -121,6 +122,40 @@
                 writeLocal(SYNC_KEY, all);
             }
 
+            // 按文档指纹保留在本机。发送前重新读取，其他窗口改了设置也要立即生效。
+            const sessionOnly = new Set();
+            let pendingLocalOnly = false;
+            function isLocalOnly(fingerprint) {
+                if (!fingerprint) return false;
+                try {
+                    return sessionOnly.has(fingerprint) || localStorage.getItem(LOCAL_ONLY_PREFIX + fingerprint) === '1';
+                } catch (_) { return true; }
+            }
+            function canUpload(fingerprint) {
+                return !!fingerprint && !isLocalOnly(fingerprint);
+            }
+            function currentLocalOnly() {
+                return pendingLocalOnly || isLocalOnly(state.fingerprint);
+            }
+            function refreshUploadMode() {
+                if (['ok', 'pending', 'syncing'].includes(info.phase) || (info.phase === 'error' && !retryRestore)) setPhase('idle');
+                else render();
+                if (panelState.loaded && !panelState.files.length && !dom.panel?.classList.contains('hidden')) renderPanelList();
+            }
+            function setLocalOnly(fingerprint, enabled) {
+                const key = LOCAL_ONLY_PREFIX + fingerprint;
+                try {
+                    if (enabled) localStorage.setItem(key, '1');
+                    else localStorage.removeItem(key);
+                    sessionOnly.delete(fingerprint);
+                } catch (_) {
+                    // 配额用尽时，本窗口仍须阻止上传。
+                    if (enabled) sessionOnly.add(fingerprint);
+                }
+                if (enabled) dequeue({ fingerprint }).catch(error => console.warn('清理此文档的待传批注失败:', error));
+                refreshUploadMode();
+            }
+
             // ---------- 离线待传队列 ----------
             async function queueRead() {
                 const list = (await localforage.getItem(QUEUE_STORE)) || [];
@@ -147,16 +182,18 @@
             async function enqueue(payload) {
                 return serialized('queue', QUEUE_STORE, async () => {
                     const list = await queueRead();
+                    if (!canUpload(payload.fingerprint)) return;
                     const rest = list.filter(item => item.fingerprint !== payload.fingerprint);
                     rest.push({ ...payload, queuedAt: new Date().toISOString() });
                     await queueWrite(rest);
                 });
             }
-            async function dequeue(payload) {
+            // 上传成功仅移除已确认的快照。改为仅本地保存时，移除这份文档的所有待传版本。
+            async function dequeue({ fingerprint, annotations }) {
                 return serialized('queue', QUEUE_STORE, async () => {
                     const list = await queueRead();
-                    const rest = list.filter(item => item.fingerprint !== payload.fingerprint ||
-                        JSON.stringify(item.annotations) !== JSON.stringify(payload.annotations));
+                    const rest = list.filter(item => item.fingerprint !== fingerprint ||
+                        (annotations !== undefined && JSON.stringify(item.annotations) !== JSON.stringify(annotations)));
                     if (rest.length !== list.length) await queueWrite(rest);
                 });
             }
@@ -188,7 +225,7 @@
             function applyVisibility() {
                 const configured = info.configured === true;
                 dom.restoreBtn?.classList.toggle('hidden', !configured);
-                dom.syncBtn?.classList.toggle('hidden', !(configured && state.fileName));
+                dom.syncBtn?.classList.toggle('hidden', !configured || !state.fileName || !state.fingerprint || currentLocalOnly());
             }
             function setPhase(phase, text = '', detail = '') {
                 info.phase = phase;
@@ -205,6 +242,7 @@
                 }, OK_HIDE_MS);
             }
             function render() {
+                const localOnly = currentLocalOnly();
                 // 「连不上云端」是个连接状态，跟「正在同步/已排队/有更新」这些同步状态不在一个维度上：
                 // 手上没有更要紧的事（空闲、或刚同步成功）时，就如实显示成红的、点一下能重试。
                 const offline = info.reachable === false && (info.phase === 'idle' || info.phase === 'ok');
@@ -217,15 +255,23 @@
                     // 胶囊太小，完整句子进悬浮提示；空闲时补一句「上次同步」，好让你随时确认同步过没有
                     const last = syncRecord(state.fingerprint);
                     const lines = [];
+                    if (localOnly) lines.push('当前文档仅保存到本地，不上传批注');
+                    if (sessionOnly.has(state.fingerprint)) lines.push('本机存储不可用，设置仅在本窗口生效');
                     if (shownText) lines.push(shownText);
                     else if (phase === 'idle' && last) lines.push(`上次同步 ${clockText(last.timestamp)}`);
                     if (info.detail) lines.push(info.detail);
                     lines.push(offline
                         ? '云端配置还在，只是这会儿连不上：打开代理后点这里重试'
                         : '点击查看云端批注库（可合并或覆盖到当前文档）');
+                    if (state.fileName && (state.fingerprint || state.annotationsLoading)) {
+                        lines.push(localOnly ? '右键恢复当前文档的云端同步' : '右键关闭当前文档的云端同步');
+                    }
                     dom.restoreBtn.title = lines.filter(Boolean).join('\n');
+                    dom.restoreBtn.setAttribute('aria-label', '云端批注库' + (localOnly ? '，当前文档仅本地保存' : ''));
                 }
-                if (dom.chipIcon) dom.chipIcon.className = `ph ${icon} text-sm shrink-0${motion ? ' ' + motion : ''}`;
+                if (dom.chipIcon) dom.chipIcon.className = localOnly
+                    ? 'ph ph-sun text-amber-600 text-sm shrink-0'
+                    : `ph ${icon} text-sm shrink-0${motion ? ' ' + motion : ''}`;
                 if (dom.chipDot) {
                     const dot = DOTS[phase];
                     dom.chipDot.className = `absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full ${dot || 'hidden'}`;
@@ -361,8 +407,8 @@
 
             // 上传一次（永远用「此刻」的批注快照；失败就排队，等下次保存/打开时补传）
             async function uploadOnce(payload, loadToken) {
-                if (!payload) return;
-                const isCurrent = () => state.loadToken === loadToken;
+                if (!payload || !canUpload(payload.fingerprint)) return;
+                const isCurrent = () => state.loadToken === loadToken && canUpload(payload.fingerprint);
                 // 已经探明连不上（代理没开）：别让这次保存干等一轮云端超时，直接入队，
                 // 等代理回来时 probeReachability 会自动补传。批注本身早就存进本地了。
                 if (info.reachable === false) {
@@ -407,7 +453,7 @@
             }
             // 串行闸门：保存时连点两次 / 顺手改一笔，都不会把两次上传交错在一起
             async function upload(opts = {}) {
-                if (!state.fileName || state.annotationsLoading) return;
+                if (!state.fileName || state.annotationsLoading || !canUpload(state.fingerprint)) return;
                 if (!opts?.confirmed && remoteHint !== null && info.phase === 'remote') {
                     if (!window.confirm('云端版本较新，继续上传将覆盖云端批注，是否继续？')) return;
                 }
@@ -416,7 +462,7 @@
                 try {
                     return await serialized('transfer', QUEUE_STORE + '-transfer', () => uploadOnce(payload, loadToken));
                 } catch (error) {
-                    if (state.loadToken === loadToken) setPhase('error', '云端排队失败', String(error.message || error));
+                    if (state.loadToken === loadToken && canUpload(payload.fingerprint)) setPhase('error', '云端排队失败', String(error.message || error));
                 }
             }
 
@@ -434,6 +480,8 @@
                 if (!list.length) return false;
                 let flushed = 0;
                 for (const item of list) {
+                    // 其他文档上传期间用户也可能右键关闭同步，不能只在读取队列时过滤。
+                    if (!canUpload(item.fingerprint)) continue;
                     try {
                         const data = await api('/api/cloud-anno', {
                             method: 'POST',
@@ -451,7 +499,7 @@
                         flushed += 1;
                     } catch (_) { /* 失败项与补传期间新入队的项均原样保留。 */ }
                 }
-                if ((await queueRead()).length) return false;
+                if (!flushed || (await queueRead()).length) return false;
                 queueOverflow = 0;
                 if (state.loadToken !== loadToken) return true;
                 // 队列清空了就把「待同步 / 连不上 / 同步中」收掉，换成「已补传 N 份」。
@@ -500,6 +548,11 @@
             // 文档打开、批注恢复完后的统一入口（由 document.js 在尾流结束时调用）
             async function afterAnnotationsReady(loadToken) {
                 const isStale = () => state.loadToken !== loadToken;
+                if (isStale()) return;
+                if (pendingLocalOnly && state.fingerprint) {
+                    pendingLocalOnly = false;
+                    setLocalOnly(state.fingerprint, true);
+                } else render();
                 if (!(await ensureConfigured()) || isStale()) return;
                 // 面板万一正开着（刚打开文档的那一瞬间），把清单重建一次：行内「合并 / 覆盖」
                 // 能不能点，是建行时按「当时有没有文档」定下来的
@@ -512,6 +565,7 @@
             // 换文档时调用：上一份文档的「云端有更新」提示与状态一律清空
             //（配置与否的探测结果可以留着，省掉每换一份文档就多打一次接口）
             function resetForDocument() {
+                pendingLocalOnly = false;
                 remoteHint = null;
                 retryRestore = null;
                 clearTimeout(hideTimer);
@@ -643,7 +697,9 @@
                 panelState.rows.clear();
                 dom.panelList.replaceChildren();
                 if (!panelState.files.length) {
-                    dom.panelList.appendChild(panelMessage('云端还没有批注文件；按一次「保存」就会自动建立。'));
+                    dom.panelList.appendChild(panelMessage(currentLocalOnly()
+                        ? '云端还没有批注文件。当前文档仅保存到本地。'
+                        : '云端还没有批注文件；按一次「保存」就会自动建立。'));
                     return;
                 }
                 if (!filtered.length) {
@@ -789,6 +845,7 @@
             async function primaryAction() {
                 // 连不上云端：这一下「重试」要重试的是「连上云端」，不是重新上传一次注定失败的请求
                 if (info.reachable === false) {
+                    if (!canUpload(state.fingerprint)) return probeReachability(true);
                     setPhase('syncing', '正在重试连接云端…');
                     if (!(await probeReachability(true))) return;   // 还是不通：markReachable 已把原因写回胶囊
                     const ok = await flushQueue();
@@ -836,12 +893,30 @@
                 e.stopPropagation();
                 if (dom.panel?.classList.contains('hidden')) openPanel(); else closePanel();
             });
+            dom.restoreBtn?.addEventListener('contextmenu', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!state.fileName) return;
+                // 首屏可能早于批注指纹就绪，先记下用户的选择，切换文档时清空。
+                if (!state.fingerprint) {
+                    if (state.annotationsLoading) pendingLocalOnly = !pendingLocalOnly;
+                    render();
+                    return;
+                }
+                const enabled = !currentLocalOnly();
+                pendingLocalOnly = false;
+                setLocalOnly(state.fingerprint, enabled);
+            });
+            window.addEventListener('storage', e => {
+                if (state.fingerprint && (e.key === null || e.key === LOCAL_ONLY_PREFIX + state.fingerprint)) refreshUploadMode();
+            });
             dom.syncBtn?.addEventListener('click', async (e) => {
                 e.stopPropagation();
                 // 先问配置再改状态：未启用时点它不该留下一个永远脉冲的「正在同步」
                 if (!(await ensureConfigured())) return;
                 // 没开文档时 upload() 会直接返回，状态就会永远停在「正在同步」——这里先拦下来
                 if (!state.fileName) { setPhase('idle', '', '先打开一本书，才有批注可以同步到云端'); return; }
+                if (state.annotationsLoading || !canUpload(state.fingerprint)) return;
                 let confirmed = false;
                 if (remoteHint !== null && info.phase === 'remote') {
                     if (!window.confirm('云端版本较新，继续上传将覆盖云端批注，是否继续？')) return;

@@ -104,6 +104,7 @@ function pass(label) { checks.push(label); console.log('  [PASS] ' + label); }
     const backend = await startBackend();
     const origin = backend.origin;
     const pdfA = await fixture('text', 3);
+    const pdfB = await fixture('text', 3, 'B');
     const browser = await chromium.launch({
         executablePath: process.env.READER_TEST_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
         headless: true,
@@ -124,14 +125,14 @@ function pass(label) { checks.push(label); console.log('  [PASS] ' + label); }
             phase: state.cloudSync?.phase || 'none',
         };
     });
-    const openDoc = (name, useSaved = false) => page.evaluate(async ({ b64, fileName, useSaved }) => {
+    const openDoc = (name, useSaved = false, bytes = pdfA) => page.evaluate(async ({ b64, fileName, useSaved }) => {
         // useSaved = 用「上一次真正写盘的那份 PDF」重新打开，模拟关掉再开这本书
         const bytes = (useSaved && window.__lastSaved)
             ? new Uint8Array(window.__lastSaved)
             : Uint8Array.from(atob(b64), c => c.charCodeAt(0));
         const file = new File([bytes], fileName, { type: 'application/pdf' });
         // 句柄桩：不弹另存为对话框，同时把真正写出去的字节留下来做断言
-        state.fileHandle = {
+        const handle = {
             queryPermission: async () => 'granted',
             createWritable: async () => ({
                 truncate: async () => {},
@@ -142,9 +143,9 @@ function pass(label) { checks.push(label); console.log('  [PASS] ' + label); }
                 close: async () => {},
             }),
         };
-        await loadPDFFromFile(file);
+        await loadPDFFromFile(file, { handle });
         await state.annotationsReady;
-    }, { b64: pdfA.toString('base64'), fileName: name, useSaved });
+    }, { b64: bytes.toString('base64'), fileName: name, useSaved });
 
     try {
         await page.goto(origin + '/LOCALPdfReader.html');
@@ -358,7 +359,67 @@ function pass(label) { checks.push(label); console.log('  [PASS] ' + label); }
         pass('代理开好后点一下胶囊即恢复（自动补传排队的批注），不必刷新页面重开 PDF');
         await page.click('#cloud-panel-close');
 
-        // ---------- 10. 关掉云端 = 完全隐形（零回归保证）----------
+        // ---------- 10. 仅本地保存是按指纹记住的，且不能留下待传快照 ----------
+        const chip = page.locator('#cloud-restore-btn');
+        const localName = '仅本地.pdf';
+        await openDoc(localName, false, pdfB);
+        const localFp = await page.evaluate(() => state.fingerprint);
+        assert.notEqual(localFp, first.fingerprint);
+        await page.route('**/api/cloud-anno', route => route.fulfill({ json: { ok: false, error: '模拟断网' } }));
+        await page.evaluate(() => CloudSync.upload());
+        assert.equal(await page.evaluate(() => CloudSync.pendingCount()), 1);
+        await chip.click({ button: 'right' });
+        await waitFor('移除本书待传记录', async () => (await page.evaluate(() => CloudSync.pendingCount())) === 0);
+        await page.unroute('**/api/cloud-anno');
+        const sun = await bar();
+        assert.ok(sun.tone.includes('ph-sun') && sun.text.includes('仅保存到本地') && sun.text.includes('右键恢复'), JSON.stringify(sun));
+        assert.equal(sun.count, '1');
+        assert.ok(await page.locator('#cloud-sync-btn').evaluate(btn => btn.classList.contains('hidden')));
+        if (process.env.READER_TEST_ARTIFACTS === '1') {
+            await page.screenshot({ clip: { x: 0, y: 74, width: 256, height: 198 }, path: path.join(__dirname, 'results', 'cloud-local-only.png') });
+        }
+        await chip.click();
+        await page.waitForSelector('#cloud-panel:not(.hidden) [data-cloud-key]');
+        await page.click('#cloud-panel-close');
+        let attempted = 0;
+        page.on('request', req => {
+            if (req.method() === 'POST' && req.url().endsWith('/api/cloud-anno')) attempted++;
+        });
+        await page.evaluate(async () => {
+            state.annotations[1][0].text = '保存在本机的批注';
+            updateSaveStatus(true);
+            await performSave();
+            await CloudSync.upload();
+            await CloudSync.flushQueue();
+        });
+        assert.equal(await page.evaluate(() => state.unsavedChanges), false);
+        assert.equal(await page.evaluate(() => CloudSync.pendingCount()), 0);
+        const savedLocal = Buffer.from(await page.evaluate(() => Array.from(new Uint8Array(window.__lastSaved))));
+        const { PDFDocument, PDFName } = require('../static/lib/pdf-lib.min.js');
+        const savedDoc = await PDFDocument.load(savedLocal);
+        const savedNotes = savedDoc.getInfoDict().get(PDFName.of('ReaderProAnnos')).asBytes();
+        assert.equal(JSON.parse(new TextDecoder().decode(savedNotes))[1][0].text, '保存在本机的批注');
+        assert.equal(attempted, 0);
+        pass('右键切太阳清除待传记录，左键仍能打开云库，本地 PDF 写入批注且无上传请求');
+
+        await page.reload();
+        await openDoc(localName, false, savedLocal);
+        assert.equal(await page.evaluate(() => state.fingerprint), localFp);
+        assert.ok((await bar()).tone.includes('ph-sun'), '重开写入批注的 PDF 后仍为太阳');
+        await page.evaluate(async () => { await performSave(); await CloudSync.flushQueue(); });
+        assert.equal(attempted, 0);
+        await openDoc(localName, false, pdfA);
+        assert.ok((await bar()).tone.includes('ph-cloud'), '同名的不同 PDF 仍显示云朵');
+        await openDoc(localName, false, savedLocal);
+        await chip.click({ button: 'right' });
+        assert.ok((await bar()).tone.includes('ph-cloud'));
+        assert.equal(attempted, 0, '恢复开关本身不会触发上传');
+        await page.evaluate(() => performSave());
+        await waitFor('恢复后下一次保存才上传', () => github.files.has('annotations/仅本地_annotations.json'));
+        assert.equal(attempted, 1);
+        pass('刷新和重开保留按文档设置，同名文档互不影响，再次右键恢复后可正常同步');
+
+        // ---------- 11. 关掉云端 = 完全隐形（零回归保证）----------
         const writesBefore = github.requests.filter(r => r.method === 'PUT' || r.method === 'POST').length;
         fs.writeFileSync(configPath, JSON.stringify({
             enabled: false, provider: 'github', owner: 'owner', repo: 'repo', token: TOKEN,

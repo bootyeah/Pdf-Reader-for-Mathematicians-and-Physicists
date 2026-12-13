@@ -159,6 +159,7 @@ async function analyzeCanvasColors(page, selector) {
         const desktop = await desktopCtx.newPage();
         desktop.on('pageerror', e => errors.push('desktop: ' + e.message));
 
+        await desktop.route('**/api/cloud-anno**', route => route.fulfill({ json: { configured: false } }));
         await desktop.goto(`${py.origin}/index.html`);
         await desktop.locator('#file-input').setInputFiles({
             name: 'region-test.pdf',
@@ -222,6 +223,8 @@ async function analyzeCanvasColors(page, selector) {
         // 1. 核验识别按钮仅保留图标，彻底移除“转 LaTeX”文字
         // ---------------------------------------------------------------------
         const recogBtn = desktop.locator('#sidecar-hw-recognize');
+        const showTools = () => desktop.locator('#sidecar-hw-pair').hover();
+        await showTools();
         assert.equal((await recogBtn.textContent()).trim(), '', '识别按钮必须仅保留图标，无“转 LaTeX”文字');
         assert.equal(await recogBtn.locator('i.ph-sparkle').count(), 1, '识别按钮保留星光图标');
         const btnBox = await recogBtn.boundingBox();
@@ -323,6 +326,7 @@ async function analyzeCanvasColors(page, selector) {
         await desktop.waitForFunction(() => SidecarHandwriting.getPageDoc(1)?.strokes?.length === 3);
 
         // 电脑右键再次进入框选模式 -> 手机端自动切到自由圈选模式
+        await showTools();
         await recogBtn.click({ button: 'right' });
         await phone.waitForFunction(() => window.__airtex.regionRecogMode === true && window.__airtex.regionShape === 'lasso');
 
@@ -389,6 +393,7 @@ async function analyzeCanvasColors(page, selector) {
         // 5. 左键普通点击识别按钮：兼容整页识别，置入后清空剩余笔迹
         // ---------------------------------------------------------------------
         glm.setReply('整页剩余内容 $O+P=3$');
+        await showTools();
         await recogBtn.click();
         await desktop.locator('#sidecar-hw-result').waitFor({ state: 'visible' });
         assert.equal(await desktop.locator('#sidecar-hw-result-meta').isVisible(), false, '整页识别不显示局部框选标签');

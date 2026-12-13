@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { fixture, deps } = require('./reader-performance.cjs');
+const { fixture, deps, resultsDir } = require('./reader-performance.cjs');
 const { chromium } = require(path.join(deps, 'playwright'));
 
 function startMockGlmServer() {
@@ -181,6 +181,7 @@ finally:
     }
 
     try {
+        await desktop.route('**/api/cloud-anno**', route => route.fulfill({ json: { configured: false } }));
         await desktop.goto(`${py.origin}/index.html`);
         await desktop.locator('#file-input').setInputFiles({
             name: 'book.pdf',
@@ -270,7 +271,15 @@ finally:
 
         const triggerP1 = desktop.locator('#page-wrapper-1 .sidecar-hw-trigger');
         await triggerP1.waitFor({ state: 'visible' });
-        assert.equal(await triggerP1.locator('.sidecar-hw-trigger-label').textContent(), '手机手写', '已连接状态下草稿纸按钮直接显示手机手写');
+        assert.equal(await triggerP1.locator('.sidecar-hw-trigger-label').textContent(), '手机手写');
+        const draft = await desktop.locator('#sidecar-bg-1').boundingBox();
+        const compact = await triggerP1.boundingBox();
+        assert.ok(compact.x >= draft.x && compact.x - draft.x < 20 && compact.width <= 28, '入口收成左上角小图标');
+        if (process.env.READER_TEST_ARTIFACTS === '1') await desktop.screenshot({ path: path.join(resultsDir, 'sidecar-compact.png') });
+        await triggerP1.hover();
+        await desktop.waitForFunction(() => document.querySelector('#page-wrapper-1 .sidecar-hw-trigger').offsetWidth > 60);
+        await desktop.mouse.move(0, 0);
+        await desktop.waitForFunction(() => document.querySelector('#page-wrapper-1 .sidecar-hw-trigger').offsetWidth <= 28);
         await triggerP1.click();
 
         assert.equal(startCalls.length, 1, '开启无界草稿本手写仍复用同一手机连接');
@@ -279,14 +288,18 @@ finally:
         assert.equal(await desktop.locator('#sidecar-hw-pairing').isVisible(), false, '已连手机在草稿本中无需弹出二维码');
 
         // 验证手机端真实绘制了映射过来的草稿纸界面（包含蓝色已有批注像素）
-        const phoneHasMappedBlueAnno = await phone.locator('#board').evaluate(canvas => {
+        const bluePixels = () => phone.locator('#board').evaluate(canvas => {
             const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+            const counts = [0, 0];
             for (let i = 0; i < d.length; i += 4) {
-                if (d[i + 2] > d[i] + 45 && d[i + 2] > d[i + 1] + 25) return true;
+                if (d[i + 2] > d[i] + 45 && d[i + 2] > d[i + 1] + 25) {
+                    const x = (i / 4) % canvas.width;
+                    counts[x < canvas.width / 2 ? 0 : 1]++;
+                }
             }
-            return false;
+            return counts;
         });
-        assert.equal(phoneHasMappedBlueAnno, true, '第 1 页草稿纸上的已有公式批注真实界面已映射到手机画布');
+        assert.ok((await bluePixels())[0] > 0, '第 1 页草稿纸上的已有公式批注真实界面已映射到手机画布');
 
         // 手机端双指捏合放大并平移后，在草稿纸下半区书写绿色笔迹
         const viewBefore = await phone.evaluate(() => window.__airtex.view);
@@ -310,6 +323,96 @@ finally:
         assert.equal(await desktop.evaluate(() => state.annotations[1].length), annoCountBefore, '草稿本实时手写绝不写入 state.annotations');
         console.log('PASS 2a: 无界草稿纸真实界面映射至手机、缩放挪动书写实时回显且不写入 PDF 批注');
 
+        // 并排模式沿用同一页及草稿坐标。左边为测试 PDF 的蓝色矩形，右边为蓝色批注。
+        const pdfToggle = desktop.locator('#sidecar-hw-pdf');
+        const pairButton = desktop.locator('#sidecar-hw-pair');
+        const bar = desktop.locator('.sidecar-hw-bar');
+        const showTools = async () => {
+            await pairButton.hover();
+            await bar.evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)));
+        };
+        await desktop.mouse.move(0, 0);
+        await pdfToggle.waitFor({ state: 'hidden' });
+        assert.ok((await bar.boundingBox()).width <= 28, '已连接时移开鼠标只留手机图标');
+        assert.ok(await pairButton.locator('.ph-device-mobile').isVisible());
+        await bar.evaluate(el => {
+            el.addEventListener('transitionrun', e => {
+                if (e.target === el && e.propertyName === 'max-width') el.dataset.animating = 'true';
+            });
+        });
+        await showTools();
+        await pdfToggle.waitFor({ state: 'visible' });
+        assert.equal(await bar.getAttribute('data-animating'), 'true', '连接后的工具栏应通过宽度动画展开');
+        assert.equal(await bar.evaluate(el => getComputedStyle(el).transitionDuration.split(',')[0]),
+            await triggerP1.evaluate(el => getComputedStyle(el).transitionDuration.split(',')[0]));
+        assert.ok(await pdfToggle.evaluate(el => Number(getComputedStyle(el).fontWeight) >= 700));
+        await pairButton.click();
+        await desktop.mouse.move(0, 0);
+        assert.ok(await desktop.locator('#sidecar-hw-pairing').isVisible() && await pdfToggle.isVisible(), '配对面板打开时保持展开');
+        await pairButton.click();
+        assert.equal(await pdfToggle.getAttribute('aria-pressed'), 'false');
+        const draftView = await phone.evaluate(() => __airtex.view);
+        const originalInk = await desktop.evaluate(() => SidecarHandwriting.getPageDoc(1).strokes[0].p);
+        const waitForMode = (page, enabled) => phone.waitForFunction(([page, enabled]) =>
+            __airtex.sidecarPage === page && __airtex.sidecarWithPdf === enabled && __airtex.sidecarBgLoaded, [page, enabled]);
+        await pdfToggle.click();
+        await waitForMode(1, true);
+        const pdfBox = await pdfToggle.boundingBox();
+        await desktop.mouse.move(0, 0);
+        await pdfToggle.waitFor({ state: 'hidden' });
+        assert.ok(await desktop.evaluate(({x, y, width, height}) =>
+            !!document.elementFromPoint(x + width / 2, y + height / 2)?.closest('.sidecar-bg'), pdfBox),
+            '点过 PDF 后移开鼠标，原按钮位置应交还草稿纸');
+        if (process.env.READER_TEST_ARTIFACTS === '1') await desktop.screenshot({ path: path.join(resultsDir, 'sidecar-connected-compact.png') });
+        await showTools();
+        const blues = await bluePixels();
+        assert.ok(blues[0] > 500 && blues[1] > 5, `手机同时显示左页 PDF 和右页批注 ${blues}`);
+        if (process.env.READER_TEST_ARTIFACTS === '1') {
+            await desktop.screenshot({ path: path.join(resultsDir, 'sidecar-pdf-desktop.png') });
+            await phone.screenshot({ path: path.join(resultsDir, 'sidecar-pdf-phone.png') });
+        }
+        await desktop.locator('#toggle-visibility-btn').click();
+        await phone.waitForFunction(() => {
+            const c = document.getElementById('board');
+            const d = c.getContext('2d').getImageData(c.width / 2, 0, c.width / 2, c.height).data;
+            for (let i = 0; i < d.length; i += 4) {
+                if (d[i + 2] > d[i] + 45 && d[i + 2] > d[i + 1] + 25) return false;
+            }
+            return true;
+        });
+        assert.ok((await bluePixels())[0] > 500, '隐藏批注保留 PDF 正文');
+        await desktop.locator('#toggle-visibility-btn').click();
+        await touchStroke([[.16, .5], [.36, .5]], '#dc2626');
+        await touchStroke([[.64, .5], [.84, .5]], '#ea580c');
+        await desktop.waitForFunction(() => SidecarHandwriting.getPageDoc(1)?.strokes.length === 3);
+        const ink = await desktop.evaluate(() => SidecarHandwriting.getPageDoc(1).strokes.map(s => s.p));
+        assert.deepEqual(ink[0], originalInk);
+        assert.ok(ink[1][0][0] < 0 && ink[2][0][0] > 0, '两侧手写均以草稿左边缘为原点');
+        await desktop.waitForFunction(() => {
+            const c = document.querySelector('#page-wrapper-1 .sidecar-ink-canvas');
+            const ctx = c.getContext('2d');
+            const red = x => ctx.getImageData(c.width * x, c.height / 2, 1, 1).data[0] > 180;
+            return red(.25) && red(.75);
+        });
+        assert.equal(await desktop.evaluate(() => state.unsavedChanges), false);
+        const portraitScale = await phone.evaluate(() => __airtex.view.scale);
+        await phone.setViewportSize({ width: 844, height: 390 });
+        await phone.waitForFunction(s => __airtex.view.scale > s, portraitScale);
+        if (process.env.READER_TEST_ARTIFACTS === '1') await phone.screenshot({ path: path.join(resultsDir, 'sidecar-pdf-fullscreen.png') });
+        await phone.locator('#fullscreenUndoBtn').tap();
+        await phone.locator('#fullscreenUndoBtn').tap();
+        await desktop.waitForFunction(() => SidecarHandwriting.getPageDoc(1)?.strokes.length === 1);
+        await phone.setViewportSize({ width: 390, height: 844 });
+        await phone.waitForFunction(s => __airtex.view.scale === s, portraitScale);
+        await showTools();
+        await pdfToggle.click();
+        await waitForMode(1, false);
+        assert.deepEqual(await phone.evaluate(() => __airtex.view), draftView, '返回原有草稿缩放和平移位置');
+        assert.deepEqual(await desktop.evaluate(() => SidecarHandwriting.getPageDoc(1).strokes[0].p), originalInk);
+        await pdfToggle.click();
+        await waitForMode(1, true);
+        console.log('PASS: 左上角入口悬停展开，PDF 和草稿并排同步，双侧笔迹回显、撤销和坐标不变');
+
         // =====================================================================
         // 3. 跨页切换测试：桌面点击切页 / 滚动自动跟随与锁定 / 手机端翻页按钮
         // =====================================================================
@@ -318,7 +421,12 @@ finally:
         assert.equal(await triggerP2.locator('.sidecar-hw-trigger-label').textContent(), '切到本页');
         await triggerP2.click();
 
-        await phone.waitForFunction(() => window.__airtex.sidecarPage === 2);
+        await waitForMode(2, true);
+        assert.ok((await bluePixels())[0] > 500, '翻页时带上 PDF 正文');
+        await showTools();
+        await pdfToggle.click();
+        await waitForMode(2, false);
+        assert.deepEqual(await bluePixels(), [0, 0], '关闭同步后仅剩本页空白草稿');
         assert.equal(await phone.locator('#pageNumber').textContent(), 'P2 / 3');
         assert.equal(await phone.evaluate(() => window.__airtex.strokes), 0, '切换到第 2 页后手机显示第 2 页空白草稿纸');
 
@@ -333,11 +441,13 @@ finally:
         assert.equal(await phone.locator('#pageNumber').textContent(), 'P3 / 3');
 
         // 点击锁定按钮（固定在 P3），再滚回第 1 页时手机保持在 P3 不跳页
+        await showTools();
         await desktop.locator('#sidecar-hw-follow').click();
         assert.equal(await desktop.locator('#sidecar-hw-follow').getAttribute('aria-pressed'), 'false');
         await desktop.evaluate(() => scrollPdfPageIntoView(1, 'start'));
         await desktop.waitForTimeout(380);
         assert.equal(await phone.evaluate(() => window.__airtex.sidecarPage), 3, '锁定本页后滚动查阅前文不会打断当前草稿页');
+        await showTools();
         await desktop.locator('#sidecar-hw-follow').click(); // 恢复跟随
 
         // 从手机端点击「上一页 ‹」切回第 2 页：桌面与手机同步切回 P2 且恢复第 2 页笔迹
@@ -350,8 +460,11 @@ finally:
         // 4. 手写转 LaTeX 段落（复用 GLM 公式密钥）与置入本页草稿纸
         // =====================================================================
         const glmCountBefore = glm.requests.length;
+        await showTools();
         await desktop.locator('#sidecar-hw-recognize').click();
         await desktop.locator('#sidecar-hw-result').waitFor({ state: 'visible' });
+        await desktop.mouse.move(0, 0);
+        assert.ok(await pdfToggle.isVisible(), '识别结果打开时保持展开');
         assert.equal(glm.requests.length, glmCountBefore + 1);
         assert.equal(glm.requests.at(-1).auth, 'Bearer glm-test-formula-key', '沿用 GLM 公式识别 API Key');
         assert.equal(glm.requests.at(-1).model, 'glm-4.6v-flash');
@@ -480,6 +593,7 @@ finally:
             await phone.waitForTimeout(30);
         }
         // 最后 4 笔用红色极速连写，不等 80ms 防抖完就立刻点 PC 端的 × 关闭草稿纸连接
+        await showTools();
         for (let i = 0; i < 4; i++) {
             const y1 = 0.65 + i * 0.04;
             await quickStroke(0.25, y1, 0.72, y1 + 0.01, i === 0 ? '#dc2626' : null);

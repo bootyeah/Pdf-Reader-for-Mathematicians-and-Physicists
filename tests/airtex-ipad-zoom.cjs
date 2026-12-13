@@ -23,6 +23,8 @@ const { chromium } = require(path.join(deps, 'playwright'));
             page.on('pageerror', err => errors.push(err.message));
             await page.addInitScript(() => {
                 window.WebSocket = class {};
+                // Exercise zoom first without the guard, then explicitly enable it in step 4.
+                localStorage.setItem('airtex_palm_guard', 'off');
                 Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
                 Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 5 });
             });
@@ -66,6 +68,7 @@ const { chromium } = require(path.join(deps, 'playwright'));
             await dispatchTouches('touchEnd', []);
             await settled();
             assert.equal(remoteDoc.strokes.length, 1, 'stroke committed');
+            assert.equal(await page.locator('#fullscreenUndoBtn').isVisible(), orient === 'landscape');
             const initialInk = structuredClone(remoteDoc);
 
             const c0 = await camera();

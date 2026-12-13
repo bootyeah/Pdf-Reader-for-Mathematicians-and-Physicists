@@ -650,6 +650,7 @@ class FormulaTest(unittest.TestCase):
 
             _, phone_st = self.request(origin + '/api/state?t=' + token)
             self.assertEqual(phone_st['sidecarBg'], bg1)
+            self.assertFalse(phone_st['sidecarWithPdf'])
             _, phone_st_cached = self.request(origin + '/api/state?t=' + token + '&bgRev=' + str(phone_st['sidecarBgRev']))
             self.assertNotIn('sidecarBg', phone_st_cached, 'Phone omits unchanged background bitmap')
 
@@ -657,6 +658,17 @@ class FormulaTest(unittest.TestCase):
             self.request(origin + '/api/update?t=' + token, {'doc': stroke_p1, 'pageId': 'sidecar:1', 'client': 'phone-1', 'updateId': 1})
             _, st_p1 = self.post('phone', {'action': 'state', 'session': sid})
             self.assertEqual(st_p1['sidecarDocPage'], 1)
+
+            # Switching the background keeps the draft's coordinate system and ink revision.
+            _, paired = self.post('phone', {
+                'action': 'sidecar_sync', 'session': sid, 'active': True, 'page': 1, 'totalPages': 5,
+                'width': 1000, 'height': 1400, 'bgImage': bg2, 'withPdf': True,
+            })
+            self.assertEqual(paired['doc'], st_p1['doc'])
+            self.assertEqual(paired['rev'], st_p1['rev'])
+            _, phone_pdf = self.request(origin + '/api/state?t=' + token + '&bgRev=' + str(phone_st['sidecarBgRev']))
+            self.assertTrue(phone_pdf['sidecarWithPdf'])
+            self.assertEqual(phone_pdf['sidecarBg'], bg2)
 
             # Switch to page 2, then send a late stroke for page 1: page 2 must stay clean while page 1 retains the late stroke
             self.post('phone', {
@@ -667,6 +679,7 @@ class FormulaTest(unittest.TestCase):
             self.request(origin + '/api/update?t=' + token, {'doc': late_p1, 'pageId': 'sidecar:1', 'client': 'phone-1', 'updateId': 2})
             _, st_p2 = self.post('phone', {'action': 'state', 'session': sid, 'sidecarDocSeq': 0})
             self.assertEqual(st_p2['sidecarPage'], 2)
+            self.assertFalse(st_p2['sidecarWithPdf'])
             self.assertEqual(st_p2['sidecarDocPage'], 1)
             self.assertEqual(len(st_p2['doc']['strokes']), 0, 'Active page 2 is not overwritten by late page 1 stroke')
             self.assertEqual(len(st_p2['sidecarDocs']['1']['strokes']), 2, 'Late page 1 stroke is preserved in sidecarDocs')

@@ -44,6 +44,8 @@
     background:#fff;touch-action:none}
   #board{position:absolute;inset:0;width:100%;height:100%;display:block;
     touch-action:none;cursor:crosshair}
+  #eraserRing{position:absolute;left:0;top:0;z-index:1;pointer-events:none;
+    border:1px solid #999;border-radius:50%}
   #canvasView{position:absolute;left:10px;bottom:10px;z-index:7;display:flex;align-items:center;gap:8px;
     color:#64748b;font-size:12px;font-variant-numeric:tabular-nums}
   #resetViewBtn{flex:none;min-height:40px;padding:8px 10px;font-size:12px;
@@ -81,8 +83,6 @@
   }
   @media (max-width:380px){
     .tools{gap:4px}.tools button.ghost{min-width:44px;padding:10px 6px;font-size:13px}
-    #app.writing-fullscreen header{gap:4px}
-    #app.writing-fullscreen #viewBtn{width:62px;min-height:44px;padding:4px;font-size:12px}
   }
   #hint{position:absolute;inset:0;display:flex;align-items:center;
     justify-content:center;color:#bcc2cc;font-size:15px;pointer-events:none;
@@ -166,7 +166,7 @@
     #err{position:absolute;left:var(--safe-l);right:var(--safe-r);
       bottom:calc(64px + var(--safe-b));z-index:7;max-height:55%;overflow:auto}
   }
-  /* 全屏保留防误触、橡皮和清空入口，其余工具由「显示工具」展开。 */
+  /* 全屏工具栏由连接指示灯展开或收起。 */
   .fullscreen-tool{display:none;flex:none;width:44px;min-height:44px;padding:10px}
   .fullscreen-tool svg,#palmGuardBtn svg{width:22px;height:22px;fill:none;
     stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -198,9 +198,17 @@
     position:absolute;left:var(--safe-l);right:var(--safe-r);
     bottom:calc(8px + var(--safe-b));z-index:7;max-height:55%;overflow:auto}
 
-  /* 全屏模式下的快速识别与撤销按钮排版 */
-  #fullscreenUndoBtn svg{width:22px;height:22px}
-  #app.writing-fullscreen #fullscreenUndoBtn{display:none}
+  /* 窄屏下给左上角的框选按钮留出空间。 */
+  @media (max-width:400px){
+    #app.writing-fullscreen header{gap:4px}
+    #app.writing-fullscreen #viewBtn{width:62px;min-height:44px;padding:4px;font-size:12px}
+  }
+  @media (max-width:359px){
+    #app.writing-fullscreen header{gap:1px;right:calc(2px + var(--safe-r))}
+    #app.writing-fullscreen #fullscreenSelectBtn{left:calc(2px + var(--safe-l))}
+    #app.writing-fullscreen #viewBtn{width:44px;height:44px;line-height:1.25}
+  }
+
   #fullscreenRecognizeBtn,
   #app.writing-fullscreen #fullscreenRecognizeBtn{
     display:none;
@@ -275,8 +283,7 @@
     #recognizeBtn{max-width:280px;width:100%;font-size:16px;min-height:50px;border-radius:14px}
     #fallbackBox{max-width:640px;margin:0 auto;width:100%}
 
-    /* 平板全屏下开放撤销与识别按钮 */
-    #app.writing-fullscreen #fullscreenUndoBtn{display:block;background:rgba(26,29,36,.88)}
+    /* 平板全屏下开放识别按钮 */
     #app.writing-fullscreen #fullscreenRecognizeBtn{display:inline-flex}
 
     #app.writing-fullscreen header{
@@ -413,6 +420,7 @@
 
   <div id="stage">
     <canvas id="board" aria-label="手写公式画板"></canvas>
+    <div id="eraserRing" hidden aria-hidden="true"></div>
     <button id="fullscreenSelectBtn" class="fullscreen-tool" type="button" aria-label="框选并移动笔迹" title="框选并移动笔迹" aria-pressed="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-dasharray="3 3" d="M4 4h16v16H4Z"/><path d="m10 10 9 3-4 2-2 4Z"/></svg>
     </button>
@@ -624,16 +632,24 @@
   var notebookKey = TOKEN || "default", pendingRecognition = "";
   var serverScene = "board", activePurpose = window.AIRTEX_PARAGRAPH ? "whiteboard" : "formula";
   var sidecarPage = 0, sidecarTotal = 0, sidecarBgRev = -1, sidecarBgImg = null;
-  var sidecarViews = Object.create(null), savedBoardState = null;
+  var sidecarWithPdf = false, sidecarViews = Object.create(null), savedBoardState = null;
 
   function isSidecar() { return serverScene === "sidecar" && sidecarPage > 0; }
   function isParagraphMode() { return activePurpose === "whiteboard" || (isSidecar() && activePurpose !== "formula"); }
+  // 草稿始终从 x=0 开始。并排时 PDF 占 [-doc.w, 0]，只改变视野，不重写笔迹。
+  function boardWidth() { return isSidecar() && sidecarWithPdf ? 2 * doc.w : doc.w; }
+  function sidecarViewKey() { return sidecarPage + (sidecarWithPdf ? ":pdf" : ""); }
+  function restoreSidecarView() {
+    view = sidecarViews[sidecarViewKey()] || { x: 0, y: 0, scale: 0 };
+    if (!view.scale) fitSidecarView();
+  }
   function fitSidecarView() {
+    view.fitPair = sidecarWithPdf;
     if (!cssW || !cssH || !doc.w || !doc.h) return;
     var pad = Math.min(20, Math.min(cssW, cssH) * 0.04);
-    view.scale = Math.min((cssW - pad * 2) / doc.w, (cssH - pad * 2) / doc.h);
-    if (!(view.scale > 0)) view.scale = Math.min(cssW / doc.w, cssH / doc.h);
-    view.x = (doc.w - cssW / view.scale) / 2;
+    view.scale = Math.min((cssW - pad * 2) / boardWidth(), (cssH - pad * 2) / doc.h);
+    if (!(view.scale > 0)) view.scale = Math.min(cssW / boardWidth(), cssH / doc.h);
+    view.x = ((sidecarWithPdf ? 0 : doc.w) - cssW / view.scale) / 2;
     view.y = (doc.h - cssH / view.scale) / 2;
   }
 
@@ -686,7 +702,9 @@
   }
   function saveLocalPage() {
     if (isSidecar()) {
-      if (view.scale > 0) sidecarViews[sidecarPage] = { x: view.x, y: view.y, scale: view.scale };
+      // 并排全览随屏幕尺寸重新适配，只缓存手动缩放或平移过的视图。
+      if (view.fitPair) delete sidecarViews[sidecarViewKey()];
+      else if (view.scale > 0) sidecarViews[sidecarViewKey()] = { x: view.x, y: view.y, scale: view.scale };
       return;
     }
     if (!pagesEnabled || !pagesReady) return;
@@ -817,10 +835,15 @@
     return false;
   }
 
-  // 返回本次是否删除了笔画
+  var eraserRing = $("eraserRing");
+  // 范围圈只在屏幕上显示，和命中检测共用半径，不写入画布或同步的笔迹。
   function eraseAt(x, y) {
-    // 容差跟着笔宽走，手指touch更宽容一点
-    var base = Math.max(16, (penWidth + 4) * 5) * dpr / scale;
+    var radius = Math.max(16, (penWidth + 4) * 5);
+    var base = radius * dpr / scale;
+    var left = (offX + x * scale) / dpr - radius, top = (offY + y * scale) / dpr - radius;
+    eraserRing.style.width = eraserRing.style.height = 2 * radius + "px";
+    eraserRing.style.transform = "translate(" + left + "px," + top + "px)";
+    eraserRing.hidden = false;
     var removed = false;
     for (var i = doc.strokes.length - 1; i >= 0; i--) {
       var s = doc.strokes[i];
@@ -860,7 +883,7 @@
   function relayout() {
     scale = view.scale * dpr;
     offX = -view.x * scale; offY = -view.y * scale;
-    $("zoomLevel").textContent = Math.round(view.scale / Math.min(cssW / doc.w, cssH / doc.h) * 100) + "%";
+    $("zoomLevel").textContent = Math.round(view.scale / Math.min(cssW / boardWidth(), cssH / doc.h) * 100) + "%";
   }
 
   function fitCanvas() {
@@ -876,8 +899,11 @@
     canvas.height = Math.round(cssH * dpr);
     canvas.style.width = cssW + "px";
     canvas.style.height = cssH + "px";
-    fitDocToCanvas();
-    if (center) { view.x = center[0] - cssW / view.scale / 2; view.y = center[1] - cssH / view.scale / 2; }
+    if (view.fitPair) fitSidecarView();
+    else {
+      fitDocToCanvas();
+      if (center) { view.x = center[0] - cssW / view.scale / 2; view.y = center[1] - cssH / view.scale / 2; }
+    }
     relayout();
     if (typeof updatePalmRestLayout === "function") updatePalmRestLayout();
     redraw();
@@ -934,7 +960,7 @@
     if (isSidecar()) {
       ctx.fillStyle = "#e5e7eb";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      var px = offX, py = offY, pw = doc.w * scale, ph = doc.h * scale;
+      var px = offX - (sidecarWithPdf ? doc.w * scale : 0), py = offY, pw = boardWidth() * scale, ph = doc.h * scale;
       ctx.fillStyle = "#fdfcf9";
       ctx.fillRect(px, py, pw, ph);
       if (sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0) {
@@ -1630,6 +1656,7 @@
   }
 
   function cancelPreview() {
+    eraserRing.hidden = true;
     drawing = null; lastPt = null;
     if (selectionDrag && selectionDrag.kind === "move") {
       selection.indices.forEach(function (i, n) { doc.strokes[i].p = selectionDrag.original[n]; });
@@ -1668,6 +1695,7 @@
     var a = findTouch(e.touches, navigation.ids[0]), b = findTouch(e.touches, navigation.ids[1]);
     if (!a || !b || isPalmContact(a) || isPalmContact(b)) return;
     var r = canvas.getBoundingClientRect();
+    if (sidecarWithPdf) view.fitPair = false;
     view.scale = Math.max(Math.min(.025, navigation.scale), Math.min(8, navigation.scale * Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY) / navigation.distance));
     view.x = navigation.anchor[0] - ((a.clientX + b.clientX) / 2 - r.left) / view.scale;
     view.y = navigation.anchor[1] - ((a.clientY + b.clientY) / 2 - r.top) / view.scale;
@@ -1794,6 +1822,7 @@
     } else if (e.touches) { t = findTouch(e.touches, activeTouchId); if (!t) return; }
     else if (palmGuard && !guardMouseDown) return;
     if (isPointInPalmRest(t.clientX, t.clientY)) {
+      eraserRing.hidden = true;
       if (drawing) {
         // 笔画划入防误触掌托区域时阻止延伸，不记录此点
         e.preventDefault();
@@ -1858,6 +1887,7 @@
     else if (touchActive && e.type === "mouseup") return;
     guardMouseDown = false;
     inputDown = false;
+    eraserRing.hidden = true;
     if (locked()) { drawing = null; lastPt = null; return; }
     if (regionRecogMode) { finishRegionRecog(); return; }
     if (selecting) { finishSelection(); return; }
@@ -1907,6 +1937,7 @@
     var mouseX = e.clientX - r.left;
     var mouseY = e.clientY - r.top;
     var anchor = toDoc(e.clientX, e.clientY);
+    if (sidecarWithPdf) view.fitPair = false;
     if (e.ctrlKey) {
       // iPad 妙控键盘触控板双指捏合缩放或 Ctrl+滚轮缩放
       var zoomFactor = Math.exp(-e.deltaY * 0.01);
@@ -2001,10 +2032,12 @@
     if (typeof msg.sidecarBg === "string" && msg.sidecarBg && msg.sidecarBgRev !== sidecarBgRev) {
       var targetBgRev = msg.sidecarBgRev;
       sidecarBgRev = targetBgRev;
+      if (msg.sidecarPage !== sidecarPage || !!msg.sidecarWithPdf !== sidecarWithPdf) sidecarBgImg = null;
       var bg = new Image();
       bg.onload = function () {
         if (sidecarBgRev === targetBgRev) { sidecarBgImg = bg; redraw(); }
       };
+      bg.onerror = function () { if (sidecarBgRev === targetBgRev) sidecarBgRev = -1; };
       bg.src = msg.sidecarBg;
     }
     if (msg.scene === undefined) return false;
@@ -2013,18 +2046,17 @@
       if (serverScene !== "sidecar" || msg.sidecarPage !== sidecarPage) {
         if (inputDown || drawing) onUp({ type: "touchcancel", cancelable: false });
         if (dirty) enqueueCurrentSnapshot();
+        saveLocalPage();
         if (serverScene !== "sidecar") {
-          saveLocalPage();
           savedBoardState = {
             doc: doc, undo: undo, redo: redo,
             view: { x: view.x, y: view.y, scale: view.scale }
           };
           $("app").classList.add("whiteboard-pages");
-        } else if (sidecarPage > 0 && view.scale > 0) {
-          sidecarViews[sidecarPage] = { x: view.x, y: view.y, scale: view.scale };
         }
         serverScene = "sidecar";
         sidecarPage = msg.sidecarPage;
+        sidecarWithPdf = !!msg.sidecarWithPdf;
         sidecarTotal = msg.sidecarTotal || sidecarPage;
         var sz = Array.isArray(msg.sidecarSize) && msg.sidecarSize.length === 2
           ? msg.sidecarSize : (msg.size || [1000, 1414]);
@@ -2048,25 +2080,21 @@
         regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
         pageTouchBlocked = touchActive;
         pendingRecognition = ""; lastLatex = ""; $("err").className = "";
-        if (sidecarViews[sidecarPage] && sidecarViews[sidecarPage].scale > 0) {
-          view = {
-            x: sidecarViews[sidecarPage].x,
-            y: sidecarViews[sidecarPage].y,
-            scale: sidecarViews[sidecarPage].scale
-          };
-        } else {
-          view = { x: 0, y: 0, scale: 0 };
-          fitSidecarView();
-        }
+        restoreSidecarView();
         if (!busy) setBusy(false);
         relayout(); redraw(); updatePages();
         return true;
       }
       sidecarTotal = msg.sidecarTotal || sidecarTotal;
-      if (Array.isArray(msg.sidecarSize) && msg.sidecarSize.length === 2 &&
-          (doc.w !== msg.sidecarSize[0] || doc.h !== msg.sidecarSize[1])) {
-        doc.w = msg.sidecarSize[0]; doc.h = msg.sidecarSize[1];
-        redraw();
+      var sizeChanged = Array.isArray(msg.sidecarSize) && msg.sidecarSize.length === 2 &&
+        (doc.w !== msg.sidecarSize[0] || doc.h !== msg.sidecarSize[1]);
+      if (sidecarWithPdf !== !!msg.sidecarWithPdf || sizeChanged) {
+        if (inputDown || navigation) onUp({ type: "touchcancel", cancelable: false });
+        saveLocalPage();
+        sidecarWithPdf = !!msg.sidecarWithPdf;
+        if (sizeChanged) { doc.w = msg.sidecarSize[0]; doc.h = msg.sidecarSize[1]; }
+        restoreSidecarView();
+        relayout(); redraw();
       }
       updatePages();
       return false;
@@ -2074,11 +2102,10 @@
     if (serverScene === "sidecar") {
       if (inputDown || drawing) onUp({ type: "touchcancel", cancelable: false });
       if (dirty) enqueueCurrentSnapshot();
-      if (sidecarPage > 0 && view.scale > 0) {
-        sidecarViews[sidecarPage] = { x: view.x, y: view.y, scale: view.scale };
-      }
+      saveLocalPage();
       serverScene = "board";
       sidecarPage = 0;
+      sidecarWithPdf = false; sidecarBgImg = null; sidecarBgRev = -1;
       if (!pagesEnabled) $("app").classList.remove("whiteboard-pages");
       if (savedBoardState) {
         doc = savedBoardState.doc;
@@ -2521,7 +2548,7 @@
     $("fullscreenEraserBtn").setAttribute("aria-label", eraser ? "回到书写模式" : "擦笔画");
   }
 
-  function toggleEraser(forceState, customToast) {
+  function toggleEraser(forceState) {
     if (locked()) return;
     onUp({ type: "touchcancel", cancelable: false });
     eraser = typeof forceState === "boolean" ? forceState : !eraser;
@@ -2531,7 +2558,7 @@
     $("hint").textContent = eraser
       ? "擦笔画模式：点到哪一笔就整笔删掉，点「擦笔画」或按 E 回到书写"
       : (isIPad ? "支持 Apple Pencil 书写，点右上角「擦笔画」或按 E 切换橡皮" : "单指书写，两指缩放或移动画布\n电脑实时显示笔迹");
-    toast(customToast || (eraser ? "🧹 已切换为橡皮擦模式" : "✏️ 已切换为画笔书写模式"));
+    if (!eraser) toast("✏️ 已切换为画笔书写模式");
   }
 
   $("eraserBtn").onclick = $("fullscreenEraserBtn").onclick = function () {
@@ -2612,6 +2639,7 @@
     get pages() { return isSidecar() ? Math.max(sidecarPage, sidecarTotal || 1) : (pagesEnabled ? pages.length : 1); },
     get scene() { return serverScene; },
     get sidecarPage() { return sidecarPage; },
+    get sidecarWithPdf() { return sidecarWithPdf; },
     get sidecarBgLoaded() { return !!(sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0); },
     get isStylus() { return activeTouchIsStylus; },
     get isIPad() { return isIPad; },

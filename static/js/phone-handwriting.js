@@ -730,13 +730,15 @@
         ctx.clearRect(0, 0, targetW, targetH);
         if (!board?.strokes?.length) return;
         const bw = board.w || 1000, bh = board.h || 1414;
-        const sx = r.width / bw, sy = r.height / bh;
+        const origin = options?.withPdf ? r.width / 2 : 0;
+        const sx = (r.width - origin) / bw, sy = r.height / bh;
+        const mapInk = context => context.setTransform(dpr, 0, 0, dpr, origin * dpr, 0);
         const highlightSet = options?.highlightIndices instanceof Set ? options.highlightIndices : null;
 
         if (!highlightSet && !options?.highlightBounds && board.strokes.length > 1) {
             const strokes = board.strokes;
             const completedCount = strokes.length - 1;
-            const geomKey = `${targetW}x${targetH}|${dpr}|${bw}x${bh}`;
+            const geomKey = `${targetW}x${targetH}|${dpr}|${bw}x${bh}|${origin}`;
             let prevHash = 2166136261;
             for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
             const fullHash = hashStrokeStep(prevHash, strokes[completedCount - 1]);
@@ -755,8 +757,7 @@
                 // Static completed strokes unchanged
             } else if (cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.hash === prevHash) {
                 lctx.save();
-                lctx.setTransform(1, 0, 0, 1, 0, 0);
-                lctx.scale(dpr, dpr);
+                mapInk(lctx);
                 drawSingleMappedStroke(lctx, strokes[completedCount - 1], sx, sy, null, completedCount - 1);
                 lctx.restore();
                 cache.count = completedCount;
@@ -765,7 +766,7 @@
                 lctx.setTransform(1, 0, 0, 1, 0, 0);
                 lctx.clearRect(0, 0, targetW, targetH);
                 lctx.save();
-                lctx.scale(dpr, dpr);
+                mapInk(lctx);
                 for (let idx = 0; idx < completedCount; idx++) {
                     drawSingleMappedStroke(lctx, strokes[idx], sx, sy, null, idx);
                 }
@@ -777,14 +778,14 @@
 
             ctx.drawImage(layer, 0, 0);
             ctx.save();
-            ctx.scale(dpr, dpr);
+            mapInk(ctx);
             drawSingleMappedStroke(ctx, strokes[completedCount], sx, sy, null, completedCount);
             ctx.restore();
             return;
         }
 
         ctx.save();
-        ctx.scale(dpr, dpr);
+        mapInk(ctx);
         for (let idx = 0; idx < board.strokes.length; idx++) {
             drawSingleMappedStroke(ctx, board.strokes[idx], sx, sy, highlightSet, idx);
         }

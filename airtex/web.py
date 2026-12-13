@@ -146,6 +146,7 @@ class AppCore:
         self.sidecar_page = 0
         self.sidecar_total = 0
         self.sidecar_size = [1000, 1414]
+        self.sidecar_with_pdf = False
         self.sidecar_bg = ""
         self.sidecar_bg_rev = 0
         self.sidecar_docs = {}             # page_num(int) -> sanitized doc
@@ -224,6 +225,7 @@ class AppCore:
                 "sidecarPage": self.sidecar_page,
                 "sidecarTotal": self.sidecar_total,
                 "sidecarSize": list(self.sidecar_size),
+                "sidecarWithPdf": self.scene == "sidecar" and self.sidecar_with_pdf,
                 "sidecarBgRev": self.sidecar_bg_rev,
                 "sidecarDocSeq": self.sidecar_doc_seq,
                 "sidecarDocPage": self.sidecar_doc_page,
@@ -411,7 +413,7 @@ class AppCore:
         if changed:
             self.push_state()
 
-    def set_sidecar_state(self, active, page=1, total_pages=1, w=1000, h=1414, bg_image=None, initial_doc=None):
+    def set_sidecar_state(self, active, page=1, total_pages=1, w=1000, h=1414, bg_image=None, initial_doc=None, with_pdf=False):
         if not active:
             with self.lock:
                 if self.scene != "sidecar":
@@ -486,11 +488,12 @@ class AppCore:
                     self.sidecar_docs[page]["w"] = w
                     self.sidecar_docs[page]["h"] = h
 
-            bg_changed = False
-            if isinstance(bg_image, str) and bg_image != self.sidecar_bg:
+            # PDF 在草稿左侧，切换背景不改变文档尺寸、笔迹或页版本。
+            bg_changed = isinstance(bg_image, str) and (bg_image != self.sidecar_bg or with_pdf != self.sidecar_with_pdf)
+            if bg_changed:
+                self.sidecar_with_pdf = with_pdf
                 self.sidecar_bg = bg_image
                 self.sidecar_bg_rev += 1
-                bg_changed = True
 
         if page_changed or bg_changed or was_board:
             self._notify()
@@ -523,6 +526,7 @@ class AppCore:
             self.sidecar_doc_page = 0
             self.sidecar_page_request = 0
             self.sidecar_bg = ""
+            self.sidecar_with_pdf = False
             self.sidecar_select_mode = False
             self.sidecar_select_page = 0
             self.recognized_batches.clear()

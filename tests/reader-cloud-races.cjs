@@ -11,7 +11,7 @@ const { chromium } = require(path.join(deps, 'playwright'));
     const errors = [];
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
-    await page.addInitScript(() => {
+    await context.addInitScript(() => {
         window.cloudRequests = [];
         const original = window.fetch;
         const response = data => new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } });
@@ -63,6 +63,70 @@ const { chromium } = require(path.join(deps, 'playwright'));
         assert.equal(captured.fileName, 'next.pdf');
         assert.equal(captured.phase, 'idle');
         console.log('PASS delayed cloud uploads use their captured document and cannot change the next document status');
+
+        // 补传正在等另一本书时，在第二个窗口切到太阳，队列快照和排队的保存都应跳过本书。
+        const peer = await context.newPage();
+        await peer.goto(page.url());
+        for (const tab of [page, peer]) {
+            await tab.evaluate(() => {
+                state.fileName = 'private.pdf';
+                state.fingerprint = 'private';
+                state.loadToken++;
+                CloudSync.resetForDocument();
+            });
+        }
+        await page.evaluate(async () => {
+            cloudRequests.length = 0;
+            await localforage.setItem('pdf_cloud_queue_v1', ['other', 'private'].map(fingerprint =>
+                ({ name: fingerprint + '.pdf', fingerprint, annotations: {} })));
+            window.flushing = CloudSync.flushQueue();
+        });
+        await page.waitForFunction(() => cloudRequests[0]?.payload.fingerprint === 'other');
+        await page.evaluate(() => { window.waitingSave = CloudSync.upload(); });
+        await peer.locator('#cloud-restore-btn').click({ button: 'right' });
+        await page.waitForSelector('#cloud-chip-icon.ph-sun');
+        await page.evaluate(() => {
+            cloudRequests[0].respond({ ok: true, timestamp: new Date().toISOString(), key: 'other_annotations.json' });
+            Promise.all([flushing, waitingSave]).then(() => { window.transfersDone = true; });
+        });
+        await page.waitForFunction(() => window.transfersDone || cloudRequests.length > 1);
+        assert.deepEqual(await page.evaluate(() => cloudRequests.map(req => req.payload.fingerprint)), ['other']);
+        assert.equal(await page.evaluate(() => CloudSync.pendingCount()), 0);
+        await peer.locator('#cloud-restore-btn').click({ button: 'right' });
+        await page.waitForSelector('#cloud-chip-icon.ph-cloud');
+        await peer.close();
+        console.log('PASS local-only choice propagates across windows and stops waiting saves and queue snapshots for just this PDF');
+
+        await page.evaluate(() => {
+            cloudRequests.length = 0;
+            window.uploading = CloudSync.upload();
+        });
+        await page.waitForFunction(() => cloudRequests.length === 1);
+        await page.locator('#cloud-restore-btn').click({ button: 'right' });
+        await page.evaluate(async () => {
+            cloudRequests[0].respond({ ok: false, error: 'offline' });
+            await uploading;
+        });
+        assert.equal(await page.evaluate(() => CloudSync.pendingCount()), 0);
+        assert.equal(await page.locator('#cloud-chip-icon.ph-sun').count(), 1);
+        assert.equal(await page.evaluate(() => state.cloudSync.phase), 'idle');
+        console.log('PASS a late failure cannot requeue a document after switching to local-only');
+        await page.evaluate(() => {
+            state.loadToken++;
+            state.fileName = 'loading.pdf';
+            state.fingerprint = '';
+            state.annotationsLoading = true;
+            CloudSync.resetForDocument();
+        });
+        await page.locator('#cloud-restore-btn').click({ button: 'right' });
+        await page.evaluate(async () => {
+            state.fingerprint = 'loading';
+            state.annotationsLoading = false;
+            await CloudSync.afterAnnotationsReady(state.loadToken);
+            CloudSync.resetForDocument();
+        });
+        assert.equal(await page.locator('#cloud-chip-icon.ph-sun').count(), 1);
+        console.log('PASS right-clicking during the first render applies to the final document fingerprint');
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         assert.deepEqual(errors, []);
         console.log('PASS cloud transfer bookkeeping has no uncaught browser errors');

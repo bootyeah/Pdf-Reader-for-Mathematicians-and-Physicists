@@ -91,10 +91,12 @@ const { chromium } = require(path.join(deps, 'playwright'));
         assert.ok(counts.blue > 5 && counts.red > 5, 'canvas must render both original stroke colors after redraw/rotation');
     }
     async function fullscreenTools(g) {
-        for (const id of ['dot', 'palmGuardBtn', 'fullscreenSelectBtn', 'fullscreenEraserBtn', 'fullscreenClearBtn', 'viewBtn']) {
+        for (const id of ['dot', 'palmGuardBtn', 'fullscreenSelectBtn', 'fullscreenEraserBtn', 'fullscreenUndoBtn', 'fullscreenClearBtn', 'viewBtn']) {
             const box = await page.locator('#' + id).boundingBox();
             assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= g.vw && box.y + box.height <= g.vh, `${id} must be reachable in fullscreen`);
         }
+        const select = await page.locator('#fullscreenSelectBtn').boundingBox();
+        assert.ok(select.x + select.width <= (await page.locator('#dot').boundingBox()).x, 'fullscreen tools must not overlap selection');
     }
     function contained(doc) {
         for (const s of doc.strokes) for (const [x, y] of s.p) {
@@ -143,6 +145,11 @@ const { chromium } = require(path.join(deps, 'playwright'));
         await page.locator('#dot').tap();
         assert.equal(await page.locator('#dot').getAttribute('aria-expanded'), 'true');
         await fullscreenTools(await geometry());
+        await touch([[.4, .5], [.6, .5]]);
+        assert.equal(remoteDoc.strokes.length, 2);
+        await page.locator('#fullscreenUndoBtn').tap();
+        await page.waitForFunction(() => !__airtex.dirty);
+        assert.equal((await geometry()).full, true, 'undo stays in fullscreen');
         console.log('PASS: fullscreen toolbar folds to connection light; light stays live and tap restores every tool');
         sameShape(portraitInk, remoteDoc);
         const colors = await page.locator('#colorPalette button').evaluateAll(buttons => buttons.map(button => {
@@ -203,14 +210,46 @@ const { chromium } = require(path.join(deps, 'playwright'));
         const fullscreenBeforeErase = await geometry();
         await page.locator('#fullscreenEraserBtn').tap();
         assert.equal(await page.locator('#fullscreenEraserBtn').getAttribute('aria-pressed'), 'true');
+        assert.equal(await page.locator('#toast.show').count(), 0, 'activating the eraser should not show a toast');
         g = await geometry();
+        const ring = page.locator('#eraserRing');
+        const checkRing = async (type, x, y, diameter) => {
+            await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: [{ x, y, id: 1 }] });
+            const box = await ring.boundingBox();
+            assert.ok(box && Math.abs(box.x + box.width / 2 - x) < 1 && Math.abs(box.y + box.height / 2 - y) < 1,
+                'eraser ring tracks the contact in screen coordinates');
+            assert.equal(box.width, diameter);
+            assert.equal(box.height, diameter);
+            assert.deepEqual(await ring.evaluate(el => {
+                const style = getComputedStyle(el);
+                return [style.pointerEvents, style.borderRadius, style.borderTop, style.backgroundColor, style.boxShadow];
+            }), ['none', '50%', '1px solid rgb(153, 153, 153)', 'rgba(0, 0, 0, 0)', 'none']);
+        };
+        assert.equal(await ring.isVisible(), false);
+        await checkRing('touchStart', g.x + g.w * .45, g.y + g.h * .5, 70);
+        await checkRing('touchMove', g.x + g.w * .55, g.y + g.h * .5, 70);
+        if (process.env.READER_TEST_ARTIFACTS === '1') await page.screenshot({ path: path.join(resultsDir, 'airtex-eraser-ring.png') });
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [
+            { x: g.x + g.w * .55, y: g.y + g.h * .5, id: 1 }, { x: g.x + g.w * .7, y: g.y + g.h * .5, id: 2 }
+        ] });
+        assert.equal(await ring.isVisible(), false, 'pinch cancels the eraser preview');
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
         const point = remoteDoc.strokes[0].p[0];
         await touch([[(point[0] - g.view.x) * g.view.scale / g.w, (point[1] - g.view.y) * g.view.scale / g.h]]);
+        assert.equal(await ring.isVisible(), false, 'lifting the finger hides the ring');
         assert.equal(remoteDoc.strokes.length, 1, 'eraser must still hit transformed strokes');
         assert.equal((await geometry()).full, true, 'eraser must work without exiting fullscreen');
         assert.equal((await geometry()).h, fullscreenBeforeErase.h);
         await page.locator('#viewBtn').click(); await settled();
         assert.equal(await page.locator('#eraserBtn').getAttribute('aria-pressed'), 'true', 'both eraser controls share the same state');
+        g = await geometry();
+        await page.locator('#width').fill('1');
+        await checkRing('touchStart', g.x + g.w * .5, g.y + g.h * .5, 50);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+        assert.equal(await ring.isVisible(), false);
+        assert.equal((await geometry()).strokes, 1);
+        await page.locator('#width').fill('3');
+        console.log('PASS: eraser ring follows touch and width, disappears on lift, cancellation and pinch');
         await page.locator('#eraserBtn').click();
         assert.equal(await page.locator('#fullscreenEraserBtn').getAttribute('aria-pressed'), 'false');
         await page.locator('#eraserBtn').click();
@@ -252,6 +291,11 @@ const { chromium } = require(path.join(deps, 'playwright'));
         await page.locator('#viewBtn').tap(); await settled();
         g = await geometry(); fills(g); await fullscreenTools(g);
         assert.equal(g.full, true, 'portrait also supports fullscreen tools');
+        for (const width of [320, 360, 385]) {
+            await rotate(width, 844);
+            await fullscreenTools(await geometry());
+        }
+        await rotate(390, 844);
         page.once('dialog', dialog => dialog.dismiss());
         await page.locator('#fullscreenClearBtn').tap();
         assert.equal((await geometry()).strokes, 6, 'cancelled fullscreen clear preserves ink');
@@ -259,6 +303,7 @@ const { chromium } = require(path.join(deps, 'playwright'));
         await page.locator('#fullscreenClearBtn').tap();
         await page.waitForFunction(() => !__airtex.dirty);
         assert.equal(remoteDoc.strokes.length, 0, 'fullscreen clear synchronizes the empty board');
+        assert.equal(await page.locator('#fullscreenUndoBtn').isDisabled(), true);
         assert.equal((await geometry()).full, true);
         assert.equal((await geometry()).h, g.h, 'clearing must preserve the fullscreen canvas size');
         console.log('PASS: fullscreen eraser and clear share existing behavior in both orientations; phone result controls are absent');
