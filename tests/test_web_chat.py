@@ -8,7 +8,9 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.services import web_chat, web_chat_window
-from app.services.web_chat_stream import Settlement, WebChatError, compose, extract
+from app.services.web_chat_stream import (
+    Settlement, WebChatError, compose, compose_continuation, conversation_digest, extract, image_ref, incomplete_code,
+)
 import test_api_manager as fixtures
 from test_api_manager import Fixture, Upstream
 
@@ -118,6 +120,106 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(WebChatError):
             compose(messages)
 
+    def test_extract_preserves_fence_and_short_r_lines(self):
+        # Closing marker glued directly after triple backticks must not eat the fence.
+        glued = 'RDRBEGIN1234\n```tikz\n\\begin{tikzpicture}\n\\end{tikzpicture}\n```RDREND1234'
+        ans = extract(glued, '1234')
+        self.assertTrue(ans.complete)
+        self.assertTrue(ans.text.endswith('```'))
+        # Unframed answers ending with 'R' or 'RD' must not be clipped.
+        self.assertEqual(extract('Result is in\nR', '1234').text, 'Result is in\nR')
+        self.assertEqual(extract('RD', '1234').text, 'RD')
+        # Inline backtick mention of \begin{tikzpicture} must not be treated as unclosed TikZ.
+        self.assertFalse(incomplete_code('Use `\\begin{tikzpicture}` to start a figure.'))
+
+    def test_local_files_and_continuation_compose(self):
+        image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,UE5H'}}
+        msg1 = {'role': 'user', 'content': [image, {'type': 'text', 'text': 'q1'}]}
+        msg2 = {'role': 'assistant', 'content': 'a1'}
+        msg3 = {'role': 'user', 'content': [{'type': 'text', 'text': 'q2'}]}
+        text, files, token = compose([msg1, msg2, msg3], local_files=True)
+        self.assertEqual(len(files), 1)
+        self.assertNotIn('data', files[0])
+        self.assertEqual(files[0]['ref'], image_ref('UE5H'))
+        cont_text, cont_files, cont_token = compose_continuation(msg3, local_files=True)
+        self.assertEqual(cont_files, [])
+        self.assertIn('q2', cont_text)
+        self.assertNotIn('q1', cont_text)
+        self.assertNotIn('a1', cont_text)
+        self.assertIn('RDRBEGIN' + cont_token, cont_text)
+
+    def test_watch_mode_thinking_status_and_warm_continuation_flow(self):
+        web_chat.clear_warm_session()
+        self.addCleanup(web_chat.clear_warm_session)
+        statuses = []
+        calls = []
+
+        def run_turn(messages, *, stale_once=False):
+            token_box = ['']
+            watch_calls = [0]
+
+            def call(op, **payload):
+                calls.append((op, payload))
+                if op == 'start':
+                    reused = bool(payload.get('warmId'))
+                    continued = bool(reused and payload.get('expectSession'))
+                    return {'opened': True, 'compact': False, 'reused': reused,
+                            'continued': continued, 'warmId': payload.get('warmId') or '10:20', 'watch': True}
+                if op == 'prepare':
+                    if stale_once and payload.get('continueTurn'):
+                        return {'staleSession': True}
+                    marker = [line for line in payload['text'].splitlines() if line.startswith('第一行必须是 RDRBEGIN')][0]
+                    token_box[0] = marker.split('RDRBEGIN')[1]
+                    return {'sent': True}
+                if op == 'watch':
+                    watch_calls[0] += 1
+                    tok = token_box[0]
+                    if watch_calls[0] == 1:
+                        return {'text': '', 'busy': True, 'done': False, 'ready': False,
+                                'thinking': True, 'hasTurn': True, 'visible': True, 'version': 1, 'unchanged': False}
+                    if watch_calls[0] == 2:
+                        return {'text': f'RDRBEGIN{tok}\n答案\nRDREND{tok}', 'busy': False, 'done': True,
+                                'ready': True, 'thinking': False, 'hasTurn': True, 'visible': True, 'version': 2, 'unchanged': False}
+                    return {'unchanged': True, 'busy': False, 'done': True, 'ready': True,
+                            'thinking': False, 'hasTurn': True, 'visible': True, 'version': 2}
+                if op == 'copy':
+                    tok = token_box[0]
+                    return {'copied': f'RDRBEGIN{tok}\n**答案**\nRDREND{tok}'}
+                if op == 'commit':
+                    return {'kept': True}
+                raise AssertionError('unexpected op ' + op)
+
+            with patch.object(web_chat_window, 'os') as win_os, \
+                    patch.object(web_chat.time, 'monotonic', side_effect=[0, 1, 2, 3, 4, 5, 6, 7]), \
+                    patch.object(web_chat.time, 'sleep'):
+                win_os.name = 'posix'
+                return web_chat._ask('web:gemini', '4 Neon', 'medium', messages, 'sys',
+                                     lambda ev: statuses.append(ev), call, local_files=True)
+
+        m1 = [{'role': 'user', 'content': 'first'}]
+        self.assertEqual(run_turn(m1), '**答案**')
+        self.assertTrue(any(ev.get('status') == '模型正在深度思考…' for ev in statuses))
+        # Turn 2: exact continuation should pass expectSession and continueTurn=True with prompt=''
+        calls.clear()
+        m2 = m1 + [{'role': 'assistant', 'content': '**答案**'}, {'role': 'user', 'content': 'second'}]
+        self.assertEqual(run_turn(m2), '**答案**')
+        start_payload = dict(calls)['start']
+        prep_payload = dict(calls)['prepare']
+        self.assertTrue(start_payload.get('expectSession'))
+        self.assertTrue(prep_payload.get('continueTurn'))
+        self.assertEqual(prep_payload.get('prompt'), '')
+        self.assertNotIn('first', prep_payload['text'])
+        # Turn 3: staleSession falls back transparently to full replay with forceReset=True
+        calls.clear()
+        m3 = m2 + [{'role': 'assistant', 'content': '**答案**'}, {'role': 'user', 'content': 'third'}]
+        self.assertEqual(run_turn(m3, stale_once=True), '**答案**')
+        prep_calls = [p for op, p in calls if op == 'prepare']
+        self.assertEqual(len(prep_calls), 2)
+        self.assertTrue(prep_calls[0]['continueTurn'])
+        self.assertFalse(prep_calls[1]['continueTurn'])
+        self.assertTrue(prep_calls[1]['forceReset'])
+        self.assertIn('first', prep_calls[1]['text'])
+
 
 class WindowTests(unittest.TestCase):
     def test_position_and_expand_before_preparing_without_activation(self):
@@ -146,6 +248,43 @@ class WindowTests(unittest.TestCase):
                 self.fail('must not navigate a window if positioning failed')
         user.SetForegroundWindow.assert_not_called()
         user.ShowWindow.assert_not_called()
+
+    def test_warm_window_parks_to_bottom_and_reuses_cached_hwnd(self):
+        import ctypes
+        from ctypes import wintypes
+        web_chat_window.forget_warm()
+        self.addCleanup(web_chat_window.forget_warm)
+        win = web_chat_window.windows
+        user = Mock()
+        user._is_real_win32 = False
+        user.IsWindow.return_value = True
+        user.IsWindowVisible.return_value = True
+        def set_pid(_hwnd, pointer):
+            pointer._obj.value = 456
+        def set_cls(_hwnd, buf, _size):
+            buf.value = 'Chrome_WidgetWin_1'
+            return len(buf.value)
+        user.GetWindowThreadProcessId.side_effect = set_pid
+        user.GetClassNameW.side_effect = set_cls
+        user.GetSystemMetrics.side_effect = {80: 1, 0: 1920, 1: 1080}.get
+        apis = ctypes, wintypes, user, None, None, None
+        call1 = Mock(return_value={'opened': True, 'compact': True, 'reused': False, 'warmId': '9:10'})
+        call2 = Mock(return_value={'opened': True, 'compact': True, 'reused': True, 'continued': True, 'warmId': '9:10'})
+        with patch.object(web_chat_window, 'os') as system, \
+                patch.object(win, '_win32_apis', return_value=apis), \
+                patch.object(web_chat_window, '_find_window', return_value=(77, 456)) as finder:
+            system.name = 'nt'
+            with web_chat_window.chat_window(call1, 'web:gemini') as info:
+                info['keep_warm'] = True
+            self.assertEqual(finder.call_count, 1)
+            # Parked to HWND_BOTTOM after HWND_NOTOPMOST
+            self.assertEqual(user.SetWindowPos.call_args_list[-2].args[:2], (77, win.HWND_NOTOPMOST))
+            self.assertEqual(user.SetWindowPos.call_args_list[-1].args[:2], (77, win.HWND_BOTTOM))
+            # Turn 2 reuses cached hwnd without scanning desktop windows again
+            with web_chat_window.chat_window(call2, 'web:gemini', expect_session='s1', warm_id='9:10') as info2:
+                self.assertTrue(info2['continued'])
+            self.assertEqual(finder.call_count, 1)
+            self.assertEqual(call2.call_args.kwargs['warmId'], '9:10')
 
 
 class RouteTests(unittest.TestCase):
@@ -223,6 +362,25 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(read(response), {'web_models': [job['site']], 'done': True})
                 self.assertEqual(response.read(), b'')
                 self.assertEqual(self.request('/api/web-chat/result', reply)[0], 410)
+
+    def test_release_action_and_fifo_result_queue(self):
+        status, data = self.request('/api/web-chat', {'action': 'release'})
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {'ok': True})
+        # Verify FIFO queue accepts concurrent result + async error without dropping the second post with 410.
+        url = 'http://127.0.0.1:%s/api/web-chat' % self.fx.reader.server_port
+        body = json.dumps({'model': 'web:gemini', 'action': 'models', 'stream': True}).encode()
+        req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5) as resp:
+            line = resp.readline()
+            resp.readline()
+            bridge = json.loads(line[6:])['bridge']
+            # Send a mismatched seq first, then a matching seq; both must return 200 and stream completes cleanly.
+            self.assertEqual(self.request('/api/web-chat/result', {'id': bridge['id'], 'seq': 999, 'models': ['stale']})[0], 200)
+            self.assertEqual(self.request('/api/web-chat/result', {'id': bridge['id'], 'seq': bridge['seq'], 'models': ['fresh']})[0], 200)
+            final = json.loads(resp.readline()[6:])
+            self.assertEqual(final, {'web_models': ['fresh'], 'done': True})
 
 
 if __name__ == '__main__':

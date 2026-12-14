@@ -103,17 +103,58 @@
     let modelCapabilities = {};
     let webSettings = {};
     let webSync = null;
+    let webWarmActive = false;
     let webBar, webModel, webLevel, webNotice, webSyncBtn;
 
     function isWeb(id) { return id === 'web:gemini' || id === 'web:aistudio'; }
+
+    function compareVersion(a, b) {
+        const pa = String(a || '').split('.').map(n => parseInt(n, 10) || 0);
+        const pb = String(b || '').split('.').map(n => parseInt(n, 10) || 0);
+        for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+            const diff = (pa[i] || 0) - (pb[i] || 0);
+            if (diff) return diff;
+        }
+        return 0;
+    }
 
     function requireExtension() {
         if (document.documentElement.dataset.webChatExtension !== '1') {
             throw new Error('请在 Edge 扩展管理页加载本项目的 tools/reader_web_chat 文件夹，然后刷新阅读器。');
         }
-        if (!document.documentElement.dataset.webChatVersion || document.documentElement.dataset.webChatVersion === '1.1.0') {
+        const ver = document.documentElement.dataset.webChatVersion;
+        if (!ver || compareVersion(ver, '1.3.0') < 0) {
             throw new Error('请在 Edge 的扩展管理页重新加载「PDF 阅读器 · 网页对话」，然后刷新阅读器。');
         }
+    }
+
+    function buildLocalImageMap(messages) {
+        const map = new Map();
+        const re = /^data:image\/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/=]+)$/i;
+        for (const msg of messages || []) {
+            if (!Array.isArray(msg?.content)) continue;
+            for (const part of msg.content) {
+                const url = part?.type === 'image_url' ? part.image_url?.url : '';
+                const m = url ? re.exec(url) : null;
+                if (!m) continue;
+                const data = m[1];
+                const ref = data.length + ':' + data.slice(0, 24) + ':' + data.slice(-24);
+                map.set(ref, data);
+            }
+        }
+        return map;
+    }
+
+    function releaseWarmSession() {
+        if (!webWarmActive) return;
+        webWarmActive = false;
+        if (document.documentElement.dataset.webChatExtension === '1') {
+            document.dispatchEvent(new CustomEvent('reader-web-chat', {detail: {op: 'release'}}));
+        }
+        fetch('/api/web-chat', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'release' })
+        }).catch(() => {});
     }
 
     function endBridge(state) {
@@ -138,8 +179,12 @@
         thinkingBtn.hidden = active;
         if (!active) return;
         const cfg = webChoice();
+        const list = Array.isArray(cfg.models) ? cfg.models : [];
         webModel.replaceChildren(new Option('网页默认模型', ''));
-        for (const name of cfg.models || []) webModel.add(new Option(webModelLabel(name), name));
+        for (const name of list) webModel.add(new Option(webModelLabel(name), name));
+        if (cfg.model && !list.includes(cfg.model)) {
+            webModel.add(new Option(webModelLabel(cfg.model), cfg.model));
+        }
         webModel.value = cfg.model || '';
         webModel.title = cfg.model || '使用网页当前模型，点右侧同步按钮获取可选模型';
         webLevel.replaceChildren(new Option('默认思考', ''));
@@ -1051,6 +1096,9 @@
             cancelWebSync();
             webNotice.textContent = '';
             webSyncBtn.classList.remove('is-synced');
+            if (isWeb(prevModel) && !isWeb(model) && !restoringState) {
+                releaseWarmSession();
+            }
         }
         updateWebBar();
         saveState();
@@ -3090,10 +3138,18 @@
             if (web) {
                 requireExtension();
                 webNotice.textContent = '';
+                state.localImages = buildLocalImageMap(history);
+                webWarmActive = true;
             }
             state.model = reqModel;
             const loadingTextEl = state.bodyEl.querySelector('.ds-chat-loading span:last-child');
             if (loadingTextEl) loadingTextEl.textContent = reqThinking ? '正在深度思考…' : '正在思考…';
+            const webPayload = web
+                ? Object.assign(
+                    { model: web.model, thinking: web.thinking },
+                    state.localImages && state.localImages.size ? { local_files: true } : null
+                )
+                : undefined;
             const resp = await fetch(API_URL, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -3103,7 +3159,7 @@
                     model: reqModel,
                     stream: true,
                     thinking: reqThinking,
-                    web_chat: web ? { model: web.model, thinking: web.thinking } : undefined
+                    web_chat: webPayload
                 })
             });
 
@@ -3238,14 +3294,25 @@
         if (obj.bridge) {
             requireExtension();
             state.bridgeId = obj.bridge.id;
-            document.dispatchEvent(new CustomEvent('reader-web-chat', {detail: obj.bridge}));
+            let detail = obj.bridge;
+            if (detail.op === 'prepare' && Array.isArray(detail.files) && state.localImages && state.localImages.size) {
+                detail = Object.assign({}, detail, {
+                    files: detail.files.map(file => {
+                        if (file && !file.data && file.ref && state.localImages.has(file.ref)) {
+                            return { name: file.name, mimeType: file.mimeType, data: state.localImages.get(file.ref) };
+                        }
+                        return file;
+                    })
+                });
+            }
+            document.dispatchEvent(new CustomEvent('reader-web-chat', {detail: detail}));
             return;
         }
         if (Array.isArray(obj.web_models)) state.models = obj.web_models;
         if (obj.done) state.completed = true;
         if (typeof obj.model === 'string') state.model = obj.model;
         if (obj.status && !state.text) {
-            const loading = state.bodyEl.querySelector('.ds-chat-loading span:last-child');
+            const loading = state.bodyEl && state.bodyEl.querySelector('.ds-chat-loading span:last-child');
             if (loading) loading.textContent = obj.status;
         }
         // A website can replace an earlier paragraph or supply raw Markdown at the end.

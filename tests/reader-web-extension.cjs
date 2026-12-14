@@ -24,13 +24,22 @@ function fixture(studio) {
         ? '<ms-model-selector><button>Model</button></ms-model-selector><ms-prompt-box><textarea></textarea></ms-prompt-box>'
         : '<button data-test-id="bard-mode-menu-button" onclick="document.querySelector(\'aside\').toggleAttribute(\'hidden\')">Model</button>' +
           '<aside hidden><button data-test-id="bard-mode-option-1">4 Neon</button></aside><div class="ql-editor" contenteditable="true"></div>';
-    const copy = '<button aria-label="Copy" onclick="navigator.clipboard.writeText(this.dataset.answer)" data-answer="**complete**">copy</button>';
-    const turn = studio
-        ? '<ms-chat-turn class="model"><ms-thought-chunk><ms-text-chunk>skip</ms-text-chunk></ms-thought-chunk><ms-text-chunk>complete</ms-text-chunk>' + copy + '</ms-chat-turn>'
-        : '<model-response><model-thoughts>skip</model-thoughts><message-content>complete</message-content>' + copy + '</model-response>';
+    const turnHtml = (text, md) => {
+        const copy = '<button aria-label="Copy" onclick="navigator.clipboard.writeText(this.dataset.answer)" data-answer="' + md + '">copy</button>';
+        return studio
+            ? '<ms-chat-turn class="model"><ms-thought-chunk><ms-text-chunk>skip</ms-text-chunk></ms-thought-chunk><ms-text-chunk>' + text + '</ms-text-chunk>' + copy + '</ms-chat-turn>'
+            : '<model-response><model-thoughts>skip</model-thoughts><message-content>' + text + '</message-content>' + copy + '</model-response>';
+    };
+    const onSend =
+        'window.__turnCount=(window.__turnCount||0)+1;' +
+        'const ed=document.querySelector("textarea,.ql-editor");' +
+        'if(ed){if("value" in ed && ed.tagName==="TEXTAREA") ed.value=""; else ed.textContent="";}' +
+        'if(window.__turnCount===1){document.querySelector("main").hidden=false;}' +
+        'else{const d=document.createElement("div");d.innerHTML=window.__nextTurnHtml;document.querySelector("main").appendChild(d.firstChild);}';
     return '<style>.ql-editor {height:30px}</style>' + controls +
-        '<button class="run-button send-button" onclick="document.querySelector(\'main\').hidden=false">send</button>' +
-        '<main hidden>' + turn + '</main>';
+        '<button class="run-button send-button" onclick="' + onSend.replace(/"/g, '&quot;') + '">send</button>' +
+        '<main hidden>' + turnHtml('complete', '**complete**') + '</main>' +
+        '<script>window.__nextTurnHtml=' + JSON.stringify(turnHtml('turn-two', '**turn-two**')) + ';</script>';
 }
 
 (async () => {
@@ -138,6 +147,63 @@ function fixture(studio) {
             await until(async () => (await popups()).length === 0);
             await until(() => context.pages().length === 1);
             console.log('PASS', site, 'corner before navigation, prepare, answer, Markdown and cleanup');
+        }
+        // Plan A+B: warm popup reuse, watch unchanged optimization, multi-turn continuation (0 reloads), and release cleanup.
+        for (const site of ['web:gemini', 'web:aistudio']) {
+            const id1 = randomBytes(16).toString('hex');
+            const mark1 = randomBytes(16).toString('hex');
+            const session1 = randomBytes(12).toString('hex');
+            const visited = sites.length;
+            await send({op:'start', site, id:id1, mark:mark1, compact:true});
+            const opened1 = await until(() => results.shift());
+            assert.equal(opened1.opened, true);
+            assert.equal(opened1.reused, false);
+            assert.equal(opened1.watch, true);
+            assert(opened1.warmId);
+            const [win1] = await popups();
+            await worker.evaluate(id => chrome.windows.update(id, {left: 0, top: 0, width: 200, height: 150}), win1.id);
+            await send({op:'prepare', id:id1, model:'', level:'', prompt:'', text:'first', files:[]});
+            assert.equal((await until(() => results.shift())).sent, true);
+            assert.equal(sites.length, visited + 1);
+            await send({op:'watch', id:id1, since:-1, waitMs:100});
+            const w1 = await until(() => results.shift());
+            assert.equal(w1.text, 'complete');
+            assert.equal(w1.unchanged, false);
+            await send({op:'watch', id:id1, since:w1.version, waitMs:80});
+            const w2 = await until(() => results.shift());
+            assert.equal(w2.unchanged, true);
+            await send({op:'commit', id:id1, sessionId:session1});
+            assert.equal((await until(() => results.shift())).kept, true);
+            await send({op:'end', id:id1});
+            await delay(100);
+            // Warm popup must stay alive after commit!
+            assert.equal((await popups()).length, 1);
+
+            // Turn 2: instant continuation on same tab with ZERO new navigation!
+            const id2 = randomBytes(16).toString('hex');
+            const mark2 = randomBytes(16).toString('hex');
+            await send({op:'start', site, id:id2, mark:mark2, compact:true, warmId:opened1.warmId, expectSession:session1});
+            const opened2 = await until(() => results.shift());
+            assert.equal(opened2.reused, true);
+            assert.equal(opened2.continued, true);
+            await send({op:'prepare', id:id2, model:'', level:'', prompt:'', text:'second', files:[], continueTurn:true});
+            const prep2 = await until(() => results.shift());
+            assert.equal(prep2.sent, true);
+            assert.equal(prep2.continued, true);
+            assert.equal(sites.length, visited + 1); // ZERO reloads!
+            await send({op:'watch', id:id2, since:-1, waitMs:100});
+            const t2 = await until(() => results.shift());
+            assert.equal(t2.text, 'turn-two');
+            await send({op:'copy', id:id2});
+            assert.equal((await until(() => results.shift())).copied, '**turn-two**');
+            await send({op:'commit', id:id2, sessionId:session1 + '2'});
+            assert.equal((await until(() => results.shift())).kept, true);
+            await send({op:'end', id:id2});
+
+            // Explicit release closes the idle warm popup cleanly.
+            await send({op:'release'});
+            await until(async () => (await popups()).length === 0);
+            console.log('PASS', site, 'warm reuse, watch unchanged, zero-reload multi-turn continuation, and release');
         }
     } finally {
         if (context) await context.close();

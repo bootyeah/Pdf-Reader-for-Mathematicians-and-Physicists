@@ -4,53 +4,215 @@ const URLS = {
     'web:gemini': 'https://gemini.google.com/app',
     'web:aistudio': 'https://aistudio.google.com/prompts/new_chat'
 };
+const WARM_KEY = 'readerWarmChat';
+const IDLE_ALARM = 'reader-web-chat-idle';
+const IDLE_TTL_MS = 10 * 60 * 1000;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const activeTabIds = new Set();
+
+async function loadWarm() {
+    try {
+        if (!chrome.storage?.session) return null;
+        const data = await chrome.storage.session.get(WARM_KEY);
+        return data[WARM_KEY] || null;
+    } catch (_) { return null; }
+}
+
+async function saveWarm(record) {
+    try {
+        if (!chrome.storage?.session) return;
+        if (record) await chrome.storage.session.set({[WARM_KEY]: record});
+        else await chrome.storage.session.remove(WARM_KEY);
+    } catch (_) { /* ignore */ }
+}
+
+async function closeManagedTab(tabId, popupId) {
+    if (!tabId) return;
+    try {
+        const tab = await chrome.tabs.get(tabId);
+        if (popupId && tab.windowId !== popupId) return;
+        await chrome.tabs.remove(tabId);
+    } catch (_) { /* already closed */ }
+}
+
+async function releaseWarm(readerTabId = null) {
+    const warm = await loadWarm();
+    if (!warm) return;
+    if (readerTabId != null && warm.readerTabId !== readerTabId) return;
+    if (activeTabIds.has(warm.tabId)) return;
+    await saveWarm(null);
+    await closeManagedTab(warm.tabId, warm.popupId);
+}
+
+chrome.tabs.onRemoved.addListener(async closedId => {
+    const warm = await loadWarm();
+    if (!warm) return;
+    if (closedId === warm.tabId) {
+        await saveWarm(null);
+    } else if (closedId === warm.readerTabId && !activeTabIds.has(warm.tabId)) {
+        await saveWarm(null);
+        await closeManagedTab(warm.tabId, warm.popupId);
+    }
+});
+
+chrome.alarms?.onAlarm?.addListener(async alarm => {
+    if (alarm.name !== IDLE_ALARM) return;
+    const warm = await loadWarm();
+    if (!warm || activeTabIds.has(warm.tabId)) return;
+    if (Date.now() - (warm.updatedAt || 0) >= IDLE_TTL_MS - 5000) {
+        await saveWarm(null);
+        await closeManagedTab(warm.tabId, warm.popupId);
+    }
+});
+
+chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || msg.op !== 'release') return;
+    if (sender.frameId !== 0 || !/^http:\/\/(127\.0\.0\.1|localhost):\d+\//.test(sender.url || '')) return;
+    releaseWarm(sender.tab?.id ?? null);
+});
 
 chrome.runtime.onConnect.addListener(port => {
     if (port.name !== 'reader-chat' || port.sender.frameId !== 0 ||
         !/^http:\/\/(127\.0\.0\.1|localhost):\d+\//.test(port.sender.url)) return;
-    let tabId, popupId, site, closed = false, preparing = false, running = false;
+    let tabId, popupId, site, warmId = '';
+    let closed = false, preparing = false, running = false, reused = false, continued = false, committed = false, domInstalled = false;
+
+    const reply = (payload, seq) => {
+        if (closed) return;
+        port.postMessage(seq === undefined ? payload : {...payload, seq});
+    };
+
     function removed(id) {
         if (id !== tabId || closed) return;
         closed = true;
+        activeTabIds.delete(tabId);
         chrome.tabs.onRemoved.removeListener(removed);
         port.postMessage({error: '网页对话窗口已关闭，请重新发送。'});
     }
     chrome.tabs.onRemoved.addListener(removed);
+
     const execute = async (func, ...args) => {
+        const cleanArgs = [site, ...args.map(v => (v === undefined ? null : v))];
         const [entry] = await chrome.scripting.executeScript({
-            target: {tabId}, world: 'MAIN', func, args: [site, ...args]
+            target: {tabId}, world: 'MAIN', injectImmediately: true, func, args: cleanArgs
         });
-        return entry.result;
+        return entry?.result;
     };
+
+    const callDOM = async (op, arg) => {
+        if (domInstalled) {
+            const res = await execute(readerChatDOMCall, op, arg).catch(() => ({__missing: true}));
+            if (res && !res.__missing) return res;
+            domInstalled = false;
+        }
+        if (op === 'watch' || op === 'snapshot') {
+            await execute(readerChatDOM, 'install').catch(() => {});
+            domInstalled = true;
+            const res = await execute(readerChatDOMCall, op, arg).catch(() => ({__missing: true}));
+            if (res && !res.__missing) return res;
+        }
+        return execute(readerChatDOM, op, arg);
+    };
+
     async function close() {
         closed = true;
         chrome.tabs.onRemoved.removeListener(removed);
         if (!tabId) return;
+        activeTabIds.delete(tabId);
+        if (committed) return;
         try {
+            const warm = await loadWarm();
+            if (warm && warm.tabId === tabId) await saveWarm(null);
             const tab = await chrome.tabs.get(tabId);
             if (popupId && tab.windowId !== popupId) return;
             const url = tab.pendingUrl || tab.url;
             if (!popupId && url && !url.startsWith(new URL(URLS[site]).origin + '/')) return;
-            if (running) await Promise.race([execute(readerChatDOM, 'stop').catch(() => {}), wait(800)]);
+            if (running) await Promise.race([callDOM('stop').catch(() => {}), wait(800)]);
             await chrome.tabs.remove(tabId);
         } catch (_) { /* already closed */ }
     }
-    async function prepare(cmd) {
+
+    async function waitForOrigin(targetSite, requireFreshNav) {
+        const originPrefix = new URL(URLS[targetSite]).origin + '/';
         const deadline = Date.now() + 35000;
-        while (!closed) {
-            const current = await chrome.tabs.get(tabId);
-            if (current.status === 'complete' && current.url?.startsWith(new URL(URLS[site]).origin + '/')) break;
-            if (Date.now() > deadline || (current.status === 'complete' && !current.url && Date.now() > deadline - 30000)) throw new Error('需要登录');
-            await wait(250);
-        }
-        if (closed) return;
-        const {id, op, ...job} = cmd;
-        const result = await execute(readerPrepareChat, job);
-        if (!result) throw new Error('网页未就绪');
-        running = !!result.sent;
-        if (!closed) port.postMessage(result);
+        let sawLoading = !requireFreshNav;
+        await new Promise((resolve, reject) => {
+            let settled = false;
+            let pollTimer = null;
+            const cleanup = () => {
+                chrome.tabs.onUpdated.removeListener(onUpdated);
+                if (pollTimer) clearInterval(pollTimer);
+            };
+            const finish = (err) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                if (err) reject(err);
+                else resolve();
+            };
+            const checkTab = async () => {
+                if (closed) return finish();
+                let current;
+                try { current = await chrome.tabs.get(tabId); }
+                catch (_) { return finish(new Error('网页对话窗口已关闭，请重新发送。')); }
+                if (current.status === 'loading') sawLoading = true;
+                if (sawLoading && current.url?.startsWith(originPrefix)) {
+                    if (!requireFreshNav || current.status === 'complete') return finish();
+                    const stale = await chrome.scripting.executeScript({
+                        target: {tabId}, world: 'MAIN', injectImmediately: true,
+                        func: () => Boolean(window.__readerStaleDoc)
+                    }).then(([r]) => !!r?.result).catch(() => true);
+                    if (!stale) return finish();
+                }
+                if (Date.now() > deadline || (current.status === 'complete' && !current.url && Date.now() > deadline - 30000)) {
+                    return finish(new Error('需要登录，请点右侧账号图标检查登录状态。'));
+                }
+            };
+            const onUpdated = (updatedId, changeInfo) => {
+                if (updatedId !== tabId) return;
+                if (changeInfo.status === 'loading') sawLoading = true;
+                checkTab();
+            };
+            chrome.tabs.onUpdated.addListener(onUpdated);
+            pollTimer = setInterval(checkTab, 120);
+            checkTab();
+        });
     }
+
+    async function navigateFresh(targetSite) {
+        const originPrefix = new URL(URLS[targetSite]).origin + '/';
+        const current = await chrome.tabs.get(tabId);
+        const wasSameOrigin = Boolean(current.url?.startsWith(originPrefix));
+        domInstalled = false;
+        if (wasSameOrigin) {
+            await chrome.scripting.executeScript({
+                target: {tabId}, world: 'MAIN', injectImmediately: true,
+                func: () => { window.__readerStaleDoc = 1; }
+            }).catch(() => {});
+        }
+        if (current.url === URLS[targetSite]) {
+            await chrome.tabs.reload(tabId);
+        } else {
+            await chrome.tabs.update(tabId, {url: URLS[targetSite]});
+        }
+        await waitForOrigin(targetSite, wasSameOrigin);
+    }
+
+    async function prepare(cmd, alreadyLoaded) {
+        if (!alreadyLoaded) await waitForOrigin(site, false);
+        if (closed) return null;
+        const {id, seq, op, ...job} = cmd;
+        const result = await execute(readerPrepareChat, job);
+        if (!result) throw new Error('网页未就绪，请检查登录状态后重试。');
+        if (result.staleSession) return result;
+        running = !!result.sent;
+        if (running) {
+            await execute(readerChatDOM, 'install').catch(() => {});
+            domInstalled = true;
+        }
+        return result;
+    }
+
     async function placeholder(cmd) {
         const options = {
             url: chrome.runtime.getURL('window.html') + '#' + cmd.mark,
@@ -76,9 +238,11 @@ chrome.runtime.onConnect.addListener(port => {
             return create(scale);
         }
     }
+
     port.onDisconnect.addListener(close);
     port.onMessage.addListener(async cmd => {
         if (closed) return;
+        const seq = cmd.seq;
         try {
             if (cmd.op === 'start') {
                 if (site || !Object.hasOwn(URLS, cmd.site)) return;
@@ -87,27 +251,96 @@ chrome.runtime.onConnect.addListener(port => {
                     tabId = (await chrome.tabs.create({
                         url: URLS[site], active: false, windowId: port.sender.tab.windowId
                     })).id;
+                    activeTabIds.add(tabId);
                     if (closed) return close();
-                    await prepare(cmd);
-                } else {
-                    const popup = await placeholder(cmd);
-                    popupId = popup.id;
-                    tabId = popup.tabs[0].id;
-                    if (closed) return close();
-                    port.postMessage({opened: true, compact: !!cmd.compact});
+                    const res = await prepare(cmd, false);
+                    if (res) reply(res, seq);
+                    return;
                 }
+                const existing = await loadWarm();
+                if (cmd.warmId && existing && existing.warmId === String(cmd.warmId) && !activeTabIds.has(existing.tabId)) {
+                    try {
+                        const tab = await chrome.tabs.get(existing.tabId);
+                        if (tab.windowId === existing.popupId) {
+                            popupId = existing.popupId;
+                            tabId = existing.tabId;
+                            warmId = existing.warmId;
+                            reused = true;
+                            activeTabIds.add(tabId);
+                            const originPrefix = new URL(URLS[site]).origin + '/';
+                            continued = Boolean(
+                                cmd.expectSession &&
+                                existing.sessionId === cmd.expectSession &&
+                                existing.site === site &&
+                                tab.url?.startsWith(originPrefix)
+                            );
+                            if (closed) return close();
+                            reply({opened: true, compact: !!cmd.compact, reused: true, continued, warmId, watch: true}, seq);
+                            return;
+                        }
+                    } catch (_) {
+                        await saveWarm(null);
+                    }
+                } else if (existing && !activeTabIds.has(existing.tabId)) {
+                    // Clean up any orphaned warm window before opening a fresh one.
+                    await saveWarm(null);
+                    await closeManagedTab(existing.tabId, existing.popupId);
+                }
+
+                const popup = await placeholder(cmd);
+                popupId = popup.id;
+                tabId = popup.tabs[0].id;
+                warmId = popupId + ':' + tabId;
+                activeTabIds.add(tabId);
+                if (closed) return close();
+                reply({opened: true, compact: !!cmd.compact, reused: false, continued: false, warmId, watch: true}, seq);
             } else if (cmd.op === 'prepare' && popupId && !preparing && !running) {
                 preparing = true;
-                const tab = await chrome.tabs.get(tabId);
-                if (closed || tab.windowId !== popupId) throw new Error();
-                await chrome.tabs.update(tabId, {url: URLS[site]});
-                await prepare(cmd);
-                preparing = false;
+                try {
+                    const tab = await chrome.tabs.get(tabId);
+                    if (closed || tab.windowId !== popupId) throw new Error('网页对话窗口已关闭，请重新发送。');
+                    const doContinue = Boolean(cmd.continueTurn && reused && continued && !cmd.forceReset);
+                    if (doContinue) {
+                        const res = await prepare(cmd, true);
+                        if (res?.staleSession) {
+                            continued = false;
+                            reply(res, seq);
+                            return;
+                        }
+                        if (res) reply(res, seq);
+                    } else {
+                        await navigateFresh(site);
+                        const res = await prepare(cmd, true);
+                        if (res) reply(res, seq);
+                    }
+                } finally {
+                    preparing = false;
+                }
+            } else if (running && cmd.op === 'watch') {
+                reply(await callDOM('watch', {since: cmd.since, waitMs: cmd.waitMs}), seq);
             } else if (running && ['snapshot', 'copy'].includes(cmd.op)) {
-                port.postMessage(await execute(readerChatDOM, cmd.op));
+                reply(await callDOM(cmd.op), seq);
+            } else if (cmd.op === 'commit' && popupId && tabId && warmId) {
+                running = false;
+                committed = true;
+                activeTabIds.delete(tabId);
+                chrome.tabs.onRemoved.removeListener(removed);
+                await saveWarm({
+                    tabId, popupId,
+                    readerTabId: port.sender.tab?.id ?? null,
+                    site,
+                    sessionId: String(cmd.sessionId || ''),
+                    warmId,
+                    updatedAt: Date.now()
+                });
+                chrome.alarms?.create?.(IDLE_ALARM, {delayInMinutes: 10});
+                reply({kept: true}, seq);
             }
-        } catch (_) {
-            if (!closed) port.postMessage({error: '网页没有就绪。请点右侧账号图标检查登录，并允许 Edge 扩展访问该网站。'});
+        } catch (err) {
+            const detail = err && typeof err.message === 'string' && /[\u4e00-\u9fa5]/.test(err.message)
+                ? err.message
+                : '网页没有就绪。请点右侧账号图标检查登录，并允许 Edge 扩展访问该网站。';
+            reply({error: detail}, seq);
         }
     });
 });

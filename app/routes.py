@@ -490,9 +490,18 @@ def handle_chat(handler):
     requested = req_data.get('model')
     if 'web_chat' in req_data or (isinstance(requested, str) and requested.startswith('web:')):
         # Never dispatch a failed/stale website selection to the default paid API.
-        providers = dict(_chat_providers(handler))
-        prompt = providers.get('chat_gemini', {}).get('prompt') or providers['chat']['prompt']
+        try:
+            providers = dict(_chat_providers(handler))
+            prompt = providers.get('chat_gemini', {}).get('prompt') or providers['chat']['prompt']
+        except api_settings.ConfigError:
+            from app import defaults as _defaults
+            prompt = api_settings.corrected_prompt(_defaults.CHAT_SYSTEM_PROMPT)
         web_chat.handle_chat(handler, req_data, messages, prompt)
+        return
+    try:
+        api_settings.load_document()
+    except api_settings.ConfigError as exc:
+        handler._json_response(503, {'ok': False, 'error': str(exc)})
         return
     cfg, model = _chat_config_for(handler, requested)
     handler._active_chat_config = cfg
@@ -899,7 +908,7 @@ def dispatch_post(handler):
         return True
 
     path = urllib.parse.urlsplit(handler.path).path
-    if path in ('/api/chat', '/api/translate', '/api/page-grid') or path.startswith('/api/formula/'):
+    if path in ('/api/translate', '/api/page-grid') or path.startswith('/api/formula/'):
         try:
             api_settings.load_document()
         except api_settings.ConfigError as exc:

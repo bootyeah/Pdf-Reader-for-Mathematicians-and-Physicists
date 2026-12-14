@@ -29,11 +29,15 @@ const { chromium } = require(path.join(deps, 'playwright'));
         await page.addInitScript(() => {
             document.addEventListener('DOMContentLoaded', () => {
                 document.documentElement.dataset.webChatExtension = '1';
-                document.documentElement.dataset.webChatVersion = '1.3.0';
+                document.documentElement.dataset.webChatVersion = '1.4.0';
             });
             const native = window.fetch.bind(window);
             window.calls = [];
-            document.addEventListener('reader-web-chat', event => window.calls.push(event.detail.op));
+            window.bridgeEvents = [];
+            document.addEventListener('reader-web-chat', event => {
+                window.calls.push(event.detail.op);
+                window.bridgeEvents.push(event.detail);
+            });
             window.fetch = (input, init) => {
                 if (input === '/api/web-chat' && window.pauseSync) {
                     return new Promise((resolve, reject) => {
@@ -148,15 +152,20 @@ const { chromium } = require(path.join(deps, 'playwright'));
         await select('local-api');
         assert(await page.locator('#ds-web-bar').isHidden());
         assert(await page.locator('#ds-chat-thinking-btn').isVisible());
+        assert.equal((await page.evaluate(() => window.calls)).at(-1), 'release');
         await select('web:aistudio');
         assert.equal(await page.inputValue('#ds-web-thinking'), 'medium');
+        await page.evaluate(() => { document.documentElement.dataset.webChatVersion = '1.2.0'; });
+        await page.fill('#ds-chat-input', '旧扩展版本');
+        await page.click('#ds-chat-send-btn');
+        await page.locator('.dict-error').filter({hasText: '重新加载'}).waitFor();
         await page.evaluate(() => delete document.documentElement.dataset.webChatExtension);
         await page.fill('#ds-chat-input', '缺少扩展');
         await page.click('#ds-chat-send-btn');
-        await page.locator('.dict-error').filter({hasText: '扩展管理页'}).waitFor();
+        await page.locator('.dict-error').filter({hasText: 'tools/reader_web_chat'}).waitFor();
         assert.equal(requests.length, 2);
         assert.deepEqual(errors, []);
-        console.log('PASS restored choices, cross-provider history, stop, missing extension and API mode');
+        console.log('PASS restored choices, cross-provider history, stop, warm release, version check, missing extension and API mode');
     } finally {
         if (browser) await browser.close();
         await new Promise(resolve => server.close(resolve));

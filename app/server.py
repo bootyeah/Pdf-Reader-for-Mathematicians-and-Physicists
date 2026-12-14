@@ -23,7 +23,7 @@ if _PROJECT_ROOT not in sys.path:
 
 import api_settings
 from app import defaults as _defaults, routes
-from app.services import cloud_sync, tikz_compiler, video_service, tunnel_service, formula_service, window_service
+from app.services import cloud_sync, tikz_compiler, video_service, tunnel_service, formula_service, window_service, web_chat_window
 from app.utils import console, browser_close
 
 # Windows Per-Monitor V2 High DPI awareness
@@ -470,6 +470,10 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             except Exception:
                 pass
             try:
+                web_chat_window.unpin_all()
+            except Exception:
+                pass
+            try:
                 formula_service.close_all()
             except Exception:
                 pass
@@ -866,6 +870,8 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         if (self.command == 'POST' and req_path == '/api/formula/phone'
                 and getattr(self, '_formula_state_poll', False) and str(code) == '200'):
             return
+        if self.command == 'POST' and req_path == '/api/web-chat/result' and str(code) == '200':
+            return
         # Suppress routine 206 byte-range chunks for local PDF streaming to keep console clean & fast
         if self.command == 'GET' and req_path == '/api/read-file' and str(code) == '206':
             return
@@ -941,6 +947,10 @@ def main():
         finally:
             try:
                 window_service.unpin_all()
+            except Exception:
+                pass
+            try:
+                web_chat_window.unpin_all()
             except Exception:
                 pass
             formula_service.close_all()

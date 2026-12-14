@@ -11,18 +11,26 @@
     document.addEventListener('DOMContentLoaded', announce, { once: true });
     document.addEventListener('reader-web-chat', event => {
         const command = event.detail;
-        if (!command || !/^[0-9a-f]{32}$/.test(command.id)) return;
+        if (!command) return;
+        if (command.op === 'release') {
+            if (document.getElementById('deepseek-chat-btn')) {
+                chrome.runtime.sendMessage({op: 'release'}).catch(() => {});
+            }
+            return;
+        }
+        if (!/^[0-9a-f]{32}$/.test(command.id)) return;
         const id = command.id;
         if (command.op === 'end') {
-            ports.get(id)?.disconnect();
+            ports.get(id)?.port.disconnect();
             ports.delete(id);
             return;
         }
         if (!ports.has(id)) {
             if (command.op !== 'start' || !document.getElementById('deepseek-chat-btn')) return;
             const port = chrome.runtime.connect({name: 'reader-chat'});
-            ports.set(id, port);
-            const answer = async reply => {
+            const entry = {port, chain: Promise.resolve()};
+            ports.set(id, entry);
+            const postReply = async reply => {
                 try {
                     const result = await fetch('/api/web-chat/result', {
                         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -30,10 +38,13 @@
                     });
                     if (result.ok) return;
                 } catch (_) { /* the reader server went away */ }
-                if (ports.get(id) === port) {
+                if (ports.get(id) === entry) {
                     ports.delete(id);
                     port.disconnect();
                 }
+            };
+            const answer = reply => {
+                entry.chain = entry.chain.then(() => postReply(reply));
             };
             port.onMessage.addListener(answer);
             port.onDisconnect.addListener(() => {
@@ -42,12 +53,13 @@
         }
         // The content script and windows.create use browser display coordinates.
         // A worker has no screen, and Windows may use a different DPI scale.
+        const target = ports.get(id).port;
         if (command.op === 'start' && command.compact && !command.list) {
             const right = (screen.availLeft || 0) + screen.availWidth;
             const bottom = (screen.availTop || 0) + screen.availHeight;
-            ports.get(id).postMessage({...command, right, bottom, ratio: window.devicePixelRatio});
+            target.postMessage({...command, right, bottom, ratio: window.devicePixelRatio});
         } else {
-            ports.get(id).postMessage(command);
+            target.postMessage(command);
         }
     });
 })();
