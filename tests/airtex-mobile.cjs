@@ -226,8 +226,8 @@ const { chromium } = require(path.join(deps, 'playwright'));
             }), ['none', '50%', '1px solid rgb(153, 153, 153)', 'rgba(0, 0, 0, 0)', 'none']);
         };
         assert.equal(await ring.isVisible(), false);
-        await checkRing('touchStart', g.x + g.w * .45, g.y + g.h * .5, 70);
-        await checkRing('touchMove', g.x + g.w * .55, g.y + g.h * .5, 70);
+        await checkRing('touchStart', g.x + g.w * .45, g.y + g.h * .5, 35);
+        await checkRing('touchMove', g.x + g.w * .55, g.y + g.h * .5, 35);
         if (process.env.READER_TEST_ARTIFACTS === '1') await page.screenshot({ path: path.join(resultsDir, 'airtex-eraser-ring.png') });
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [
             { x: g.x + g.w * .55, y: g.y + g.h * .5, id: 1 }, { x: g.x + g.w * .7, y: g.y + g.h * .5, id: 2 }
@@ -244,7 +244,7 @@ const { chromium } = require(path.join(deps, 'playwright'));
         assert.equal(await page.locator('#eraserBtn').getAttribute('aria-pressed'), 'true', 'both eraser controls share the same state');
         g = await geometry();
         await page.locator('#width').fill('1');
-        await checkRing('touchStart', g.x + g.w * .5, g.y + g.h * .5, 50);
+        await checkRing('touchStart', g.x + g.w * .5, g.y + g.h * .5, 25);
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
         assert.equal(await ring.isVisible(), false);
         assert.equal((await geometry()).strokes, 1);

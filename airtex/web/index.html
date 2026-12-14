@@ -838,7 +838,7 @@
   var eraserRing = $("eraserRing");
   // 范围圈只在屏幕上显示，和命中检测共用半径，不写入画布或同步的笔迹。
   function eraseAt(x, y) {
-    var radius = Math.max(16, (penWidth + 4) * 5);
+    var radius = Math.max(8, (penWidth + 4) * 2.5);
     var base = radius * dpr / scale;
     var left = (offX + x * scale) / dpr - radius, top = (offY + y * scale) / dpr - radius;
     eraserRing.style.width = eraserRing.style.height = 2 * radius + "px";
