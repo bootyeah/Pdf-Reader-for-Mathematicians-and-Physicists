@@ -1,0 +1,53 @@
+// Only a reader page with an active local request can start a job.
+(() => {
+    if (!/^\/(?:static\/)?(?:index\.html|LOCALPdfReader\.html)?$/i.test(location.pathname)) return;
+    const ports = new Map();
+    function announce() {
+        if (document.getElementById('deepseek-chat-btn')) {
+            document.documentElement.dataset.webChatExtension = '1';
+            document.documentElement.dataset.webChatVersion = chrome.runtime.getManifest().version;
+        }
+    }
+    document.addEventListener('DOMContentLoaded', announce, { once: true });
+    document.addEventListener('reader-web-chat', event => {
+        const command = event.detail;
+        if (!command || !/^[0-9a-f]{32}$/.test(command.id)) return;
+        const id = command.id;
+        if (command.op === 'end') {
+            ports.get(id)?.disconnect();
+            ports.delete(id);
+            return;
+        }
+        if (!ports.has(id)) {
+            if (command.op !== 'start' || !document.getElementById('deepseek-chat-btn')) return;
+            const port = chrome.runtime.connect({name: 'reader-chat'});
+            ports.set(id, port);
+            const answer = async reply => {
+                try {
+                    const result = await fetch('/api/web-chat/result', {
+                        method: 'POST', headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({id, ...reply})
+                    });
+                    if (result.ok) return;
+                } catch (_) { /* the reader server went away */ }
+                if (ports.get(id) === port) {
+                    ports.delete(id);
+                    port.disconnect();
+                }
+            };
+            port.onMessage.addListener(answer);
+            port.onDisconnect.addListener(() => {
+                if (ports.delete(id)) answer({error: '网页扩展连接中断，请重新加载阅读器。'});
+            });
+        }
+        // The content script and windows.create use browser display coordinates.
+        // A worker has no screen, and Windows may use a different DPI scale.
+        if (command.op === 'start' && command.compact && !command.list) {
+            const right = (screen.availLeft || 0) + screen.availWidth;
+            const bottom = (screen.availTop || 0) + screen.availHeight;
+            ports.get(id).postMessage({...command, right, bottom, ratio: window.devicePixelRatio});
+        } else {
+            ports.get(id).postMessage(command);
+        }
+    });
+})();

@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "PDF 阅读器 · 网页对话",
+  "version": "1.3.0",
+  "description": "只在本地阅读器请求时，在新标签中使用 Gemini 和 Google AI Studio。",
+  "permissions": ["scripting"],
+  "host_permissions": ["https://gemini.google.com/*", "https://aistudio.google.com/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [{
+    "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+    "js": ["reader.js"],
+    "run_at": "document_start"
+  }]
+}

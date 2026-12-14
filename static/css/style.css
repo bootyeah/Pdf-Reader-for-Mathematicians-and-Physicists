@@ -1206,6 +1206,10 @@ body.eye-protection-mode {
             top: calc(100% + 5px);
             left: 0;
             min-width: 178px;
+            width: max-content;
+            max-width: min(360px, calc(100vw - 60px));
+            max-height: 170px;
+            overflow: auto;
             padding: 4px;
             background: #fff;
             border: 1px solid #e5e7eb;
@@ -1234,6 +1238,99 @@ body.eye-protection-mode {
         .ds-chat-model-name { font-size: 12px; font-weight: 600; color: #1f2937; }
         .ds-chat-model-opt.active .ds-chat-model-name { color: #1d4ed8; }
         .ds-chat-model-hint { font-size: 11px; color: #94a3b8; }
+        .ds-chat-model-opt[data-model^="web:"] .ds-chat-model-hint { margin-left: auto; }
+        #ds-chat-thinking-btn[hidden], #ds-web-bar[hidden] { display: none; }
+        #ds-web-bar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            flex: none;
+            gap: 4px;
+            padding: 6px 8px 6px 10px;
+            border-bottom: 1px solid var(--reader-border-soft);
+            font-size: 12px;
+            color: #475569;
+        }
+        .ds-web-fields {
+            display: flex;
+            align-items: center;
+            flex: 1;
+            min-width: 0;
+            padding: 2px;
+            margin-right: 2px;
+            border-radius: 8px;
+            background: var(--reader-bg-surface-warm);
+            box-shadow: inset 0 0 0 1px var(--reader-border-subtle);
+        }
+        .ds-web-fields::after {
+            content: "";
+            flex: none;
+            height: 14px;
+            width: 1px;
+            margin: 0 2px;
+            background: var(--reader-border-subtle);
+        }
+        .ds-web-field { position: relative; flex: 1; min-width: 0; }
+        .ds-web-field:last-child { order: 1; flex: 0 0 104px; }
+        .ds-web-field i {
+            position: absolute;
+            left: 7px;
+            top: 50%;
+            transform: translateY(-50%);
+            font-size: 15px;
+            color: #537298;
+            pointer-events: none;
+        }
+        .ds-web-field i.ph-caret-down { left: auto; right: 7px; font-size: 11px; color: #8292a8; }
+        .ds-web-field select {
+            appearance: none;
+            display: block;
+            width: 100%;
+            height: 25px;
+            padding: 0 21px 0 27px;
+            border: none;
+            border-radius: 6px;
+            background: transparent;
+            font-size: 12px;
+            font-weight: 500;
+            color: var(--reader-text-primary);
+            text-overflow: ellipsis;
+            cursor: pointer;
+            transition: background-color .15s, box-shadow .15s, color .15s;
+        }
+        #ds-web-model { font-weight: 600; }
+        .ds-web-field select:enabled:is(:hover, :focus-visible) {
+            color: #1d4ed8;
+            background: var(--reader-bg-surface);
+            box-shadow: 0 1px 3px rgba(15, 23, 42, .09);
+        }
+        #ds-web-bar .ds-chat-hbtn { color: #64748b; font-size: 17px; }
+        #ds-web-bar .ds-chat-hbtn:enabled:is(:hover, :focus-visible) {
+            background: var(--reader-bg-surface-active);
+            color: #2563eb;
+        }
+        #ds-web-bar :is(select, button):focus-visible { box-shadow: inset 0 0 0 1.5px #60a5fa; }
+        #ds-web-bar select:disabled { cursor: default; opacity: .8; }
+        #ds-web-sync i:not(:first-child),
+        #ds-web-sync.is-synced:not(.is-syncing) i:first-child,
+        #ds-web-sync.is-syncing:is(:hover, :focus-visible) i:first-child { display: none; }
+        #ds-web-sync.is-synced:not(.is-syncing) .ph-check,
+        #ds-web-sync.is-syncing:is(:hover, :focus-visible) .ph-x { display: inline-flex; color: #2563eb; }
+        #ds-web-sync.is-syncing .ph-arrows-clockwise { color: #2563eb; }
+        @media (prefers-reduced-motion: no-preference) {
+            #ds-web-sync.is-syncing .ph-arrows-clockwise { animation: dsWebSync 1s linear infinite; }
+        }
+        @keyframes dsWebSync { to { transform: rotate(360deg); } }
+        #ds-web-notice { flex-basis: 100%; line-height: 1.5; font-size: 11px; color: var(--reader-accent-warm); overflow-wrap: anywhere; }
+        #ds-web-notice:empty { display: none; }
+        .ds-chat-panel:has(> #ds-web-bar:not([hidden])) { container: ds-web / inline-size; }
+        @container ds-web (max-width: 370px) {
+            #ds-chat-shortcut-btn, .ds-web-field i:first-child { display: none; }
+            .ds-chat-header { gap: 3px; padding-left: 8px; }
+            .ds-web-field:last-child { flex-basis: 80px; }
+            .ds-web-field select { padding: 0 17px 0 7px; }
+            .ds-web-field i.ph-caret-down { right: 5px; }
+        }
 
         .ds-chat-hbtn {
             display: inline-flex;

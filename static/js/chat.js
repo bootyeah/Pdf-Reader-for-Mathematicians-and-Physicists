@@ -1,8 +1,8 @@
 // =============================================================================
-// ⑩ DeepSeek 对话 (DeepSeek Chat) —— 工具栏鲸鱼按钮 + 可拖动悬浮对话框
+// ⑩ AI 对话 —— API 与 Edge 网页扩展共用可拖动悬浮对话框
 // -----------------------------------------------------------------------------
 // 功能：点击顶栏「DeepSeek 鲸鱼」按钮，在其下方展开一个可拖动的对话面板，
-//       通过本地 server.py 代理调用 DeepSeek V4.1 Flash（deepseek-flash）多轮对话。
+//       通过本地 server.py 管理多轮对话与流式响应。
 //       · 支持粘贴 / 拖拽 / 选择图片（PNG / JPEG / WebP / GIF，与上游要求一致）
 //       · 流式输出（SSE 边生成边显示），带「停止」按钮
 //       · 回答按 Markdown 渲染，公式交给 KaTeX —— 与文本框批注同一套 LaTeX 引擎
@@ -47,7 +47,7 @@
     const WELCOME =
         '<div class="ds-chat-welcome">' +
             '<div class="ds-chat-welcome-icon">' + whaleIconSvg(30) + '</div>' +
-            '<div class="ds-chat-welcome-title">DeepSeek 对话</div>' +
+            '<div class="ds-chat-welcome-title">AI 对话</div>' +
         '</div>';
 
     // ---------- DOM 引用 ----------
@@ -101,6 +101,115 @@
     let restoringState = false;
     let modelThinking = {};        // 模型 → 'enabled' | 'disabled' | 'low' | 'medium' | 'high' | 'omit'（来自 /api/ai-config）
     let modelCapabilities = {};
+    let webSettings = {};
+    let webSync = null;
+    let webBar, webModel, webLevel, webNotice, webSyncBtn;
+
+    function isWeb(id) { return id === 'web:gemini' || id === 'web:aistudio'; }
+
+    function requireExtension() {
+        if (document.documentElement.dataset.webChatExtension !== '1') {
+            throw new Error('请在 Edge 扩展管理页加载本项目的 tools/reader_web_chat 文件夹，然后刷新阅读器。');
+        }
+        if (!document.documentElement.dataset.webChatVersion || document.documentElement.dataset.webChatVersion === '1.1.0') {
+            throw new Error('请在 Edge 的扩展管理页重新加载「PDF 阅读器 · 网页对话」，然后刷新阅读器。');
+        }
+    }
+
+    function endBridge(state) {
+        if (!state.bridgeId) return;
+        document.dispatchEvent(new CustomEvent('reader-web-chat', {detail: {id: state.bridgeId, op: 'end'}}));
+        state.bridgeId = null;
+    }
+
+    function webChoice() {
+        return webSettings[model] || (webSettings[model] = { model: '', thinking: '', models: [] });
+    }
+
+    function webModelLabel(name) {
+        // Keep the exact website ID for selection, storage and submission.
+        if (!/^gemini-\d/i.test(name)) return name;
+        return name.split('-').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+    }
+
+    function updateWebBar() {
+        const active = isWeb(model);
+        webBar.hidden = !active;
+        thinkingBtn.hidden = active;
+        if (!active) return;
+        const cfg = webChoice();
+        webModel.replaceChildren(new Option('网页默认模型', ''));
+        for (const name of cfg.models || []) webModel.add(new Option(webModelLabel(name), name));
+        webModel.value = cfg.model || '';
+        webModel.title = cfg.model || '使用网页当前模型，点右侧同步按钮获取可选模型';
+        webLevel.replaceChildren(new Option('默认思考', ''));
+        const levels = model === 'web:gemini'
+            ? {low: '低', medium: '中', high: '高'}
+            : {minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高'};
+        for (const [key, label] of Object.entries(levels)) webLevel.add(new Option('思考 · ' + label, key));
+        webLevel.value = cfg.thinking || '';
+    }
+
+    function lockWebBar() {
+        webModel.disabled = webLevel.disabled = streaming || !!webSync;
+        webBar.querySelector('#ds-web-login').disabled = streaming;
+        modelBtn.disabled = webSyncBtn.disabled = streaming;
+        webSyncBtn.title = webSync ? '正在同步，点击取消' : '同步网页模型';
+        webSyncBtn.setAttribute('aria-label', webSyncBtn.title);
+        webSyncBtn.classList.toggle('is-syncing', !!webSync);
+    }
+
+    function cancelWebSync() {
+        if (!webSync) return;
+        webSync.abort();
+        webSync = null;
+        lockWebBar();
+    }
+
+    async function webAction(action) {
+        if (streaming || !isWeb(model)) return;
+        if (action === 'login') {
+            cancelWebSync();
+            const url = model === 'web:gemini' ? 'https://gemini.google.com/app' : 'https://aistudio.google.com/prompts/new_chat';
+            window.open(url, '_blank', 'noopener,noreferrer');
+            return;
+        }
+        if (webSync) return;
+        const selected = model;
+        const state = {};
+        const controller = webSync = new AbortController();
+        lockWebBar();
+        webNotice.textContent = '';
+        try {
+            requireExtension();
+            const response = await fetch('/api/web-chat', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({ model: selected, action: action, stream: true })
+            });
+            if (!response.ok) throw new Error('网页对话暂不可用，请重启本目录阅读器。');
+            await consumeStream(response, state);
+            if (!state.completed || !state.models) throw new Error('未收到完整的网页模型列表。');
+            if (controller.signal.aborted || selected !== model) return;
+            const cfg = webChoice();
+            cfg.models = state.models;
+            const missing = cfg.model && !cfg.models.includes(cfg.model);
+            if (missing) cfg.model = '';
+            webNotice.textContent = missing ? '原模型不可用，请重新选择。' : '';
+            updateWebBar();
+            saveState();
+            webSyncBtn.classList.add('is-synced');
+            setTimeout(() => webSyncBtn.classList.remove('is-synced'), 1200);
+        } catch (err) {
+            if (!controller.signal.aborted) webNotice.textContent = err.message || '无法读取网页，请重新登录。';
+        } finally {
+            endBridge(state);
+            if (webSync === controller) {
+                webSync = null;
+                lockWebBar();
+            }
+        }
+    }
 
     // ---------- PDF 选页抽屉状态 ----------
     let pdfPickerOpen = false;
@@ -127,6 +236,7 @@
 
     function syncThinkingAvailability() {
         if (!thinkingBtn) return;
+        if (isWeb(model)) return;
         const allowed = thinkingAllowed();
         thinkingBtn.disabled = !allowed;
         if (allowed) {
@@ -157,9 +267,15 @@
                 const gemini = providers[id] === 'chat_gemini';
                 return {id: id, label: id, hint: gemini ? 'Gemini · 独立接口' : (i ? '可选模型' : '管理工具 · 默认模型')};
             });
+            for (const site of cfg.web_chat || []) {
+                if (isWeb(site.id)) MODELS.push({id: site.id, label: site.label, hint: '网页 · 免 API Key'});
+            }
             buildModelMenu();
             apiRevision = cfg.revision;
-            if (changed) {
+            if (isWeb(model)) {
+                if (!MODELS.some(m => m.id === model)) throw new Error('当前服务不支持网页版，请重启本目录阅读器。');
+                setModel(model);
+            } else if (changed) {
                 setModel(cfg.model);
                 setThinking(isThinkingModeEnabled(modelThinking[model] || cfg.thinking));
             } else if (!MODELS.some(function (m) { return m.id === model; })) {
@@ -774,7 +890,7 @@
         panel.className = 'ds-chat-panel';
         panel.innerHTML =
             '<div class="ds-chat-header" id="ds-chat-header">' +
-                '<span class="ds-chat-brand" title="DeepSeek 对话">' + whaleIconSvg(17) + '</span>' +
+                '<span class="ds-chat-brand" title="AI 对话">' + whaleIconSvg(17) + '</span>' +
                 '<div class="ds-chat-model-wrap">' +
                     '<button type="button" class="ds-chat-model" id="ds-chat-model-btn" title="切换模型">' +
                         '<span id="ds-chat-model-label">V4.1 Flash</span>' +
@@ -800,6 +916,20 @@
                 '<button type="button" class="ds-chat-hbtn ds-chat-hbtn-close" id="ds-chat-close-btn" title="关闭对话 (D / Esc)">' +
                     '<i class="ph ph-x"></i>' +
                 '</button>' +
+            '</div>' +
+            '<div id="ds-web-bar" role="group" aria-label="网页对话设置" hidden>' +
+                '<div class="ds-web-fields">' +
+                    '<label class="ds-web-field"><i class="ph ph-stack" aria-hidden="true"></i>' +
+                        '<select id="ds-web-model" aria-label="网页模型"></select>' +
+                        '<i class="ph ph-caret-down" aria-hidden="true"></i></label>' +
+                    '<label class="ds-web-field"><i class="ph ph-brain" aria-hidden="true"></i>' +
+                        '<select id="ds-web-thinking" aria-label="思考强度" title="思考强度以当前网页模型支持的档位为准"></select>' +
+                        '<i class="ph ph-caret-down" aria-hidden="true"></i></label>' +
+                '</div>' +
+                '<button type="button" id="ds-web-sync" class="ds-chat-hbtn" title="同步网页模型" aria-label="同步网页模型">' +
+                    '<i class="ph ph-arrows-clockwise"></i><i class="ph ph-check"></i><i class="ph ph-x"></i></button>' +
+                '<button type="button" id="ds-web-login" class="ds-chat-hbtn" title="在新标签页登录或检查账号" aria-label="登录网页账号"><i class="ph ph-user-circle"></i></button>' +
+                '<div id="ds-web-notice" role="status"></div>' +
             '</div>' +
             '<div class="ds-chat-stage">' +
                 '<div class="ds-chat-body custom-scrollbar" id="ds-chat-body">' + WELCOME + '</div>' +
@@ -857,6 +987,11 @@
         fontOutBtn = panel.querySelector('#ds-chat-font-out-btn');
         fontInBtn = panel.querySelector('#ds-chat-font-in-btn');
         thinkingBtn = panel.querySelector('#ds-chat-thinking-btn');
+        webBar = panel.querySelector('#ds-web-bar');
+        webModel = panel.querySelector('#ds-web-model');
+        webLevel = panel.querySelector('#ds-web-thinking');
+        webNotice = panel.querySelector('#ds-web-notice');
+        webSyncBtn = panel.querySelector('#ds-web-sync');
         clearBtn = panel.querySelector('#ds-chat-clear-btn');
         shortcutBtn = panel.querySelector('#ds-chat-shortcut-btn');
         closeBtn = panel.querySelector('#ds-chat-close-btn');
@@ -895,6 +1030,7 @@
                 e.stopPropagation();
                 setModel(btn.dataset.model);
                 modelMenu.classList.remove('show');
+                if (isWeb(model) && !webChoice().models.length) webAction('models');
             });
         });
     }
@@ -911,6 +1047,12 @@
         if (model !== prevModel && modelThinking[model] !== undefined) {
             thinking = isThinkingModeEnabled(modelThinking[model]);
         }
+        if (model !== prevModel) {
+            cancelWebSync();
+            webNotice.textContent = '';
+            webSyncBtn.classList.remove('is-synced');
+        }
+        updateWebBar();
         saveState();
         syncThinkingAvailability();
     }
@@ -1304,6 +1446,7 @@
                 height: panel ? panel.style.height : '',
                 model: model,
                 apiRevision: apiRevision,
+                webSettings: webSettings,
                 thinking: thinking,
                 fontScale: fontScale,
                 // 只存纯文本历史（图片 data URL 体积太大，绝不写进 localStorage）
@@ -1365,6 +1508,7 @@
         }
         if (data.fontScale) applyFontScale(data.fontScale);
         apiRevision = data.apiRevision || '';
+        webSettings = data.webSettings || {};
         if (data.model && !MODELS.some(function (m) { return m.id === data.model; })) {
             MODELS.push({id: data.model, label: data.model, hint: '已保存的选择'});
             buildModelMenu();
@@ -1405,6 +1549,18 @@
     // 五、事件绑定
     // =========================================================================
     function bindEvents() {
+        webBar.querySelector('#ds-web-login').addEventListener('click', () => webAction('login'));
+        webSyncBtn.addEventListener('click', () => webSync ? cancelWebSync() : webAction('models'));
+        webModel.addEventListener('change', () => {
+            webChoice().model = webModel.value;
+            webModel.title = webModel.value || '使用网页当前模型';
+            webNotice.textContent = '';
+            saveState();
+        });
+        webLevel.addEventListener('change', () => {
+            webChoice().thinking = webLevel.value;
+            saveState();
+        });
         closeBtn.addEventListener('click', function (e) { e.stopPropagation(); hidePanel(); });
         if (shortcutBtn) shortcutBtn.addEventListener('click', function (e) { e.stopPropagation(); hidePanel(); });
         clearBtn.addEventListener('click', function (e) {
@@ -2846,6 +3002,7 @@
     function submit() {
         const text = inputEl.value.trim();
         if (!text && !attachments.length) return;
+        if (webSync) { flashHint('正在同步模型，可点同步按钮取消'); return; }
         // 正在生成时不要把用户敲的字吞掉：提示他先停一下，输入原样留在框里
         if (streaming) {
             flashHint('正在生成回答，先点停止或等它说完');
@@ -2868,6 +3025,7 @@
 
     function setStreaming(on, hasError) {
         streaming = on;
+        lockWebBar();
         sendBtn.style.display = on ? 'none' : '';
         stopBtn.style.display = on ? '' : 'none';
         clearBtn.disabled = on;
@@ -2905,6 +3063,7 @@
 
     async function requestAssistantReply(retryTurn) {
         ensureDom();
+        cancelWebSync();
         if (!panelVisible) showPanel();
 
         // 2. 建立助手气泡并进入流式状态
@@ -2926,7 +3085,12 @@
             await refreshApiSettings();
             if (abortController.signal.aborted) throw new DOMException('Stopped', 'AbortError');
             const reqModel = model;
-            const reqThinking = thinkingAllowed() ? thinking : undefined;
+            const web = isWeb(reqModel) ? webChoice() : null;
+            const reqThinking = !web && thinkingAllowed() ? thinking : undefined;
+            if (web) {
+                requireExtension();
+                webNotice.textContent = '';
+            }
             state.model = reqModel;
             const loadingTextEl = state.bodyEl.querySelector('.ds-chat-loading span:last-child');
             if (loadingTextEl) loadingTextEl.textContent = reqThinking ? '正在深度思考…' : '正在思考…';
@@ -2938,7 +3102,8 @@
                     messages: history,
                     model: reqModel,
                     stream: true,
-                    thinking: reqThinking
+                    thinking: reqThinking,
+                    web_chat: web ? { model: web.model, thinking: web.thinking } : undefined
                 })
             });
 
@@ -2980,6 +3145,7 @@
                 }
             }
         } finally {
+            endBridge(state);
             state.alive = false;
             if (state.renderTimer) { clearTimeout(state.renderTimer); state.renderTimer = null; }
             setStreaming(false, failed);
@@ -3069,8 +3235,24 @@
         try { obj = JSON.parse(payload); } catch (e) { throw new Error('收到无法解析的回答数据，请重试。'); }
 
         if (obj.error) throw new Error(obj.error);
+        if (obj.bridge) {
+            requireExtension();
+            state.bridgeId = obj.bridge.id;
+            document.dispatchEvent(new CustomEvent('reader-web-chat', {detail: obj.bridge}));
+            return;
+        }
+        if (Array.isArray(obj.web_models)) state.models = obj.web_models;
         if (obj.done) state.completed = true;
         if (typeof obj.model === 'string') state.model = obj.model;
+        if (obj.status && !state.text) {
+            const loading = state.bodyEl.querySelector('.ds-chat-loading span:last-child');
+            if (loading) loading.textContent = obj.status;
+        }
+        // A website can replace an earlier paragraph or supply raw Markdown at the end.
+        if (typeof obj.snapshot === 'string') {
+            state.text = obj.snapshot;
+            streamTick(state);
+        }
         if (obj.reasoning) {
             state.reasoning += obj.reasoning;
             streamTick(state);
@@ -3160,11 +3342,11 @@
         toolbarBtn.classList.toggle('is-error', chatStatus === 'error');
         toolbarBtn.dataset.chatStatus = chatStatus;
         if (chatStatus === 'streaming') {
-            toolbarBtn.title = 'DeepSeek 对话 · 正在回答… (可粘贴图片 · D)';
+            toolbarBtn.title = 'AI 对话 · 正在回答… (可粘贴图片 · D)';
         } else if (chatStatus === 'error') {
-            toolbarBtn.title = 'DeepSeek 对话 · 回答出错 (可粘贴图片 · D)';
+            toolbarBtn.title = 'AI 对话 · 回答出错 (可粘贴图片 · D)';
         } else {
-            toolbarBtn.title = 'DeepSeek 对话 (可粘贴图片 · D)';
+            toolbarBtn.title = 'AI 对话 (可粘贴图片 · D)';
         }
     }
 

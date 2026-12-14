@@ -15,6 +15,7 @@ from app.services import (
     bilibili_service,
     window_service,
     pdf_meta_service,
+    web_chat,
 )
 import api_settings
 
@@ -72,6 +73,8 @@ def handle_ai_config(handler):
                 if fid != 'chat':
                     public['models'] = public['models'] + [mid]
         public['revision'] = hashlib.sha256(json.dumps(public, sort_keys=True).encode()).hexdigest()[:16]
+        # Keep website choices separate from configured API model IDs and revisions.
+        public['web_chat'] = web_chat.choices()
         # Formula labels do not affect the chat revision or reset its selected model.
         document = api_settings.load_document() or api_settings.legacy_document()
         public['formula_models'] = {
@@ -476,12 +479,22 @@ def handle_chat(handler):
         handler._json_response(400, {'ok': False, 'error': '请求体解析失败'})
         return
 
+    if not isinstance(req_data, dict):
+        handler._json_response(400, {'ok': False, 'error': '对话请求格式错误'})
+        return
     messages, err = handler._validate_chat_messages(req_data.get('messages'))
     if err:
         handler._json_response(400, {'ok': False, 'error': err})
         return
 
-    cfg, model = _chat_config_for(handler, req_data.get('model'))
+    requested = req_data.get('model')
+    if 'web_chat' in req_data or (isinstance(requested, str) and requested.startswith('web:')):
+        # Never dispatch a failed/stale website selection to the default paid API.
+        providers = dict(_chat_providers(handler))
+        prompt = providers.get('chat_gemini', {}).get('prompt') or providers['chat']['prompt']
+        web_chat.handle_chat(handler, req_data, messages, prompt)
+        return
+    cfg, model = _chat_config_for(handler, requested)
     handler._active_chat_config = cfg
     thinking = req_data.get('thinking') if isinstance(req_data.get('thinking'), bool) else None
     try:
@@ -842,6 +855,8 @@ POST_ROUTES = {
     '/api/render-tikz': handle_render_tikz,
     '/api/translate': handle_translate,
     '/api/chat': handle_chat,
+    '/api/web-chat': web_chat.handle_action,
+    '/api/web-chat/result': web_chat.handle_result,
     '/api/page-grid': handle_page_grid,
     '/api/open-folder': handle_open_folder,
     '/api/check-folder': handle_check_folder,

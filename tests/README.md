@@ -270,3 +270,11 @@ node tests/reader-performance.cjs compare
 - `node tests/reader-lifecycle.cjs` 检查切换文档、草稿版本冲突、并发保存、窗口退出与手机配对。
 - `python -B tests/reader-soak.py` 使用合成 PDF 循环切换文档、保存、打开子窗口和切换工具。默认 32 轮，可设置 `READER_SOAK_ROUNDS` 增加轮数。
 - `node tests/reader-shutdown.cjs` 使用模拟服务验证退出流程。显式加 `--native` 才运行 Windows 原生窗口关闭测试。
+
+## Edge 网页对话
+
+- `python -B tests/test_web_chat.py` 检查本地路由、提示词、会话隔离、回答收尾、TikZ 截断和窗口定位。
+- `node tests/reader-web-chat.cjs` 检查模型栏、窄窗口、停止和取消同步，以及流式 Markdown、公式与 TikZ。
+- `node tests/reader-web-extension.cjs` 在临时无头 Edge 中加载扩展，用模拟网页验证窗口定位、焦点、两种来源和关闭清理。可设置 `READER_TEST_SCALE` 检查系统缩放下的窗口位置。
+
+这些测试使用独立端口和模拟网页，无需登录。
