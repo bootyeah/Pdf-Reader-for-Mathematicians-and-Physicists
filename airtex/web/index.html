@@ -755,6 +755,7 @@
     undo = pages[pageIndex].undo || penHistory();
     view = pages[pageIndex].view || { x: 0, y: 0, scale: 0 };
     selection = null; selectionDrag = null; navigation = null; navigating = false;
+    liveStrokeCancel();
     drawing = null; lastPt = null; activeTouchId = null; activeTouchIsStylus = false; guardMouseDown = false;
     pageTouchBlocked = heldTouch;
     pendingRecognition = ""; lastLatex = ""; $("err").className = "";
@@ -783,6 +784,120 @@
   var eraseUndo = [], inputDown = false;
   var drawing = null;       // 当前正在画的笔迹
   var erased = false;       // 本次擦除动作是否删掉过东西
+  var liveStrokeSeq = 0;    // 实时书写笔迹增量流序号（落笔即推、无需等抬笔）
+  var activeLiveStroke = null;
+  var liveFlushTimer = 0;
+  var lastLiveFlushTs = 0;
+  var LIVE_FLUSH_MS = 20;
+
+  function roundPt(p) {
+    return [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100];
+  }
+  function liveStrokeFlush(forceStart) {
+    if (liveFlushTimer) { clearTimeout(liveFlushTimer); liveFlushTimer = 0; }
+    if (!activeLiveStroke || !drawing || locked()) return;
+    if (!ws || !wsReady || ws.readyState !== 1) return;
+    // 网络拥塞背压：缓冲区堆积时暂缓发送，后续合并所有增量点避免滞后雪崩
+    if (!forceStart && ws.bufferedAmount > 32768) {
+      liveFlushTimer = setTimeout(function () { liveFlushTimer = 0; liveStrokeFlush(false); }, 40);
+      return;
+    }
+    var total = drawing.p.length;
+    if (total <= activeLiveStroke.sentCount) return;
+    var chunk = [];
+    for (var i = activeLiveStroke.sentCount; i < total; i++) chunk.push(roundPt(drawing.p[i]));
+    var ok = false;
+    if (activeLiveStroke.sentCount === 0) {
+      ok = send({
+        type: "live", op: "start", id: activeLiveStroke.id,
+        pageId: activeLiveStroke.pageId, scene: activeLiveStroke.scene,
+        sidecarPage: activeLiveStroke.sidecarPage,
+        docSize: [activeLiveStroke.docW, activeLiveStroke.docH],
+        k: activeLiveStroke.k, c: activeLiveStroke.c, w: activeLiveStroke.w, p: chunk
+      });
+    } else {
+      ok = send({
+        type: "live", op: "pts", id: activeLiveStroke.id,
+        pageId: activeLiveStroke.pageId, scene: activeLiveStroke.scene,
+        sidecarPage: activeLiveStroke.sidecarPage, p: chunk
+      });
+    }
+    if (ok) {
+      activeLiveStroke.sentCount = total;
+      lastLiveFlushTs = Date.now();
+    }
+  }
+  function liveStrokeStart(stroke) {
+    liveStrokeCancel();
+    if (locked() || !stroke) return;
+    activeLiveStroke = {
+      id: ++liveStrokeSeq,
+      pageId: currentPageId(),
+      scene: serverScene,
+      sidecarPage: isSidecar() ? sidecarPage : 0,
+      docW: doc.w,
+      docH: doc.h,
+      k: stroke.k || "pen",
+      c: stroke.c || "#111111",
+      w: stroke.w || 3,
+      sentCount: 0
+    };
+    liveStrokeFlush(true);
+  }
+  function liveStrokeScheduleFlush() {
+    if (!activeLiveStroke || !drawing || locked()) return;
+    if (liveFlushTimer) return;
+    var elapsed = Date.now() - lastLiveFlushTs;
+    if (elapsed >= LIVE_FLUSH_MS) {
+      liveStrokeFlush(false);
+    } else {
+      liveFlushTimer = setTimeout(function () {
+        liveFlushTimer = 0;
+        liveStrokeFlush(false);
+      }, LIVE_FLUSH_MS - elapsed);
+    }
+  }
+  function liveStrokeCommit(stroke, commitUpdateId) {
+    if (liveFlushTimer) { clearTimeout(liveFlushTimer); liveFlushTimer = 0; }
+    var live = activeLiveStroke;
+    activeLiveStroke = null;
+    if (!live || locked() || !stroke || !stroke.p.length) return;
+    var chunk = [];
+    for (var i = live.sentCount; i < stroke.p.length; i++) chunk.push(roundPt(stroke.p[i]));
+    if (live.sentCount > 0) {
+      send({
+        type: "live", op: "commit", id: live.id,
+        pageId: live.pageId, scene: live.scene, sidecarPage: live.sidecarPage,
+        updateId: commitUpdateId, p: chunk
+      });
+    } else if (chunk.length) {
+      send({
+        type: "live", op: "commit", id: live.id,
+        pageId: live.pageId, scene: live.scene, sidecarPage: live.sidecarPage,
+        docSize: [live.docW, live.docH], k: live.k, c: live.c, w: live.w,
+        updateId: commitUpdateId, p: chunk
+      });
+    }
+  }
+  function liveStrokeCancel() {
+    if (liveFlushTimer) { clearTimeout(liveFlushTimer); liveFlushTimer = 0; }
+    var live = activeLiveStroke;
+    activeLiveStroke = null;
+    if (live && live.sentCount > 0) {
+      send({
+        type: "live", op: "cancel", id: live.id,
+        pageId: live.pageId, scene: live.scene, sidecarPage: live.sidecarPage
+      });
+    }
+  }
+  function liveStrokeClearPage() {
+    liveStrokeCancel();
+    send({
+      type: "live", op: "clear_page",
+      pageId: currentPageId(), scene: serverScene,
+      sidecarPage: isSidecar() ? sidecarPage : 0
+    });
+  }
   var penColor = "#111111";
   var colorButtons = Array.from($("colorPalette").querySelectorAll("button"));
   try {
@@ -1042,6 +1157,7 @@
     mode = next;
     if (locked()) {
       // 停笔、放弃正在画的一笔；本地笔迹原样留着，切回来接着写
+      liveStrokeCancel();
       drawing = null;
       lastPt = null;
       activeTouchId = null; activeTouchIsStylus = false; guardMouseDown = false;
@@ -1209,6 +1325,7 @@
     } else if (Math.abs(selectionDrag.dx) + Math.abs(selectionDrag.dy) > .001) {
       recordUndo({ kind: "move", indices: selection.indices.slice(), dx: selectionDrag.dx, dy: selectionDrag.dy });
       selectionDrag = null;
+      liveStrokeClearPage();
       dirty = true; queueSync();
     }
     selectionDrag = null; redraw();
@@ -1657,6 +1774,7 @@
 
   function cancelPreview() {
     eraserRing.hidden = true;
+    liveStrokeCancel();
     drawing = null; lastPt = null;
     if (selectionDrag && selectionDrag.kind === "move") {
       selection.indices.forEach(function (i, n) { doc.strokes[i].p = selectionDrag.original[n]; });
@@ -1789,6 +1907,7 @@
     }
     drawing = { k: "pen", c: penColor, w: penWidth, p: [xy] };
     lastPt = xy;
+    liveStrokeStart(drawing);
     e.preventDefault();
   }
 
@@ -1848,6 +1967,7 @@
     if (dx * dx + dy * dy < 1.2) { e.preventDefault(); return; }
     drawing.p.push(xy);
     lastPt = xy;
+    liveStrokeScheduleFlush();
     var n = drawing.p.length;
     if (n >= 2) {
       ctx.save();
@@ -1888,7 +2008,7 @@
     guardMouseDown = false;
     inputDown = false;
     eraserRing.hidden = true;
-    if (locked()) { drawing = null; lastPt = null; return; }
+    if (locked()) { liveStrokeCancel(); drawing = null; lastPt = null; return; }
     if (regionRecogMode) { finishRegionRecog(); return; }
     if (selecting) { finishSelection(); return; }
     if (eraser) {
@@ -1896,6 +2016,7 @@
       if (erased) {
         erased = false;
         recordUndo({ kind: "erase", removed: eraseUndo }); eraseUndo = [];
+        liveStrokeClearPage();
         dirty = true;
         redraw();
         queueSync();
@@ -1908,7 +2029,11 @@
       recordUndo({ kind: "add", index: doc.strokes.length });
       doc.strokes.push(drawing);
       dirty = true;
+      var commitUpdateId = editVersion + 1;
+      liveStrokeCommit(drawing, commitUpdateId);
       queueSync();
+    } else {
+      liveStrokeCancel();
     }
     drawing = null;
     lastPt = null;
@@ -2000,6 +2125,10 @@
       lastWsMessage = Date.now();
       setStatus(locked() ? "电脑鼠标手写中" : "已连接", true);
       send({ type: "hello", client: CLIENT_ID, device: navigator.userAgent });
+      if (drawing && activeLiveStroke && !locked()) {
+        activeLiveStroke.sentCount = 0;
+        liveStrokeFlush(true);
+      }
       if ((dirty || syncQueue.length) && !locked()) syncNow();
     };
     ws.onmessage = function (ev) {
@@ -2157,6 +2286,7 @@
         ? { w: msg.doc.w || doc.w, h: msg.doc.h || doc.h, infinite: true, strokes: msg.doc.strokes.slice() }
         : { w: doc.w, h: doc.h, infinite: true, strokes: [] };
       if (doc.strokes.length || nextDoc.strokes.length || dirty || drawing || inputDown) {
+        liveStrokeCancel();
         drawing = null; lastPt = null; editVersion++;
         pendingRecognition = ""; pendingRegionDoc = null;
         adopt(nextDoc);
@@ -2516,6 +2646,7 @@
         doc.strokes[index].p = doc.strokes[index].p.map(function (p) { return [p[0] - entry.dx, p[1] - entry.dy]; });
       });
     }
+    liveStrokeClearPage();
     dirty = true;
     redraw();
     queueSync();
@@ -2531,6 +2662,7 @@
     doc.strokes = [];
     redo = [];
     undo = [];
+    liveStrokeClearPage();
     dirty = true;
     lastLatex = "";
     $("err").className = "";
@@ -2659,8 +2791,10 @@
     get pageId() { return currentPageId(); },
     get mode() { return mode; },
     get locked() { return locked(); },
+    get liveActive() { return !!activeLiveStroke; },
     clear: function () {
       cancelPreview(); selection = null; doc.strokes = []; undo = []; redo = [];
+      liveStrokeClearPage();
       dirty = true; redraw(); queueSync();
     }
   };

@@ -18,11 +18,13 @@
     }
     const sessions = new Set();
     class Session {
-        constructor({ purpose = 'formula', engine, change, error, active = () => true,
+        constructor({ purpose = 'formula', engine, change, live = null, error, active = () => true,
                       context = null, sidecarTrack = false }) {
-            Object.assign(this, { purpose, engine, change, error, active, context, sidecarTrack });
+            Object.assign(this, { purpose, engine, change, live, error, active, context, sidecarTrack });
             this.id = ''; this.generation = 0; this.timer = null; this.starting = null;
             this.state = {}; this.pairing = null; this.sidecarDocSeq = 0;
+            this.liveStrokes = new Map();
+            this.clientCommittedUpdates = new Map();
             this.ws = null; this.wsUrl = ''; this.wsRetryTimer = null;
             this.connection = 'lan'; this.switching = false;
             this.connectionKey = 'pdf_reader_phone_connection_' + purpose;
@@ -77,6 +79,175 @@
                 try { old.onclose = old.onmessage = old.onerror = null; old.close(); } catch (_) {}
             }
             this.wsUrl = '';
+            if (this.liveStrokes.size > 0) {
+                this.liveStrokes.clear();
+                this._emitLive({ all: true });
+            }
+        }
+        _emitLive(info) {
+            if (typeof this.live === 'function') {
+                try { this.live(info || { all: true }); } catch (err) { console.error(err); }
+            }
+        }
+        _pruneStaleLive(now = Date.now()) {
+            let changed = false;
+            for (const [k, entry] of this.liveStrokes) {
+                if (now - entry.updatedAt > 30000) {
+                    this.liveStrokes.delete(k);
+                    changed = true;
+                }
+            }
+            while (this.liveStrokes.size > 32) {
+                const oldestKey = this.liveStrokes.keys().next().value;
+                this.liveStrokes.delete(oldestKey);
+                changed = true;
+            }
+            return changed;
+        }
+        _clearLiveByFilter({ pageId = '', scene = '', sidecarPage = 0, client = '', committedOnly = false, maxUpdateId = null } = {}) {
+            let removed = false;
+            for (const [k, entry] of this.liveStrokes) {
+                if (committedOnly && !entry.committed) continue;
+                if (client && entry.client !== client) continue;
+                if (maxUpdateId !== null && entry.commitUpdateId !== null && entry.commitUpdateId > maxUpdateId) continue;
+                let match = true;
+                if (pageId) {
+                    match = (!entry.pageId || entry.pageId === pageId);
+                } else if (scene === 'sidecar' && sidecarPage > 0) {
+                    match = (entry.scene === 'sidecar' && entry.sidecarPage === sidecarPage);
+                } else if (scene === 'board') {
+                    match = (entry.scene !== 'sidecar');
+                }
+                if (match) {
+                    this.liveStrokes.delete(k);
+                    removed = true;
+                }
+            }
+            return removed;
+        }
+        clearLocalLiveStrokes(filter = {}) {
+            if (this._clearLiveByFilter(filter)) {
+                this._emitLive(filter.pageId || filter.sidecarPage || filter.scene ? filter : { all: true });
+            }
+        }
+        getLiveStrokes(filter = {}) {
+            if (!this.liveStrokes.size) return [];
+            this._pruneStaleLive();
+            if (!this.liveStrokes.size) return [];
+            const wantScene = filter?.scene || '';
+            const wantSidecarPage = Number(filter?.sidecarPage) || 0;
+            const wantPageId = filter?.pageId || '';
+            const out = [];
+            for (const entry of this.liveStrokes.values()) {
+                if (!entry.p?.length) continue;
+                if (wantScene === 'sidecar') {
+                    if (entry.scene !== 'sidecar' || entry.sidecarPage !== wantSidecarPage) continue;
+                } else if (wantScene === 'board') {
+                    if (entry.scene === 'sidecar') continue;
+                    if (wantPageId && entry.pageId && entry.pageId !== wantPageId) continue;
+                }
+                out.push(entry);
+            }
+            return out;
+        }
+        applyLive(msg) {
+            if (!msg || this.state.mode === 'pc') return;
+            const op = msg.op;
+            const client = String(msg.client || '');
+            const id = msg.id !== undefined && msg.id !== null ? String(msg.id) : '';
+            const rawPid = typeof msg.pageId === 'string' ? msg.pageId : '';
+            let scene = msg.scene === 'sidecar' || rawPid.startsWith('sidecar:') ? 'sidecar' : (msg.scene === 'board' ? 'board' : (this.state.scene || 'board'));
+            let sidecarPage = Number(msg.sidecarPage) || 0;
+            if (rawPid.startsWith('sidecar:')) {
+                scene = 'sidecar';
+                sidecarPage = Number(rawPid.split(':')[1]) || sidecarPage;
+            }
+            const pageId = rawPid || (scene === 'sidecar' && sidecarPage > 0 ? `sidecar:${sidecarPage}` : '');
+            const info = { scene, sidecarPage, pageId };
+
+            if (op === 'clear_page') {
+                if (this._clearLiveByFilter({ pageId, scene, sidecarPage, client })) {
+                    this._emitLive(info);
+                }
+                return;
+            }
+            if (!id) return;
+            const key = `${client}:${id}`;
+            if (op === 'cancel') {
+                const prev = this.liveStrokes.get(key);
+                if (this.liveStrokes.delete(key)) {
+                    this._emitLive(prev ? { scene: prev.scene, sidecarPage: prev.sidecarPage, pageId: prev.pageId } : info);
+                }
+                return;
+            }
+            const now = Date.now();
+            if (op === 'start') {
+                if (!Array.isArray(msg.p) || !msg.p.length) return;
+                this.liveStrokes.set(key, {
+                    key, id, client, pageId, scene, sidecarPage,
+                    docSize: Array.isArray(msg.docSize) && msg.docSize.length >= 2 ? [Number(msg.docSize[0]) || 1000, Number(msg.docSize[1]) || 700] : null,
+                    k: msg.k === 'eraser' ? 'eraser' : 'pen',
+                    c: typeof msg.c === 'string' && msg.c ? msg.c : '#111111',
+                    w: Number(msg.w) || 3,
+                    p: msg.p.map(pt => [pt[0], pt[1]]),
+                    committed: false,
+                    commitUpdateId: null,
+                    updatedAt: now
+                });
+                this._pruneStaleLive(now);
+                this._emitLive(info);
+                return;
+            }
+            if (op === 'pts') {
+                const entry = this.liveStrokes.get(key);
+                if (!entry || !Array.isArray(msg.p) || !msg.p.length) return;
+                for (let i = 0; i < msg.p.length; i++) {
+                    const pt = msg.p[i];
+                    if (Array.isArray(pt) && pt.length >= 2) entry.p.push([pt[0], pt[1]]);
+                }
+                entry._bbox = null;
+                entry.updatedAt = now;
+                this._emitLive({ scene: entry.scene, sidecarPage: entry.sidecarPage, pageId: entry.pageId });
+                return;
+            }
+            if (op === 'commit') {
+                const updateId = Number.isInteger(msg.updateId) ? msg.updateId : null;
+                const lastUid = client ? this.clientCommittedUpdates.get(client) : undefined;
+                if (updateId !== null && Number.isInteger(lastUid) && updateId <= lastUid) {
+                    const prev = this.liveStrokes.get(key);
+                    if (this.liveStrokes.delete(key)) {
+                        this._emitLive(prev ? { scene: prev.scene, sidecarPage: prev.sidecarPage, pageId: prev.pageId } : info);
+                    }
+                    return;
+                }
+                let entry = this.liveStrokes.get(key);
+                if (!entry && Array.isArray(msg.p) && msg.p.length) {
+                    entry = {
+                        key, id, client, pageId, scene, sidecarPage,
+                        docSize: Array.isArray(msg.docSize) && msg.docSize.length >= 2 ? [Number(msg.docSize[0]) || 1000, Number(msg.docSize[1]) || 700] : null,
+                        k: msg.k === 'eraser' ? 'eraser' : 'pen',
+                        c: typeof msg.c === 'string' && msg.c ? msg.c : '#111111',
+                        w: Number(msg.w) || 3,
+                        p: [],
+                        committed: true,
+                        commitUpdateId: updateId,
+                        updatedAt: now
+                    };
+                    this.liveStrokes.set(key, entry);
+                }
+                if (!entry) return;
+                if (Array.isArray(msg.p) && msg.p.length) {
+                    for (let i = 0; i < msg.p.length; i++) {
+                        const pt = msg.p[i];
+                        if (Array.isArray(pt) && pt.length >= 2) entry.p.push([pt[0], pt[1]]);
+                    }
+                    entry._bbox = null;
+                }
+                entry.committed = true;
+                entry.commitUpdateId = updateId;
+                entry.updatedAt = now;
+                this._emitLive({ scene: entry.scene, sidecarPage: entry.sidecarPage, pageId: entry.pageId });
+            }
         }
         connectWs(wsUrl, generation = this.generation) {
             if (!wsUrl || typeof WebSocket !== 'function' || generation !== this.generation || !this.id) return;
@@ -90,6 +261,10 @@
                 if (this.ws !== sock || generation !== this.generation || !this.id) return;
                 let msg;
                 try { msg = JSON.parse(ev.data); } catch (_) { return; }
+                if (msg?.type === 'live') {
+                    this.applyLive(msg);
+                    return;
+                }
                 if (msg?.type !== 'state') return;
                 if (Number.isFinite(msg.seq) && msg.seq < (this.state.seq ?? -1)) return;
                 this.applyState(msg, true);
@@ -97,6 +272,10 @@
             sock.onclose = () => {
                 if (this.ws !== sock) return;
                 this.ws = null;
+                if (this.liveStrokes.size > 0) {
+                    this.liveStrokes.clear();
+                    this._emitLive({ all: true });
+                }
                 if (generation === this.generation && this.id && wsUrl) {
                     this.wsRetryTimer = setTimeout(() => this.connectWs(wsUrl, generation), 2500);
                 }
@@ -104,11 +283,98 @@
             sock.onerror = () => {};
         }
         applyState(payload, fromWs = false) {
-            // sidecarDocs 是一次性增量快照，绝不持久化进 this.state；
+            // sidecarDocs 与实时笔迹控制字段都是一次性增量元数据，绝不持久化进 this.state；
             // 否则后续切页或退出映射时会把旧快照反复回放，导致非当前页只剩早先一部分笔迹。
-            const { sidecarDocs, ...rest } = payload;
+            const {
+                sidecarDocs,
+                liveStrokes: initLiveStrokes,
+                committedClient,
+                committedUpdateId,
+                committedPageId,
+                liveClearedPage,
+                ...rest
+            } = payload;
+            const prevRev = this.state.rev ?? -1;
+            const prevClearedSeq = this.state.clearedSeq ?? 0;
             const prevSidecarSeq = this.sidecarDocSeq;
             const hasDelta = !!(sidecarDocs && typeof sidecarDocs === 'object');
+            let liveDirty = false;
+            if (payload.mode === 'pc' && this.liveStrokes.size > 0) {
+                this.liveStrokes.clear();
+                liveDirty = true;
+            }
+            if (payload.cleared || (Number.isFinite(payload.clearedSeq) && payload.clearedSeq > prevClearedSeq)) {
+                const pid = payload.pageId || (payload.scene === 'sidecar' && payload.sidecarPage > 0 ? `sidecar:${payload.sidecarPage}` : '');
+                if (this._clearLiveByFilter({ pageId: pid, scene: payload.scene || '', sidecarPage: payload.sidecarPage || 0 })) {
+                    liveDirty = true;
+                }
+            }
+            if (typeof liveClearedPage === 'string') {
+                const scPage = liveClearedPage.startsWith('sidecar:') ? Number(liveClearedPage.split(':')[1]) || 0 : 0;
+                if (this._clearLiveByFilter({ pageId: liveClearedPage, scene: scPage > 0 ? 'sidecar' : 'board', sidecarPage: scPage })) {
+                    liveDirty = true;
+                }
+            }
+            if (typeof committedClient === 'string' && committedClient && Number.isInteger(committedUpdateId)) {
+                const prevUid = this.clientCommittedUpdates.get(committedClient) ?? -1;
+                if (committedUpdateId > prevUid) this.clientCommittedUpdates.set(committedClient, committedUpdateId);
+                const cPid = typeof committedPageId === 'string' ? committedPageId : '';
+                if (this._clearLiveByFilter({
+                    client: committedClient,
+                    pageId: cPid,
+                    committedOnly: true,
+                    maxUpdateId: committedUpdateId
+                })) {
+                    liveDirty = true;
+                }
+            } else if (payload.doc && Number.isFinite(payload.rev) && payload.rev > prevRev) {
+                const pid = (typeof committedPageId === 'string' && committedPageId)
+                    || payload.pageId
+                    || (payload.scene === 'sidecar' && payload.sidecarPage > 0 ? `sidecar:${payload.sidecarPage}` : '');
+                if (this._clearLiveByFilter({
+                    pageId: pid,
+                    scene: payload.scene || '',
+                    sidecarPage: payload.sidecarPage || 0,
+                    committedOnly: true
+                })) {
+                    liveDirty = true;
+                }
+            }
+            if (hasDelta) {
+                for (const pStr of Object.keys(sidecarDocs)) {
+                    const p = Number(pStr);
+                    if (Number.isInteger(p) && p > 0) {
+                        if (this._clearLiveByFilter({ pageId: `sidecar:${p}`, scene: 'sidecar', sidecarPage: p, committedOnly: true })) {
+                            liveDirty = true;
+                        }
+                    }
+                }
+            }
+            if (Array.isArray(initLiveStrokes) && initLiveStrokes.length) {
+                const now = Date.now();
+                for (const st of initLiveStrokes) {
+                    if (!st || !st.id || !Array.isArray(st.p) || !st.p.length) continue;
+                    const client = String(st.client || '');
+                    const key = `${client}:${st.id}`;
+                    this.liveStrokes.set(key, {
+                        key,
+                        id: String(st.id),
+                        client,
+                        pageId: String(st.pageId || ''),
+                        scene: st.scene === 'sidecar' ? 'sidecar' : 'board',
+                        sidecarPage: Number(st.sidecarPage) || 0,
+                        docSize: Array.isArray(st.docSize) ? st.docSize.slice(0, 2) : null,
+                        k: st.k === 'eraser' ? 'eraser' : 'pen',
+                        c: typeof st.c === 'string' && st.c ? st.c : '#111111',
+                        w: Number(st.w) || 3,
+                        p: st.p.map(pt => [pt[0], pt[1]]),
+                        committed: !!st.committed,
+                        commitUpdateId: Number.isInteger(st.commitUpdateId) ? st.commitUpdateId : null,
+                        updatedAt: now
+                    });
+                    liveDirty = true;
+                }
+            }
             if (Number.isFinite(payload.sidecarDocSeq)) {
                 if (!fromWs || hasDelta) {
                     this.sidecarDocSeq = Math.max(this.sidecarDocSeq, payload.sidecarDocSeq);
@@ -126,6 +392,7 @@
             }
             this.state = { ...this.state, ...rest };
             this.change(hasDelta ? { ...this.state, sidecarDocs } : this.state, this.pairing);
+            if (liveDirty) this._emitLive({ all: true });
             if (fromWs && this.sidecarTrack && Number.isFinite(payload.sidecarDocSeq) && payload.sidecarDocSeq > this.sidecarDocSeq) {
                 this.refresh();
             }
@@ -137,6 +404,8 @@
             if (this.id) api({ action: 'close', session: this.id }).catch(() => {});
             this.id = ''; this.state = {}; this.pairing = null; this.starting = null;
             this.sidecarDocSeq = 0;
+            this.liveStrokes.clear();
+            this.clientCommittedUpdates.clear();
             this.pollGeneration = null; this.refreshPending = false; this.failures = 0;
             this.switching = false;
         }
@@ -319,6 +588,11 @@
                     } catch (err) { console.error(err); }
                 }
             },
+            live: info => {
+                for (const c of consumers.values()) {
+                    try { c.live?.(info); } catch (err) { console.error(err); }
+                }
+            },
             error: message => {
                 const activeConsumers = [...consumers.values()].filter(c => c.active?.());
                 const targets = activeConsumers.length ? activeConsumers : [pickActiveConsumer()].filter(Boolean);
@@ -330,8 +604,8 @@
         return sharedSession;
     }
 
-    function connect({ id, purpose = 'formula', engine = () => '', active = () => false, change, error }) {
-        const entry = { id, purpose, engine, active, change, error };
+    function connect({ id, purpose = 'formula', engine = () => '', active = () => false, change, live = null, error }) {
+        const entry = { id, purpose, engine, active, change, live, error };
         consumers.set(id, entry);
         const s = () => ensureSharedSession();
         return {
@@ -340,6 +614,8 @@
             get pairing() { return s().pairing; },
             get connection() { return s().connection; },
             get switching() { return s().switching; },
+            getLiveStrokes(filter) { return s().getLiveStrokes(filter); },
+            clearLocalLiveStrokes(filter) { return s().clearLocalLiveStrokes(filter); },
             async start(replace = false) {
                 lastActiveConsumerId = id;
                 const inst = s();
@@ -500,8 +776,13 @@
         drawStroke(ctx, st, { eraserMode: 'fill', eraserColor: '#ffffff' });
     }
 
-    function draw(canvas, board, whole = false, fitPadding = null) {
+    function draw(canvas, board, whole = false, fitPadding = null, liveStrokes = null) {
         if (!canvas) return;
+        const liveList = Array.isArray(liveStrokes) && liveStrokes.length ? liveStrokes : null;
+        if (!board && liveList) {
+            const sz = liveList[0]?.docSize;
+            board = { w: sz?.[0] || 900, h: sz?.[1] || 400, infinite: true, strokes: [] };
+        }
         board ||= { w: 900, h: 400, strokes: [] };
         const boardW = Math.max(1, Number(board.w) || 900);
         const boardH = Math.max(1, Number(board.h) || 400);
@@ -511,16 +792,20 @@
         const strokes = board.strokes || [];
         if (!whole || board.infinite) {
             let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-            for (let i = 0; i < strokes.length; i++) {
-                const st = strokes[i];
-                if (st.k === 'eraser') continue;
-                const b = getStrokeBBox(st);
-                if (!b) continue;
-                if (b.left < left) left = b.left;
-                if (b.top < top) top = b.top;
-                if (b.right > right) right = b.right;
-                if (b.bottom > bottom) bottom = b.bottom;
-            }
+            const scanList = list => {
+                for (let i = 0; i < list.length; i++) {
+                    const st = list[i];
+                    if (st.k === 'eraser') continue;
+                    const b = getStrokeBBox(st);
+                    if (!b) continue;
+                    if (b.left < left) left = b.left;
+                    if (b.top < top) top = b.top;
+                    if (b.right > right) right = b.right;
+                    if (b.bottom > bottom) bottom = b.bottom;
+                }
+            };
+            scanList(strokes);
+            if (liveList) scanList(liveList);
             if (Number.isFinite(left)) {
                 const margin = tightFit ? 0 : Math.max(24, Math.max(right - left, bottom - top) * .12);
                 const w = tightFit ? Math.max(60, right - left) : Math.max(120, right - left + margin * 2);
@@ -574,8 +859,9 @@
             targetCtx.restore();
         };
 
-        if (strokes.length > 1) {
-            const completedCount = strokes.length - 1;
+        const useStaticCache = liveList ? (strokes.length > 0) : (strokes.length > 1);
+        if (useStaticCache) {
+            const completedCount = liveList ? strokes.length : (strokes.length - 1);
             const geomKey = `${targetW}x${targetH}|${dpr}|${bgOuter}|${board.infinite ? 1 : 0}|${boardW}x${boardH}|${tx.toFixed(2)},${ty.toFixed(2)},${frame.x.toFixed(2)},${frame.y.toFixed(2)},${scale.toFixed(5)}`;
             let prevHash = 2166136261;
             for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
@@ -618,17 +904,24 @@
             ctx.drawImage(layer, 0, 0);
             ctx.save();
             applyBoardTransform(ctx);
-            drawSingleBoardStroke(ctx, strokes[completedCount]);
+            if (liveList) {
+                for (let i = 0; i < liveList.length; i++) drawSingleBoardStroke(ctx, liveList[i]);
+            } else {
+                drawSingleBoardStroke(ctx, strokes[completedCount]);
+            }
             ctx.restore();
             return;
         }
 
         ctx.clearRect(0, 0, targetW, targetH);
         paintBaseBackground(ctx);
-        if (strokes.length === 1) {
+        if (strokes.length === 1 || liveList) {
             ctx.save();
             applyBoardTransform(ctx);
-            drawSingleBoardStroke(ctx, strokes[0]);
+            for (let i = 0; i < strokes.length; i++) drawSingleBoardStroke(ctx, strokes[i]);
+            if (liveList) {
+                for (let i = 0; i < liveList.length; i++) drawSingleBoardStroke(ctx, liveList[i]);
+            }
             ctx.restore();
         }
     }
@@ -728,16 +1021,19 @@
         const ctx = canvas.getContext('2d');
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, targetW, targetH);
-        if (!board?.strokes?.length) return;
-        const bw = board.w || 1000, bh = board.h || 1414;
+        const strokes = board?.strokes || [];
+        const liveList = Array.isArray(options?.liveStrokes) && options.liveStrokes.length ? options.liveStrokes : null;
+        if (!strokes.length && !liveList) return;
+        const bw = board?.w || liveList?.[0]?.docSize?.[0] || 1000;
+        const bh = board?.h || liveList?.[0]?.docSize?.[1] || 1414;
         const origin = options?.withPdf ? r.width / 2 : 0;
         const sx = (r.width - origin) / bw, sy = r.height / bh;
         const mapInk = context => context.setTransform(dpr, 0, 0, dpr, origin * dpr, 0);
         const highlightSet = options?.highlightIndices instanceof Set ? options.highlightIndices : null;
 
-        if (!highlightSet && !options?.highlightBounds && board.strokes.length > 1) {
-            const strokes = board.strokes;
-            const completedCount = strokes.length - 1;
+        const useStaticCache = !highlightSet && !options?.highlightBounds && (liveList ? strokes.length > 0 : strokes.length > 1);
+        if (useStaticCache) {
+            const completedCount = liveList ? strokes.length : (strokes.length - 1);
             const geomKey = `${targetW}x${targetH}|${dpr}|${bw}x${bh}|${origin}`;
             let prevHash = 2166136261;
             for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
@@ -779,15 +1075,26 @@
             ctx.drawImage(layer, 0, 0);
             ctx.save();
             mapInk(ctx);
-            drawSingleMappedStroke(ctx, strokes[completedCount], sx, sy, null, completedCount);
+            if (liveList) {
+                for (let i = 0; i < liveList.length; i++) {
+                    drawSingleMappedStroke(ctx, liveList[i], sx, sy, null, completedCount + i);
+                }
+            } else {
+                drawSingleMappedStroke(ctx, strokes[completedCount], sx, sy, null, completedCount);
+            }
             ctx.restore();
             return;
         }
 
         ctx.save();
         mapInk(ctx);
-        for (let idx = 0; idx < board.strokes.length; idx++) {
-            drawSingleMappedStroke(ctx, board.strokes[idx], sx, sy, highlightSet, idx);
+        for (let idx = 0; idx < strokes.length; idx++) {
+            drawSingleMappedStroke(ctx, strokes[idx], sx, sy, highlightSet, idx);
+        }
+        if (liveList) {
+            for (let i = 0; i < liveList.length; i++) {
+                drawSingleMappedStroke(ctx, liveList[i], sx, sy, null, strokes.length + i);
+            }
         }
         if (options?.highlightBounds) {
             const b = options.highlightBounds;

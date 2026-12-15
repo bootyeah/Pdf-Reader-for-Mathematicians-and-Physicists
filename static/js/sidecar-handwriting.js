@@ -3,11 +3,12 @@
     const pageDocs = new Map();      // pageNum -> { w, h, infinite: true, strokes: [] }
     const pageResults = new Map();   // pageNum -> { key, latex, dismissed, scope, recogId, bounds, docSize, strokeCount, recognizedStrokes }
     const drawFrames = new Map();    // pageNum -> rAF id
+    const livePages = new Set();     // 当前或刚刚有实时笔迹的页码，确保取消/清空时能及时擦净
     const inkResizeObserver = typeof ResizeObserver === 'function'
         ? new ResizeObserver(entries => {
             for (const entry of entries) {
                 const p = Number(entry.target.closest?.('.sidecar-hw-layer')?.dataset.pageNum);
-                if (p > 0 && pageDocs.has(p)) scheduleDrawPageInk(p);
+                if (p > 0 && (pageDocs.has(p) || livePages.has(p))) scheduleDrawPageInk(p);
             }
         })
         : null;
@@ -30,6 +31,7 @@
     let katexCssPromise = null;
     let syncedSessionId = '';
     const syncedPages = new Set();
+    let lastSnapshotLayout = null;
     let regionSelectMode = false;
     let selectModeSyncPending = 0;
     let dragHighlightIndices = null;
@@ -215,6 +217,11 @@
         const wrapper = typeof ensurePdfPage === 'function'
             ? ensurePdfPage(pageNum)
             : document.getElementById(`page-wrapper-${pageNum}`);
+        let annoLayer = wrapper?.querySelector(`#annotation-layer-${pageNum}`);
+        // 若批注层尚挂着缩放手势的临时 transform，先对齐到当前 wrapper 坐标系再截图，避免批注坐标错位
+        if (wrapper && (wrapper._annotationView?._pdZooming || annoLayer?.style.transform) && typeof ensureAnnotationLayer === 'function') {
+            annoLayer = ensureAnnotationLayer(pageNum) || annoLayer;
+        }
         const dim = state.pageDimensions[pageNum - 1] || { width: 595, height: 842 };
         const scale = state.scale || 1;
         const pageW = Math.max(1, parseFloat(wrapper?.style.width) || (dim.width * scale));
@@ -231,6 +238,7 @@
         }
         const snapW = includePdf ? paperW * 2 : paperW;
         const snapScale = snapW / cssW;
+        const snapScaleY = snapH / cssH;
 
         const canvas = document.createElement('canvas');
         canvas.width = snapW;
@@ -254,7 +262,7 @@
         ctx.fillRect(0, 0, paperW, snapH);
 
         // 康奈尔横线网格（与 .sidecar-bg 32px 行距一致）
-        const lineStep = Math.max(8, 32 * snapScale);
+        const lineStep = Math.max(8, 32 * snapScaleY);
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.06)';
         ctx.lineWidth = Math.max(1, snapScale * 0.9);
         ctx.beginPath();
@@ -275,13 +283,15 @@
         ctx.stroke();
         ctx.restore();
 
-        const annoLayer = wrapper?.querySelector(`#annotation-layer-${pageNum}`);
         if (annoLayer && !document.body.classList.contains('hide-annotations')) {
             // 1. 矢量图形与跨区箭头（含从左页正文指向草稿纸的箭头）
             const vectorSvgs = [...annoLayer.querySelectorAll('svg.vector-svg')];
             for (const svgEl of vectorSvgs) {
                 try {
                     const clone = svgEl.cloneNode(true);
+                    const svgStyle = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+                    svgStyle.textContent = '.vector-path{fill:none;stroke-linecap:round;stroke-linejoin:round;}';
+                    clone.insertBefore(svgStyle, clone.firstChild);
                     clone.setAttribute('width', String(snapW));
                     clone.setAttribute('height', String(snapH));
                     clone.setAttribute('viewBox', `${originX} 0 ${cssW} ${cssH}`);
@@ -293,10 +303,19 @@
 
             // 2. 视野内的文本块（含 KaTeX 公式、TikZ 图）、高亮、标记与气泡锚点
             const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
+            const wrapRect = wrapper?.getBoundingClientRect?.();
+            const hasWrapRect = !!(wrapRect && wrapRect.width > 0);
             const domNodes = [...annoLayer.children].filter(el => {
                 if (el.tagName?.toLowerCase() === 'svg' || el.classList.contains('text-placeholder')) return false;
                 const left = parseFloat(el.style.left);
-                return Number.isFinite(left) && (includePdf || left + (el.offsetWidth || 24) > pageW * sidecarMin);
+                if (!Number.isFinite(left)) return false;
+                if (includePdf) return true;
+                let visualRight = left + (el.offsetWidth || 24);
+                if (hasWrapRect) {
+                    const er = el.getBoundingClientRect();
+                    if (er.width > 0) visualRight = er.right - wrapRect.left;
+                }
+                return visualRight > pageW * sidecarMin;
             });
 
             if (domNodes.length > 0) {
@@ -304,17 +323,30 @@
                 try {
                     const hasKatex = domNodes.some(el => el.querySelector?.('.katex'));
                     const katexCss = hasKatex ? await getEmbeddedKatexCss() : '';
+                    const bodyFont = getComputedStyle(document.body).fontFamily || 'ui-sans-serif,system-ui,sans-serif';
                     const host = document.createElement('div');
-                    host.style.cssText = `position:relative;width:${cssW}px;height:${cssH}px;overflow:hidden;font-family:ui-sans-serif,system-ui,"Microsoft YaHei",sans-serif;`;
+                    host.setAttribute('lang', document.documentElement.lang || 'zh-CN');
+                    host.style.cssText = `position:relative;width:${cssW}px;height:${cssH}px;overflow:hidden;line-height:1.5;`;
+                    host.style.fontFamily = bodyFont;
 
                     const styleEl = document.createElement('style');
-                    styleEl.textContent = `${katexCss}
+                    // 与主页面 Tailwind Preflight + KaTeX + style.css 保持完全一致，特别是 .text-annotation .katex { font-size: 1.0em }，
+                    // 避免行内公式被 KaTeX 默认 1.21em 撑宽导致草稿本自动折行与 PC 端不一致、笔迹上下错位。
+                    styleEl.textContent = `
+                        *,::before,::after{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb;}
+                        blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0;}
+                        menu,ol,ul{list-style:none;margin:0;padding:0;}
+                        img,svg{display:block;vertical-align:middle;}
+                        img{max-width:100%;height:auto;}
+                        ${katexCss}
                         .absolute,.highlight-rect,.underline-rect{position:absolute;}
                         .highlight-rect{opacity:0.35;border-radius:4px;}
                         .underline-rect{border-bottom-style:solid;box-sizing:border-box;}
-                        .w-full.h-full{width:100%;height:100%;}
-                        .text-annotation{position:absolute;background:rgba(255,255,255,0.42);line-height:1.5;white-space:pre-wrap;word-wrap:break-word;box-sizing:border-box;border-radius:6px;}
-                        .compact-prose p{margin:0.25em 0;}
+                        .w-full{width:100%;}
+                        .h-full{height:100%;}
+                        .text-annotation{position:absolute;background-color:rgba(255,255,255,0.3);border:none;line-height:1.5;white-space:pre-wrap;word-wrap:break-word;box-sizing:border-box;border-radius:6px;font-family:ui-sans-serif,system-ui,sans-serif;overflow:hidden;}
+                        .text-annotation .katex{font-size:1.0em;}
+                        .compact-prose p{margin-top:0.25em;margin-bottom:0.25em;}
                         .katex-display{margin:0.35em 0;overflow:visible;}
                     `;
                     host.appendChild(styleEl);
@@ -323,6 +355,24 @@
                         const clone = el.cloneNode(true);
                         const origLeft = parseFloat(el.style.left) || 0;
                         clone.style.left = (origLeft - originX) + 'px';
+                        if (el.isConnected && el.classList.contains('text-annotation')) {
+                            const cs = getComputedStyle(el);
+                            clone.style.fontFamily = cs.fontFamily;
+                            clone.style.fontSize = cs.fontSize;
+                            clone.style.fontWeight = cs.fontWeight;
+                            clone.style.fontStyle = cs.fontStyle;
+                            clone.style.letterSpacing = cs.letterSpacing;
+                            clone.style.wordSpacing = cs.wordSpacing;
+                            clone.style.textAlign = cs.textAlign;
+                            clone.style.whiteSpace = cs.whiteSpace;
+                            clone.style.wordWrap = cs.wordWrap;
+                            clone.style.overflowWrap = cs.overflowWrap;
+                            clone.style.wordBreak = cs.wordBreak;
+                            clone.style.padding = cs.padding;
+                            clone.style.borderRadius = cs.borderRadius;
+                            clone.style.overflow = cs.overflow;
+                            clone.style.boxSizing = cs.boxSizing;
+                        }
                         // 移除非 data: 的外部图片链接以确保画布洁净不污染
                         clone.querySelectorAll?.('img').forEach(img => {
                             const src = img.getAttribute('src') || '';
@@ -391,6 +441,9 @@
             }
         }
         canvas.width = canvas.height = 0;
+        if (out) {
+            lastSnapshotLayout = { page: pageNum, pageW, cssH, scale, withPdf: includePdf };
+        }
         return out;
     }
 
@@ -400,13 +453,17 @@
         const canvas = wrapper?.querySelector('.sidecar-ink-canvas');
         if (!canvas) return;
         const board = pageDocs.get(pageNum);
-        if (!board?.strokes?.length) {
+        const liveStrokes = phone?.getLiveStrokes?.({ scene: 'sidecar', sidecarPage: pageNum }) || [];
+        if (liveStrokes.length > 0) livePages.add(pageNum);
+        else livePages.delete(pageNum);
+        if (!board?.strokes?.length && !liveStrokes.length) {
             if (canvas.width > 0 || canvas.height > 0) {
                 canvas.width = 0;
                 canvas.height = 0;
             }
             return;
         }
+        const effectiveBoard = board || { ...worldSizeForPage(pageNum), infinite: true, strokes: [] };
         let options = null;
         if (sidecarActive && pageNum === activePage) {
             if (regionSelectMode && dragHighlightIndices) {
@@ -420,7 +477,7 @@
                 }
             }
         }
-        PhoneHandwriting.drawMapped(canvas, board, { ...options, withPdf });
+        PhoneHandwriting.drawMapped(canvas, effectiveBoard, { ...options, withPdf, liveStrokes });
     }
 
     function scheduleDrawPageInk(pageNum) {
@@ -720,7 +777,11 @@
             const p = Number(layer.dataset.pageNum);
             const trigger = layer.querySelector('.sidecar-hw-trigger');
             const isCurrent = sidecarActive && p === activePage;
+            const prevWithPdf = layer.classList.contains('with-pdf');
             layer.classList.toggle('with-pdf', withPdf);
+            if (prevWithPdf !== withPdf && p > 0 && (pageDocs.has(p) || livePages.has(p))) {
+                scheduleDrawPageInk(p);
+            }
             layer.classList.toggle('is-active-page', isCurrent);
             layer.classList.toggle('is-region-selecting', isCurrent && regionSelectMode);
             if (!trigger) return;
@@ -814,6 +875,18 @@
             purpose: 'whiteboard',
             engine: () => '',
             active: () => sidecarActive && isSidecarShown(),
+            live: info => {
+                if (info?.all) {
+                    const targets = new Set(livePages);
+                    if (activePage > 0) targets.add(activePage);
+                    for (const p of targets) scheduleDrawPageInk(p);
+                    return;
+                }
+                if (info?.scene === 'sidecar' && info.sidecarPage > 0) {
+                    livePages.add(info.sidecarPage);
+                    scheduleDrawPageInk(info.sidecarPage);
+                }
+            },
             error: message => {
                 if (sidecarActive) statusToast(message, 'error');
             },
@@ -1202,6 +1275,7 @@
         if (cur) {
             pageDocs.set(pageNum, { ...cur, strokes: [] });
         }
+        phone?.clearLocalLiveStrokes?.({ scene: 'sidecar', sidecarPage: pageNum });
         drawPageInkNow(pageNum);
         if (phone?.id) {
             phone.action('sidecar_clear', { page: pageNum });
@@ -1372,14 +1446,33 @@
                 if (dot) dot.dataset.online = String(phoneOnline);
             }
         }
-        if (pageDocs.has(pageNum)) {
+        if (pageDocs.has(pageNum) || livePages.has(pageNum)) {
             scheduleDrawPageInk(pageNum);
         }
     }
 
-    function onPageLayout(pageNum) {
-        if (pageDocs.has(pageNum)) {
+    function onPageLayout(pageNum, wrapper) {
+        if (pageDocs.has(pageNum) || livePages.has(pageNum)) {
             scheduleDrawPageInk(pageNum);
+        }
+        if (sidecarActive && pageNum === activePage && !state.isZooming && lastSnapshotLayout?.page === pageNum) {
+            const pageW = parseFloat(wrapper?.style.width) || 0;
+            const cssH = parseFloat(wrapper?.style.height) || 0;
+            if (pageW > 0 && cssH > 0 && (Math.abs(pageW - lastSnapshotLayout.pageW) > 1 || Math.abs(cssH - lastSnapshotLayout.cssH) > 1)) {
+                notifyAnnotationsChanged(pageNum);
+            }
+        }
+    }
+
+    function onZoomSettled() {
+        if (!sidecarActive || !activePage || !currentDocLoaded()) return;
+        const wrapper = document.getElementById(`page-wrapper-${activePage}`);
+        const pageW = parseFloat(wrapper?.style.width) || 0;
+        const cssH = parseFloat(wrapper?.style.height) || 0;
+        if (!lastSnapshotLayout || lastSnapshotLayout.page !== activePage
+            || Math.abs(pageW - lastSnapshotLayout.pageW) > 1
+            || Math.abs(cssH - lastSnapshotLayout.cssH) > 1) {
+            notifyAnnotationsChanged(activePage);
         }
     }
 
@@ -1439,7 +1532,8 @@
             activatePage(target);
         } else {
             // 展开时重绘已存在的各页笔迹（隐藏期间 getBoundingClientRect 可能未刷新）
-            for (const p of pageDocs.keys()) scheduleDrawPageInk(p);
+            const pagesToRedraw = new Set([...pageDocs.keys(), ...livePages]);
+            for (const p of pagesToRedraw) scheduleDrawPageInk(p);
             updateTriggersAndDock();
         }
     }
@@ -1452,11 +1546,13 @@
     function resetForDocument() {
         pausedByFold = false;
         withPdf = false;
+        lastSnapshotLayout = null;
         for (const id of drawFrames.values()) cancelAnimationFrame(id);
         drawFrames.clear();
         pageDocs.clear();
         pageResults.clear();
         syncedPages.clear();
+        livePages.clear();
         clearTimeout(bgRefreshTimer);
         clearTimeout(scrollFollowTimer);
         syncGeneration++;
@@ -1497,6 +1593,7 @@
     window.SidecarHandwriting = {
         mountPage,
         onPageLayout,
+        onZoomSettled,
         unmountWrapper,
         notifyAnnotationsChanged,
         onCurrentPageChanged,

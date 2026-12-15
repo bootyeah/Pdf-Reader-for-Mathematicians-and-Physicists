@@ -255,8 +255,17 @@
             ctx.restore();
         }
     }
+    let phoneDrawFrame = 0;
     function drawPhone() {
-        PhoneHandwriting.draw($('phone-pad'), phoneDoc, phoneWholeBoard);
+        const liveStrokes = phone?.getLiveStrokes?.({ scene: 'board', pageId: phone?.state?.pageId || '' }) || [];
+        PhoneHandwriting.draw($('phone-pad'), phoneDoc, phoneWholeBoard, null, liveStrokes);
+    }
+    function schedulePhoneDraw() {
+        if (phoneDrawFrame) return;
+        phoneDrawFrame = requestAnimationFrame(() => {
+            phoneDrawFrame = 0;
+            if (editing() && activeMode === 'phone') drawPhone();
+        });
     }
     function showPairing(show) {
         $('phone-pairing').hidden = !show;
@@ -396,6 +405,11 @@
         purpose: 'formula',
         active: () => editing() && expanded && activeMode === 'phone',
         engine: () => engine,
+        live: info => {
+            if (editing() && activeMode === 'phone' && (info?.all || info?.scene !== 'sidecar')) {
+                schedulePhoneDraw();
+            }
+        },
         error: message => { if (editing() && activeMode === 'phone') status(message, true); },
         change: (data, pairing) => {
             const isBoardDoc = data.scene !== 'sidecar' && !!data.doc;
@@ -434,7 +448,7 @@
     $('phone-tunnel-retry').onclick = () => phone.setConnection('internet', true);
     $('phone-reconnect').onclick = startPhone;
     $('phone-recognize').onclick = () => { clearResult(); phoneResult = ''; phone.action('recognize'); };
-    $('phone-clear').onclick = () => { clearResult(); phoneResult = ''; phone.action('clear'); };
+    $('phone-clear').onclick = () => { clearResult(); phoneResult = ''; phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phone?.state?.pageId || '' }); phone.action('clear'); };
     $('crop').onclick = () => {
         if (!state.pdfDoc) return status('请先打开 PDF', true);
         cancelRequest(); clearResult(); modal.style.visibility = 'hidden';

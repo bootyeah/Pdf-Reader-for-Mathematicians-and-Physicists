@@ -727,6 +727,9 @@
                         anno.imgH = img.naturalHeight;
                         saveAnnotationsToStorage();
                     }
+                    if (pageNum) {
+                        window.SidecarHandwriting?.notifyAnnotationsChanged?.(pageNum);
+                    }
                 };
             } catch (e) {
                 if (!isCurrent()) return;

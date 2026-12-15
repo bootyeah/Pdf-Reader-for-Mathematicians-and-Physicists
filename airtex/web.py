@@ -109,6 +109,23 @@ def _strokes_bounds(strokes):
     }
 
 
+def _sanitize_live_points(raw_pts, max_pts=2000):
+    if not isinstance(raw_pts, list) or not raw_pts:
+        return []
+    out = []
+    for pt in raw_pts[:max_pts]:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            out.append([round(core._to_float(pt[0]), 2), round(core._to_float(pt[1]), 2)])
+    return out
+
+
+def _sanitize_hex_color(value, default="#111111"):
+    if isinstance(value, str) and len(value) == 7 and value[0] == "#":
+        if all(ch in "0123456789abcdefABCDEF" for ch in value[1:]):
+            return value.lower()
+    return default
+
+
 # --------------------------------------------------------------------------
 # 应用状态
 # --------------------------------------------------------------------------
@@ -177,6 +194,8 @@ class AppCore:
         self.auto_recognize_at = 0.0       # 自动识别预定时间
         self.cleared_seq = 0               # 服务端主动清空手机画布的次数
         self.client_updates = {}           # 丢弃超时请求迟到的旧写入，仍允许撤销/擦除
+        self._live_strokes = {}            # (client_id, stroke_id) -> 实时未落盘笔迹状态
+        self._last_live_touch = 0.0
         self.ws_clients = {}               # wid -> (sock, client_id)
         self._ws_send_locks = {}           # wid -> threading.Lock
         self.ws_lock = threading.Lock()
@@ -288,6 +307,246 @@ class AppCore:
                 item[0].close()
             except Exception:
                 pass
+        dropped = []
+        with self.lock:
+            for key, entry in list(self._live_strokes.items()):
+                if entry.get("wid") == wid and not entry.get("committed"):
+                    self._live_strokes.pop(key, None)
+                    dropped.append(entry)
+        for entry in dropped:
+            self.broadcast({
+                "type": "live",
+                "op": "cancel",
+                "id": entry["id"],
+                "client": entry["client"],
+                "pageId": entry["pageId"],
+                "scene": entry["scene"],
+                "sidecarPage": entry["sidecarPage"],
+            })
+
+    def _clear_live_strokes_locked(self, page_id=None, scene=None, sidecar_page=None, all_strokes=False, sidecar_only=False):
+        if all_strokes:
+            self._live_strokes.clear()
+            return
+        for key, entry in list(self._live_strokes.items()):
+            if sidecar_only:
+                if entry.get("scene") == "sidecar":
+                    self._live_strokes.pop(key, None)
+                continue
+            if page_id and entry.get("pageId") == page_id:
+                self._live_strokes.pop(key, None)
+            elif scene == "sidecar" and sidecar_page and entry.get("scene") == "sidecar" and entry.get("sidecarPage") == sidecar_page:
+                self._live_strokes.pop(key, None)
+            elif scene == "board" and not page_id and entry.get("scene") != "sidecar":
+                self._live_strokes.pop(key, None)
+
+    def _prune_live_strokes_locked(self, now=None):
+        now = time.monotonic() if now is None else now
+        for key, entry in list(self._live_strokes.items()):
+            if now - entry.get("updatedAt", 0.0) > 60.0:
+                self._live_strokes.pop(key, None)
+        while len(self._live_strokes) > 32:
+            oldest = min(self._live_strokes, key=lambda k: self._live_strokes[k].get("updatedAt", 0.0))
+            self._live_strokes.pop(oldest, None)
+
+    def live_strokes_snapshot(self):
+        with self.lock:
+            self._prune_live_strokes_locked()
+            return [
+                {
+                    "id": e["id"],
+                    "client": e["client"],
+                    "pageId": e["pageId"],
+                    "scene": e["scene"],
+                    "sidecarPage": e["sidecarPage"],
+                    "docSize": list(e["docSize"]),
+                    "k": e["k"],
+                    "c": e["c"],
+                    "w": e["w"],
+                    "p": [list(pt) for pt in e["p"]],
+                    "committed": bool(e.get("committed")),
+                    "commitUpdateId": e.get("commitUpdateId"),
+                }
+                for e in self._live_strokes.values()
+                if e.get("p")
+            ]
+
+    def handle_live(self, msg, wid=None, client_id="", device="", ip=""):
+        """处理手机端书写过程中的实时笔迹增量帧，零落盘开销直推 PC 端预览。"""
+        op = msg.get("op")
+        if op not in ("start", "pts", "commit", "cancel", "clear_page"):
+            return False
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self.lock:
+            if self.mode == core.MODE_PC:
+                return False
+            if now_wall - self._last_live_touch >= 1.0:
+                self._last_live_touch = now_wall
+                self.online_ts = now_wall
+                if device:
+                    self.device = device
+                if ip:
+                    self.client_ip = ip
+            cid = str(client_id or msg.get("client") or (f"ws:{wid}" if wid is not None else ""))
+            raw_pid = msg.get("pageId")
+            page_id = raw_pid if isinstance(raw_pid, str) and len(raw_pid) <= 100 else ""
+            if page_id.startswith("sidecar:"):
+                scene = "sidecar"
+                try:
+                    sidecar_page = int(page_id.split(":", 1)[1])
+                except (TypeError, ValueError):
+                    sidecar_page = 0
+            else:
+                raw_scene = msg.get("scene")
+                scene = raw_scene if raw_scene in ("board", "sidecar") else self.scene
+                try:
+                    sidecar_page = int(msg.get("sidecarPage") or 0)
+                except (TypeError, ValueError):
+                    sidecar_page = 0
+                if scene == "sidecar" and sidecar_page <= 0:
+                    sidecar_page = self.sidecar_page
+                if scene == "sidecar" and sidecar_page > 0 and not page_id:
+                    page_id = f"sidecar:{sidecar_page}"
+
+            if op == "clear_page":
+                for key, entry in list(self._live_strokes.items()):
+                    if entry.get("client") != cid:
+                        continue
+                    if (page_id and entry.get("pageId") == page_id) or (
+                        scene == "sidecar" and sidecar_page > 0 and entry.get("scene") == "sidecar" and entry.get("sidecarPage") == sidecar_page
+                    ) or (not page_id and scene != "sidecar" and entry.get("scene") != "sidecar"):
+                        self._live_strokes.pop(key, None)
+                relay = {
+                    "type": "live", "op": "clear_page", "client": cid,
+                    "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
+                }
+            else:
+                raw_id = msg.get("id")
+                sid = str(raw_id)[:40] if raw_id is not None else ""
+                if not sid:
+                    return False
+                key = (cid, sid)
+                if op == "cancel":
+                    removed = self._live_strokes.pop(key, None)
+                    relay = {
+                        "type": "live", "op": "cancel", "id": sid, "client": cid,
+                        "pageId": removed["pageId"] if removed else page_id,
+                        "scene": removed["scene"] if removed else scene,
+                        "sidecarPage": removed["sidecarPage"] if removed else sidecar_page,
+                    }
+                elif op == "start":
+                    pts = _sanitize_live_points(msg.get("p"))
+                    if not pts:
+                        return False
+                    kind = "eraser" if msg.get("k") == "eraser" else "pen"
+                    color = _sanitize_hex_color(msg.get("c"))
+                    try:
+                        width = round(max(0.5, min(80.0, float(msg.get("w", 3)))), 2)
+                    except (TypeError, ValueError):
+                        width = 3.0
+                    raw_sz = msg.get("docSize")
+                    if isinstance(raw_sz, (list, tuple)) and len(raw_sz) >= 2:
+                        dw = max(80, min(6000, int(round(core._to_float(raw_sz[0], 1000)))))
+                        dh = max(80, min(6000, int(round(core._to_float(raw_sz[1], 700)))))
+                    elif scene == "sidecar":
+                        dw, dh = int(self.sidecar_size[0]), int(self.sidecar_size[1])
+                    else:
+                        dw, dh = int(self.doc.get("w", 1000)), int(self.doc.get("h", 700))
+                    self._live_strokes[key] = {
+                        "id": sid, "client": cid, "wid": wid,
+                        "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
+                        "docSize": [dw, dh], "k": kind, "c": color, "w": width,
+                        "p": pts, "committed": False, "commitUpdateId": None,
+                        "updatedAt": now_mono,
+                    }
+                    self._prune_live_strokes_locked(now_mono)
+                    relay = {
+                        "type": "live", "op": "start", "id": sid, "client": cid,
+                        "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
+                        "docSize": [dw, dh], "k": kind, "c": color, "w": width, "p": pts,
+                    }
+                elif op == "pts":
+                    entry = self._live_strokes.get(key)
+                    pts = _sanitize_live_points(msg.get("p"))
+                    if not entry or not pts:
+                        return False
+                    remain = 50000 - len(entry["p"])
+                    if remain <= 0:
+                        return False
+                    if len(pts) > remain:
+                        pts = pts[:remain]
+                    entry["p"].extend(pts)
+                    entry["updatedAt"] = now_mono
+                    relay = {
+                        "type": "live", "op": "pts", "id": sid, "client": cid,
+                        "pageId": entry["pageId"], "scene": entry["scene"],
+                        "sidecarPage": entry["sidecarPage"], "p": pts,
+                    }
+                else:  # op == "commit"
+                    pts = _sanitize_live_points(msg.get("p"))
+                    raw_uid = msg.get("updateId")
+                    update_id = raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
+                    # 若对应 HTTP /api/update 已先一步落盘，直接丢弃实时副本防止重复叠加
+                    if update_id is not None and cid and update_id <= self.client_updates.get(cid, -1):
+                        removed = self._live_strokes.pop(key, None)
+                        relay = {
+                            "type": "live", "op": "cancel", "id": sid, "client": cid,
+                            "pageId": removed["pageId"] if removed else page_id,
+                            "scene": removed["scene"] if removed else scene,
+                            "sidecarPage": removed["sidecarPage"] if removed else sidecar_page,
+                        }
+                    else:
+                        entry = self._live_strokes.get(key)
+                        if entry is not None:
+                            if pts:
+                                remain = 50000 - len(entry["p"])
+                                if remain > 0:
+                                    if len(pts) > remain:
+                                        pts = pts[:remain]
+                                    entry["p"].extend(pts)
+                            entry["committed"] = True
+                            entry["commitUpdateId"] = update_id
+                            entry["updatedAt"] = now_mono
+                            relay = {
+                                "type": "live", "op": "commit", "id": sid, "client": cid,
+                                "pageId": entry["pageId"], "scene": entry["scene"],
+                                "sidecarPage": entry["sidecarPage"], "updateId": update_id,
+                                "p": pts,
+                            }
+                        elif pts:
+                            kind = "eraser" if msg.get("k") == "eraser" else "pen"
+                            color = _sanitize_hex_color(msg.get("c"))
+                            try:
+                                width = round(max(0.5, min(80.0, float(msg.get("w", 3)))), 2)
+                            except (TypeError, ValueError):
+                                width = 3.0
+                            raw_sz = msg.get("docSize")
+                            if isinstance(raw_sz, (list, tuple)) and len(raw_sz) >= 2:
+                                dw = max(80, min(6000, int(round(core._to_float(raw_sz[0], 1000)))))
+                                dh = max(80, min(6000, int(round(core._to_float(raw_sz[1], 700)))))
+                            elif scene == "sidecar":
+                                dw, dh = int(self.sidecar_size[0]), int(self.sidecar_size[1])
+                            else:
+                                dw, dh = int(self.doc.get("w", 1000)), int(self.doc.get("h", 700))
+                            self._live_strokes[key] = {
+                                "id": sid, "client": cid, "wid": wid,
+                                "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
+                                "docSize": [dw, dh], "k": kind, "c": color, "w": width,
+                                "p": pts, "committed": True, "commitUpdateId": update_id,
+                                "updatedAt": now_mono,
+                            }
+                            self._prune_live_strokes_locked(now_mono)
+                            relay = {
+                                "type": "live", "op": "commit", "id": sid, "client": cid,
+                                "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
+                                "docSize": [dw, dh], "k": kind, "c": color, "w": width,
+                                "updateId": update_id, "p": pts,
+                            }
+                        else:
+                            return False
+        self.broadcast(relay, exclude_wid=wid, exclude_client=cid)
+        return True
 
     def set_ws_client(self, wid, client_id):
         with self.ws_lock:
@@ -375,6 +634,7 @@ class AppCore:
             if mode == core.MODE_PC:
                 self.sidecar_select_mode = False
                 self.sidecar_select_page = 0
+                self._clear_live_strokes_locked(all_strokes=True)
         self.cfg["input_mode"] = mode
         if save:
             core.save_config(self.cfg)
@@ -517,6 +777,7 @@ class AppCore:
                 self.sidecar_doc_page = p
                 self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
                 self.seq += 1
+                self._clear_live_strokes_locked(page_id=f"sidecar:{p}", scene="sidecar", sidecar_page=p)
 
     def reset_sidecar(self):
         was_sidecar = False
@@ -530,6 +791,7 @@ class AppCore:
             self.sidecar_select_mode = False
             self.sidecar_select_page = 0
             self.recognized_batches.clear()
+            self._clear_live_strokes_locked(sidecar_only=True)
             if self.scene == "sidecar":
                 was_sidecar = True
                 self.scene = "board"
@@ -639,6 +901,7 @@ class AppCore:
                     self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
                     self.rev += 1
                     self.cleared_seq += 1
+                    self._clear_live_strokes_locked(page_id=f"sidecar:{p}", scene="sidecar", sidecar_page=p)
                 self.result = None
                 self.error = ""
                 self.auto_recognize_at = 0.0
@@ -650,6 +913,7 @@ class AppCore:
                 self.sidecar_doc_page = p
                 self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
                 self.seq += 1
+                self._clear_live_strokes_locked(page_id=f"sidecar:{p}", scene="sidecar", sidecar_page=p)
 
         if is_current:
             self._notify()
@@ -730,13 +994,35 @@ class AppCore:
                 else:
                     self.auto_recognize_at = 0.0
             cur_rev = self.rev
+            committed_page_id = page_id if page_id is not None else (
+                f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id
+            )
+            # 清理已被本次正式文档覆盖的已抬笔实时笔迹，保留仍在书写中的新笔画
+            for lkey, lentry in list(self._live_strokes.items()):
+                if not lentry.get("committed"):
+                    continue
+                if client_id and lentry.get("client") != client_id:
+                    continue
+                c_uid = lentry.get("commitUpdateId")
+                if c_uid is None or not isinstance(update_id, int) or c_uid <= update_id:
+                    if not committed_page_id or not lentry.get("pageId") or lentry.get("pageId") == committed_page_id:
+                        self._live_strokes.pop(lkey, None)
         self._notify()
         # 不回推给写入者本人（否则手机会被自己的旧帧覆盖），
         # 但要回一个「已收到 + 当前 rev」，让手机知道服务端版本号。
         if wid is not None:
             self.send_to(wid, {"type": "ack", "rev": cur_rev,
                                "n": len(doc.get("strokes", []))})
-        self.push_state(exclude_wid=wid, exclude_client=client_id)
+        live_extra = None
+        if client_id and isinstance(update_id, int):
+            live_extra = {
+                "committedClient": client_id,
+                "committedUpdateId": update_id,
+                "committedPageId": committed_page_id or "",
+            }
+        elif committed_page_id:
+            live_extra = {"committedPageId": committed_page_id}
+        self.push_state(live_extra, exclude_wid=wid, exclude_client=client_id)
         return cur_rev, True
 
     def clear(self, from_pc=False, client_id="", wid=None):
@@ -750,8 +1036,10 @@ class AppCore:
                 self.sidecar_doc_seq += 1
                 self.sidecar_doc_page = self.sidecar_page
                 self.sidecar_doc_seqs[self.sidecar_page] = self.sidecar_doc_seq
+                self._clear_live_strokes_locked(page_id=f"sidecar:{self.sidecar_page}", scene="sidecar", sidecar_page=self.sidecar_page)
             elif self.scene == "board":
                 self.board_doc = deepcopy(self.doc)
+                self._clear_live_strokes_locked(page_id=self.page_id or None, scene="board")
             self.rev += 1
             self.result = None
             self.error = ""
@@ -780,16 +1068,19 @@ class AppCore:
                     self.sidecar_doc_seq += 1
                     self.sidecar_doc_page = self.sidecar_page
                     self.sidecar_doc_seqs[self.sidecar_page] = self.sidecar_doc_seq
+                    self._clear_live_strokes_locked(page_id=f"sidecar:{self.sidecar_page}", scene="sidecar", sidecar_page=self.sidecar_page)
                 elif self.scene == "board":
                     self.board_doc = deepcopy(self.doc)
+                    self._clear_live_strokes_locked(page_id=self.page_id or None, scene="board")
                 self.rev += 1
                 self.result = None
             cur_rev = self.rev
             n = len(self.doc["strokes"])
+            cleared_pid = (f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id)
         self._notify()
         if wid is not None:
             self.send_to(wid, {"type": "ack", "rev": cur_rev, "n": n})
-        self.push_state(exclude_wid=wid, exclude_client=client_id)
+        self.push_state({"liveClearedPage": cleared_pid or ""}, exclude_wid=wid, exclude_client=client_id)
 
     # ---------- 识别 ----------
 
@@ -1346,9 +1637,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # 首帧只给这个新连接自己的状态（不是群发），避免打扰其它客户端
             init_bg_rev = app.sidecar_bg_rev if is_pc_monitor else None
+            init_payload = dict({"type": "state"}, **app.snapshot(since_bg_rev=init_bg_rev))
+            if is_pc_monitor:
+                live_init = app.live_strokes_snapshot()
+                if live_init:
+                    init_payload["liveStrokes"] = live_init
             if not app.send_frame(wid, ws_encode(json.dumps(
-                dict({"type": "state"}, **app.snapshot(since_bg_rev=init_bg_rev)),
-                ensure_ascii=False).encode("utf-8"), OP_TEXT)):
+                init_payload, ensure_ascii=False).encode("utf-8"), OP_TEXT)):
                 return
             frag_opcode = None
             frag_chunks = []
@@ -1420,6 +1715,12 @@ class Handler(BaseHTTPRequestHandler):
                 # 手机据此保留本地内容，切回手机手写时再补发
                 app.send_to(wid, {"type": "ack", "rev": rev, "n": 0,
                                   "accepted": False})
+        elif kind == "live":
+            app.handle_live(
+                msg, wid=wid, client_id=client_id,
+                device=core.guess_device_name(self._ua()),
+                ip=self._client_ip(),
+            )
         elif kind == "recognize":
             region_doc = msg.get("regionDoc")
             app.start_recognize(

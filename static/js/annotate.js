@@ -1219,6 +1219,7 @@
                 };
                 deferredAnnoSettleFrame = requestAnimationFrame(step);
             }
+            window.SidecarHandwriting?.onZoomSettled?.();
         }
 
         function settleZoomNowIfReady() {

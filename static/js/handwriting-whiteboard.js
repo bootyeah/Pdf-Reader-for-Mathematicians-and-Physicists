@@ -59,16 +59,17 @@
             top: Math.max(minTop, Math.min(r.top, maxTop)) + 'px' });
         updateResponsive(w);
     }
-    function updateEmptyState() {
-        const strokes = board?.strokes?.length || 0;
+    function updateEmptyState(liveCount = 0) {
+        const strokes = (board?.strokes?.length || 0) + liveCount;
         const emptyHint = $('empty-hint');
         if (emptyHint) emptyHint.style.display = strokes > 0 ? 'none' : 'flex';
     }
     let drawFrame = 0;
     function draw() {
         if (!panel.hidden && !collapsed) {
-            PhoneHandwriting.draw($('pad'), board, whole, 6);
-            updateEmptyState();
+            const liveStrokes = phone?.getLiveStrokes?.({ scene: 'board', pageId: phonePageId }) || [];
+            PhoneHandwriting.draw($('pad'), board, whole, 6, liveStrokes);
+            updateEmptyState(liveStrokes.length);
         }
     }
     function scheduleDraw() {
@@ -199,7 +200,8 @@
             scBtn.setAttribute('aria-label', (collapsed ? '展开白板' : '折叠白板') + ' (V)');
         }
         clamp(); window.FloatingWindowLayers?.resetViewportBase(panel); draw(); save();
-        if (collapsed) phone.schedule(); else phone.start();
+        if (collapsed) phone.schedule();
+        else phone.start();
     }
     // 白板显示时按 V 折叠/展开；输入文字、组合快捷键和长按不受影响。
     document.addEventListener('keydown', e => {
@@ -317,6 +319,11 @@
             purpose: 'whiteboard',
             engine: () => engine,
             active: () => !panel.hidden && !collapsed,
+            live: info => {
+                if (!panel.hidden && !collapsed && (info?.all || info?.scene !== 'sidecar')) {
+                    scheduleDraw();
+                }
+            },
             error: message => {
                 if (panel.hidden) return;
                 const connText = $('connection')?.querySelector('.wb-status-text');
@@ -424,7 +431,7 @@
             }
         };
         $('copy-image').onclick = copyBoardImage;
-        $('clear').onclick = () => { clearResult(); status(); phone.action('clear'); };
+        $('clear').onclick = () => { clearResult(); status(); phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phonePageId }); phone.action('clear'); };
         $('recognize').onclick = () => {
             if ($('recognize').disabled) return;
             clearResult(); status(); phone.action('recognize');
@@ -627,7 +634,9 @@
                 clamp();
                 window.FloatingWindowLayers?.resetViewportBase(panel);
             }
-            draw(); phone.start(); window.ReaderModelLabels?.refresh();
+            draw();
+            phone.start();
+            window.ReaderModelLabels?.refresh();
         },
         hide,
         setPureMode(enabled) { ensure(); setPureMode(enabled); },
