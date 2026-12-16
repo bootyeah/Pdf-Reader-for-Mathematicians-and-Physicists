@@ -201,7 +201,6 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token
             cm = api_settings.open_request(req, cfg)
         with cm as resp:
             if cancel_token is not None:
-                cancel_token.attach(resp)
                 cancel_token.raise_if_cancelled()
             raw_bytes = resp.read()
             if cancel_token is not None:

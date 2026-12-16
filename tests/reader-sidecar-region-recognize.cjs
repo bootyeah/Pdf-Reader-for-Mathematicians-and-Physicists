@@ -242,7 +242,18 @@ async function analyzeCanvasColors(page, selector) {
         // 1. 核验识别按钮仅保留图标，彻底移除“转 LaTeX”文字
         // ---------------------------------------------------------------------
         const recogBtn = desktop.locator('#sidecar-hw-recognize');
-        const showTools = () => desktop.locator('#sidecar-hw-pair').hover();
+        const showTools = async () => {
+            await desktop.locator('#sidecar-hw-pair').hover();
+            await desktop.waitForTimeout(220);
+            await desktop.waitForFunction(() => {
+                const bar = document.querySelector('#sidecar-hw-dock .sidecar-hw-bar');
+                const btn = document.getElementById('sidecar-hw-recognize');
+                if (!bar || !btn) return false;
+                const br = bar.getBoundingClientRect();
+                const rr = btn.getBoundingClientRect();
+                return rr.width >= 20 && br.right >= rr.right - 1 && getComputedStyle(btn).visibility === 'visible';
+            });
+        };
         await showTools();
         assert.equal((await recogBtn.textContent()).trim(), '', '识别按钮必须仅保留图标，无“转 LaTeX”文字');
         assert.equal(await recogBtn.locator('i.ph-sparkle').count(), 1, '识别按钮保留星光图标');

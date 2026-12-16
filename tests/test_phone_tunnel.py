@@ -470,6 +470,106 @@ class TunnelTests(unittest.TestCase):
                 local_srv.server_close()
                 srv_thread.join(2)
 
+    def test_tunnelmole_heartbeat_pong_keeps_alive_and_silent_peer_fails(self):
+        import json
+        import socket
+        import struct
+
+        client_sock, server_sock = socket.socketpair()
+        reply_pong = {'enabled': True}
+        ping_count = {'n': 0}
+
+        def ws_send_server(sock, data, opcode=0x1):
+            raw = data.encode('utf-8') if isinstance(data, str) else bytes(data)
+            hdr = bytearray([0x80 | opcode])
+            n = len(raw)
+            if n < 126:
+                hdr.append(n)
+            elif n < 65536:
+                hdr.append(126)
+                hdr += struct.pack('!H', n)
+            else:
+                hdr.append(127)
+                hdr += struct.pack('!Q', n)
+            sock.sendall(bytes(hdr) + raw)
+
+        def fake_server():
+            buf = bytearray()
+            try:
+                frame = module._ws_client_recv(server_sock, buf)
+                self.assertIsNotNone(frame)
+                ws_send_server(server_sock, json.dumps({
+                    'type': 'hostnameAssigned',
+                    'hostname': 'hb-demo-99.tunnelmole.com',
+                }))
+                while True:
+                    f = module._ws_client_recv(server_sock, buf)
+                    if f is None:
+                        break
+                    op, payload = f
+                    if op == 0x9:
+                        ping_count['n'] += 1
+                        if reply_pong['enabled']:
+                            ws_send_server(server_sock, payload, opcode=0xA)
+            except OSError:
+                pass
+            finally:
+                try:
+                    server_sock.close()
+                except OSError:
+                    pass
+
+        srv_thread = threading.Thread(target=fake_server, daemon=True)
+        srv_thread.start()
+
+        tunnel = module.QuickTunnel(34567)
+        tunnel.configure_probe(token='tok-hb', session='sess-hb', verify=True)
+        with patch.object(module, '_open_tunnelmole_ws', return_value=(client_sock, bytearray(), 'proxy')), \
+                patch.object(module, '_probe_https_health', return_value=(True, 'ok')) as probe_mock, \
+                patch.object(module, 'TMOLE_PING_INTERVAL', 0.12), \
+                patch.object(module, 'TMOLE_PONG_TIMEOUT', 0.30):
+            try:
+                tunnel.start()
+                ready = self.wait_status(tunnel, 'ready')
+                self.assertEqual(ready['url'], 'https://hb-demo-99.tunnelmole.com')
+                self.assertTrue(probe_mock.call_args.kwargs.get('prefer_proxy'))
+
+                # Healthy pongs keep tunnel ready across multiple ping cycles.
+                time.sleep(0.35)
+                self.assertGreaterEqual(ping_count['n'], 1)
+                self.assertEqual(tunnel.snapshot()['status'], 'ready')
+
+                # Stop replying to pings (silent half-open blackhole) -> tunnel detects dead peer.
+                reply_pong['enabled'] = False
+                err_state = self.wait_status(tunnel, 'error')
+                self.assertEqual(err_state['url'], '')
+            finally:
+                tunnel.stop()
+                tunnel.thread.join(5)
+                try:
+                    server_sock.close()
+                except OSError:
+                    pass
+                srv_thread.join(2)
+
+    def test_probe_https_health_prefers_proxy_order_when_requested(self):
+        seen_proxies = []
+
+        def fake_raw_get(host, path, *, connect_host='', proxy_url='', timeout=5.0):
+            seen_proxies.append(proxy_url)
+            if proxy_url:
+                return 200, {}, b'{"ok":true,"session":"s1"}'
+            raise OSError('direct blocked')
+
+        with patch.object(module, '_detect_proxies', return_value=('http://127.0.0.1:7890', '')), \
+                patch.object(module, '_raw_https_get', side_effect=fake_raw_get):
+            ok, detail = module._probe_https_health(
+                'https://demo.tunnelmole.net', token='t', expected_session='s1', prefer_proxy=True,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(detail, 'ok')
+            self.assertEqual(seen_proxies, ['http://127.0.0.1:7890'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

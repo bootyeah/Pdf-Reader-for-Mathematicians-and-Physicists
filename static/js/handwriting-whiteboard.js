@@ -120,8 +120,9 @@
             if (caret) caret.className = `ph ph-caret-${visible ? 'up' : 'down'} wb-code-bar-caret`;
         }
     }
-    function clearResult() {
-        resultKey = ''; $('code').value = ''; $('preview').replaceChildren();
+    function clearResult(resetKey = true) {
+        if (resetKey) resultKey = '';
+        $('code').value = ''; $('preview').replaceChildren();
         setCodeVisible(false);
         showResult(false);
     }
@@ -362,7 +363,7 @@
                 const myResult = data.myResult !== undefined
                     ? data.myResult
                     : (data.result?.latex && (!data.result.target || data.result.target === 'whiteboard') ? data.result : null);
-                if (myRecognizing) { clearResult(); status('正在识别文字和公式…', 'loading'); }
+                if (myRecognizing) { clearResult(false); status('正在识别文字和公式…', 'loading'); }
                 else if (myError) status(myError, 'error');
                 else {
                     if ($('status').classList.contains('error') || $('status').textContent.includes('正在识别文字和公式')) status();
@@ -443,7 +444,7 @@
                 phone.action('cancel_recognize');
                 return;
             }
-            clearResult(); status(); phone.action('recognize');
+            clearResult(false); status(); phone.action('recognize');
         };
         $('result-hide').onclick = () => showResult(false);
         $('result-toggle').onclick = () => showResult($('result').hidden);

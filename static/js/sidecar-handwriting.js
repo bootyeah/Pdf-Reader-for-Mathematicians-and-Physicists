@@ -2,6 +2,7 @@
 (() => {
     const pageDocs = new Map();      // pageNum -> { w, h, infinite: true, strokes: [] }
     const pageResults = new Map();   // pageNum -> { key, latex, dismissed, scope, recogId, bounds, docSize, strokeCount, recognizedStrokes }
+    const consumedResultKeys = new Set(); // 已置入草稿的结果指纹，防止在途轮询把刚置入的结果重新弹回
     const drawFrames = new Map();    // pageNum -> rAF id
     const livePages = new Set();     // 当前或刚刚有实时笔迹的页码，确保取消/清空时能及时擦净
     const inkResizeObserver = typeof ResizeObserver === 'function'
@@ -538,7 +539,10 @@
         if (!hasRes) {
             if (resCard) resCard.hidden = true;
             if (metaEl) metaEl.hidden = true;
-            if (codeEl) codeEl.value = '';
+            if (codeEl) {
+                codeEl.value = '';
+                delete codeEl.dataset.pageKey;
+            }
             if (previewEl) previewEl.replaceChildren();
             setCodeVisibleState(false);
             return;
@@ -1025,7 +1029,7 @@
                     if (targetPage > 0) {
                         const key = JSON.stringify(myResult);
                         const prev = pageResults.get(targetPage);
-                        if (!prev || prev.key !== key) {
+                        if ((!prev || prev.key !== key) && !consumedResultKeys.has(key)) {
                             const localMatched = pendingLocalSelection && pendingLocalSelection.page === targetPage
                                 ? pendingLocalSelection
                                 : null;
@@ -1167,7 +1171,13 @@
         });
         q('#sidecar-hw-exit').onclick = () => deactivate();
         q('#sidecar-hw-modes').querySelectorAll('[data-connection]').forEach(btn => {
-            btn.onclick = () => ensurePhone().setConnection(btn.dataset.connection);
+            btn.onclick = async () => {
+                const prevConn = phone?.connection;
+                await ensurePhone().setConnection(btn.dataset.connection);
+                if (sidecarActive && activePage > 0 && phone?.connection !== prevConn) {
+                    syncActivePageToPhone(false);
+                }
+            };
         });
         q('#sidecar-hw-retry').onclick = () => ensurePhone().setConnection('internet', true);
         q('#sidecar-hw-url').onclick = e => { if (!q('#sidecar-hw-url').getAttribute('href')) e.preventDefault(); };
@@ -1299,6 +1309,12 @@
             notifySidecar: false
         });
 
+        if (entry?.key) {
+            consumedResultKeys.add(entry.key);
+            if (consumedResultKeys.size > 32) {
+                consumedResultKeys.delete(consumedResultKeys.values().next().value);
+            }
+        }
         pageResults.delete(pageNum);
         if (pendingLocalSelection?.page === pageNum) pendingLocalSelection = null;
         consumeRecognizedStrokes(pageNum, entry);
@@ -1594,6 +1610,7 @@
         drawFrames.clear();
         pageDocs.clear();
         pageResults.clear();
+        consumedResultKeys.clear();
         syncedPages.clear();
         livePages.clear();
         clearTimeout(bgRefreshTimer);

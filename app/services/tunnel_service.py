@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -40,8 +41,11 @@ _CF_AUTH_NS_FALLBACK = ('108.162.193.191', '173.245.58.193')
 _PUBLIC_WARM_DNS = ('223.5.5.5', '119.29.29.29', '114.114.114.114', '1.1.1.1')
 
 TMOLE_ASSIGN_TIMEOUT = 8.0
-TMOLE_HEALTH_WAIT_SECONDS = 8.0
+TMOLE_HEALTH_WAIT_SECONDS = 10.0
 TMOLE_PING_INTERVAL = 25.0
+TMOLE_PONG_TIMEOUT = 12.0
+TMOLE_SEND_TIMEOUT = 10.0
+TMOLE_MAX_WORKERS = 32
 TMOLE_MAX_FRAME = 24 * 1024 * 1024
 
 CF_DNS_WAIT_SECONDS = 25.0
@@ -51,7 +55,7 @@ CF_HEALTH_POLL_INTERVAL = 1.0
 CF_RETRY_DELAYS = (0.0, 0.8, 2.0)
 LHR_CONNECT_TIMEOUT = 15.0
 LHR_HEALTH_WAIT_SECONDS = 12.0
-TUNNEL_TIMEOUT_SECONDS = 110.0
+TUNNEL_TIMEOUT_SECONDS = 120.0
 
 _HOP_BY_HOP_REQ = frozenset({
     'host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive', 'upgrade', 'proxy-connection',
@@ -519,7 +523,7 @@ def _raw_https_get(host, path, *, connect_host='', proxy_url='', timeout=5.0):
                     pass
 
 
-def _probe_https_health(url, *, token='', expected_session='', resolve_ip='', timeout=5.0):
+def _probe_https_health(url, *, token='', expected_session='', resolve_ip='', prefer_proxy=False, timeout=5.0):
     """Verify public HTTPS URL actually routes to this exact local AirtexServer."""
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname
@@ -533,7 +537,10 @@ def _probe_https_health(url, *, token='', expected_session='', resolve_ip='', ti
     env_proxy, sys_proxy = _detect_proxies()
     proxy = env_proxy or sys_proxy
     if proxy and proxy.startswith(('http://', 'https://')):
-        attempts.append((proxy, ''))
+        if prefer_proxy:
+            attempts.insert(0, (proxy, ''))
+        else:
+            attempts.append((proxy, ''))
 
     last_detail = 'network_error'
     for proxy_url, connect_ip in attempts:
@@ -633,9 +640,22 @@ def _ws_client_send(sock, send_lock, payload, opcode=0x1):
         sock.sendall(frame)
 
 
-def _ws_client_recv_raw(sock, buf):
+def _ws_client_recv_raw(sock, buf, stop_check=None):
     def read_n(n):
         while len(buf) < n:
+            if stop_check is not None and stop_check():
+                return None
+            pending_fn = getattr(sock, 'pending', None)
+            has_pending = bool(pending_fn and pending_fn() > 0)
+            if not has_pending:
+                try:
+                    ready, _, _ = select.select([sock], [], [], 0.25)
+                except (OSError, ValueError):
+                    return None
+                if not ready:
+                    continue
+            if stop_check is not None and stop_check():
+                return None
             chunk = sock.recv(max(16384, n - len(buf)))
             if not chunk:
                 return None
@@ -677,12 +697,12 @@ def _ws_client_recv_raw(sock, buf):
     return fin, opcode, payload
 
 
-def _ws_client_recv(sock, buf):
+def _ws_client_recv(sock, buf, stop_check=None):
     frag_op = None
     frag_chunks = []
     frag_len = 0
     while True:
-        raw = _ws_client_recv_raw(sock, buf)
+        raw = _ws_client_recv_raw(sock, buf, stop_check=stop_check)
         if raw is None:
             return None
         fin, opcode, payload = raw
@@ -763,6 +783,8 @@ class QuickTunnel:
         self.lock = threading.RLock()
         self.process = None
         self._active_sock = None
+        self._dead_peer = None
+        self._downloading = False
         self.thread = None
         self.status = 'starting'
         self.message = '正在建立互联网连接…'
@@ -788,6 +810,7 @@ class QuickTunnel:
         with self.lock:
             if not self.cancel.is_set() and self.status != 'error':
                 self.status, self.message = status, message
+                self._downloading = (status == 'downloading')
 
     def _stopped_or_failed(self):
         with self.lock:
@@ -802,31 +825,40 @@ class QuickTunnel:
 
     def _timeout(self):
         if not self.connected.wait(TUNNEL_TIMEOUT_SECONDS) and not self.cancel.is_set():
-            self._fail('互联网连接超时，请检查电脑网络后点击“重试连接”')
+            if self._downloading:
+                extra_deadline = time.monotonic() + 185.0
+                while self._downloading and not self.cancel.is_set() and time.monotonic() < extra_deadline:
+                    if self.connected.wait(1.0):
+                        return
+                if not self.cancel.is_set() and self.connected.wait(TUNNEL_TIMEOUT_SECONDS):
+                    return
+            if not self.cancel.is_set():
+                self._fail('互联网连接超时，请检查电脑网络后点击“重试连接”')
 
     def _fail(self, message):
         with self.lock:
             if self.cancel.is_set() or self.status == 'error':
                 return
             self.status, self.message = 'error', message
+            self._downloading = False
             process = self.process
             sock = self._active_sock
-            self._active_sock = None
-        self._close_socket(sock)
+            dead_peer = self._dead_peer
+            if dead_peer is None:
+                self._active_sock = None
+        if dead_peer is not None:
+            dead_peer.set()
+        else:
+            self._close_socket(sock)
         self._terminate(process)
 
     @staticmethod
     def _close_socket(sock):
         if sock is None:
             return
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except Exception:
-            pass
-        if isinstance(sock, socket.socket):
+        if isinstance(sock, socket.socket) and not isinstance(sock, ssl.SSLSocket):
             try:
-                socket.socket._real_close(sock)
-                return
+                sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
         try:
@@ -1193,7 +1225,9 @@ class QuickTunnel:
                 pass
             self._clear_process(process)
 
-    def _forward_tunnelmole_request(self, sock, send_lock, msg):
+    def _forward_tunnelmole_request(self, sock, send_lock, msg, dead_peer=None):
+        if self._stopped_or_failed() or (dead_peer is not None and dead_peer.is_set()):
+            return
         req_id = str(msg.get('requestId') or '')
         url = str(msg.get('url') or '/')
         method = str(msg.get('method') or 'GET').upper()
@@ -1259,10 +1293,13 @@ class QuickTunnel:
                     conn.close()
                 except Exception:
                     pass
+        if self._stopped_or_failed() or (dead_peer is not None and dead_peer.is_set()):
+            return
         try:
             _ws_client_send(sock, send_lock, json.dumps(payload, ensure_ascii=False))
         except Exception:
-            pass
+            if dead_peer is not None:
+                dead_peer.set()
 
     def _run_tunnelmole_attempt(self):
         """Fast, zero-install, instant-DNS HTTPS primary tunnel via service.tunnelmole.com."""
@@ -1275,25 +1312,33 @@ class QuickTunnel:
             _tunnel_log(f'tunnelmole connect failed: {exc}')
             return 'start_failed', str(exc)
 
+        dead_peer = threading.Event()
         with self.lock:
             if self.cancel.is_set() or self.status == 'error':
                 self._close_socket(sock)
                 return 'cancelled', ''
             self._active_sock = sock
+            self._dead_peer = dead_peer
 
-        sock.settimeout(None)
+        sock.settimeout(TMOLE_SEND_TIMEOUT)
         send_lock = threading.Lock()
         assigned = threading.Event()
         pump_exited = threading.Event()
+        last_rx = [time.monotonic()]
         state = {'url': ''}
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix='tmole-fwd')
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=TMOLE_MAX_WORKERS, thread_name_prefix='tmole-fwd')
+        reader = None
+
+        def is_stopping():
+            return self._stopped_or_failed() or dead_peer.is_set()
 
         def pump():
             try:
-                while not self._stopped_or_failed():
-                    frame = _ws_client_recv(sock, buf)
+                while not is_stopping():
+                    frame = _ws_client_recv(sock, buf, stop_check=is_stopping)
                     if frame is None:
                         break
+                    last_rx[0] = time.monotonic()
                     opcode, payload = frame
                     if opcode == 0x8:
                         break
@@ -1301,7 +1346,10 @@ class QuickTunnel:
                         try:
                             _ws_client_send(sock, send_lock, payload, opcode=0xA)
                         except Exception:
+                            dead_peer.set()
                             break
+                        continue
+                    if opcode == 0xA:
                         continue
                     if opcode != 0x1:
                         continue
@@ -1317,21 +1365,37 @@ class QuickTunnel:
                             assigned.set()
                     elif mtype == 'forwardedRequest':
                         try:
-                            executor.submit(self._forward_tunnelmole_request, sock, send_lock, msg)
+                            executor.submit(self._forward_tunnelmole_request, sock, send_lock, msg, dead_peer)
                         except RuntimeError:
                             break
             except Exception:
                 pass
             finally:
+                dead_peer.set()
                 pump_exited.set()
 
         def heartbeat():
             while not self.cancel.wait(TMOLE_PING_INTERVAL):
-                if pump_exited.is_set() or self._stopped_or_failed():
+                if pump_exited.is_set() or is_stopping():
                     break
+                ping_at = time.monotonic()
                 try:
                     _ws_client_send(sock, send_lock, b'ka', opcode=0x9)
                 except Exception:
+                    dead_peer.set()
+                    break
+                pong_deadline = ping_at + TMOLE_PONG_TIMEOUT
+                while time.monotonic() < pong_deadline:
+                    if pump_exited.is_set() or is_stopping():
+                        return
+                    if last_rx[0] >= ping_at:
+                        break
+                    rem = min(0.25, max(0.01, pong_deadline - time.monotonic()))
+                    if self.cancel.wait(rem):
+                        return
+                if last_rx[0] < ping_at and not pump_exited.is_set() and not is_stopping():
+                    _tunnel_log('tunnelmole heartbeat pong timeout; marking connection dead')
+                    dead_peer.set()
                     break
 
         try:
@@ -1346,7 +1410,7 @@ class QuickTunnel:
 
             deadline = time.monotonic() + TMOLE_ASSIGN_TIMEOUT
             while not assigned.is_set() and not pump_exited.is_set():
-                if self._stopped_or_failed() or time.monotonic() >= deadline:
+                if is_stopping() or time.monotonic() >= deadline:
                     break
                 assigned.wait(0.15)
 
@@ -1362,10 +1426,11 @@ class QuickTunnel:
             ok = False
             last_detail = 'health_timeout'
             while time.monotonic() < health_deadline:
-                if self._stopped_or_failed() or pump_exited.is_set():
+                if is_stopping() or pump_exited.is_set():
                     return 'cancelled', ''
                 ok, detail = _probe_https_health(
-                    url, token=self._probe_token, expected_session=self._probe_session, timeout=5.5,
+                    url, token=self._probe_token, expected_session=self._probe_session,
+                    prefer_proxy=(route_label == 'proxy'), timeout=5.5,
                 )
                 if ok:
                     break
@@ -1392,10 +1457,15 @@ class QuickTunnel:
             self._fail('互联网连接已断开，请点击“重试连接”生成新二维码')
             return 'closed_after_ready', ''
         finally:
+            dead_peer.set()
+            if reader is not None:
+                reader.join(2.0)
             self._close_socket(sock)
             with self.lock:
                 if self._active_sock is sock:
                     self._active_sock = None
+                if self._dead_peer is dead_peer:
+                    self._dead_peer = None
             executor.shutdown(wait=False)
 
     def _run(self):
@@ -1411,6 +1481,7 @@ class QuickTunnel:
                 self._fail(message)
             return
 
+        run_start = time.monotonic()
         threading.Thread(target=self._timeout, daemon=True).start()
         cf_error = ''
         saw_rate_limit = False
@@ -1441,15 +1512,22 @@ class QuickTunnel:
             if explicit_cf:
                 self._fail(cf_error)
                 return
+        finally:
+            with self.lock:
+                self._downloading = False
 
         if self._stopped_or_failed():
             return
 
         if tool:
             routes = _cf_route_plan()
+            cf_budget_cutoff = max(20.0, TUNNEL_TIMEOUT_SECONDS - 35.0)
             for idx, (route_label, env) in enumerate(routes):
                 if self._stopped_or_failed():
                     return
+                if not explicit_cf and idx > 0 and (time.monotonic() - run_start) >= cf_budget_cutoff:
+                    _tunnel_log('preserving remaining time budget for tier-3 fallback')
+                    break
                 delay = CF_RETRY_DELAYS[idx] if idx < len(CF_RETRY_DELAYS) else 2.0
                 if idx > 0:
                     hint = '通道繁忙，正在切换网络线路重试…' if route_label != 'default' else '通道繁忙，正在自动重试…'
@@ -1526,9 +1604,15 @@ class QuickTunnel:
         with self.lock:
             self.cancel.set()
             self.connected.set()
+            self._downloading = False
             self.status, self.message = 'closed', '互联网连接已关闭'
             process = self.process
             sock = self._active_sock
-            self._active_sock = None
-        self._close_socket(sock)
+            dead_peer = self._dead_peer
+            if dead_peer is None:
+                self._active_sock = None
+        if dead_peer is not None:
+            dead_peer.set()
+        else:
+            self._close_socket(sock)
         self._terminate(process)

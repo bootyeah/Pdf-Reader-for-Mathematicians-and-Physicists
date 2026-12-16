@@ -400,13 +400,15 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
         await page.locator('#whiteboard-engine').click(); await page.waitForTimeout(800);
         assert.equal(calls.filter(c => c.action === 'state').at(-1).engine, 'deepseek');
         assert.equal(calls.filter(c => c.action === 'state').at(-1).activeTarget, 'whiteboard');
-        // 白板识别卡住时再点一次识别按钮立即取消。
+        // 白板识别卡住时再点一次识别按钮立即取消，且取消后不得把上一次旧结果重新弹出来。
         await page.locator('#whiteboard-recognize').click();
         await page.waitForFunction(() => document.getElementById('whiteboard-recognize').textContent.includes('取消'));
         assert.equal(await page.locator('#whiteboard-recognize').isEnabled(), true);
         await page.locator('#whiteboard-recognize').click();
         await page.waitForFunction(() => document.getElementById('whiteboard-recognize').textContent.includes('识别'));
         assert.ok(calls.some(c => c.action === 'cancel_recognize'), '白板再点识别按钮应发送 cancel_recognize');
+        await page.waitForTimeout(900);
+        assert.equal(await page.locator('#whiteboard-result').isVisible(), false, '白板取消识别后不得复活旧识别结果');
         await page.locator('#whiteboard-close').click();
         await textTool.click(); await textTool.click();
         assert.equal(await whiteboard.isVisible(), true);
@@ -423,7 +425,7 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
         assert.equal(calls.filter(c => c.action === 'state').at(-1).engine, '');
         assert.equal(calls.filter(c => c.action === 'state').at(-1).activeTarget, 'formula');
         assert.equal(await page.locator('#formula-code').inputValue(), '$z=3$');
-        // 手机公式识别卡住时再点一次识别按钮立即取消。
+        // 手机公式识别卡住时再点一次识别按钮立即取消，且取消后不得复活旧结果、保留“已取消识别”提示。
         const cancelBefore = calls.filter(c => c.action === 'cancel_recognize').length;
         await click('phone-recognize');
         await page.waitForFunction(() => document.getElementById('formula-phone-recognize').textContent.includes('取消识别'));
@@ -431,6 +433,9 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
         await click('phone-recognize');
         await page.waitForFunction(() => document.getElementById('formula-phone-recognize').textContent.includes('识别手写'));
         assert.equal(calls.filter(c => c.action === 'cancel_recognize').length, cancelBefore + 1);
+        await page.waitForTimeout(900);
+        assert.equal(await page.locator('#formula-result').isVisible(), false, '手机公式取消识别后不得复活旧结果');
+        assert.match(await page.locator('#formula-status').textContent(), /已取消识别/);
         pass('白板二次入口、外部点击常驻、自由拖动缩放、折叠隐藏保持同步、双模型和识别结果隔离、小窗口适配');
         assert.deepEqual(errors, []);
     } finally { await browser.close(); await new Promise(r => server.close(r)); }

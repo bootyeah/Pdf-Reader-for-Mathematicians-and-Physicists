@@ -107,9 +107,11 @@
         _clearLiveByFilter({ pageId = '', scene = '', sidecarPage = 0, client = '', committedOnly = false, maxUpdateId = null } = {}) {
             let removed = false;
             for (const [k, entry] of this.liveStrokes) {
-                if (committedOnly && !entry.committed) continue;
                 if (client && entry.client !== client) continue;
-                if (maxUpdateId !== null && entry.commitUpdateId !== null && entry.commitUpdateId > maxUpdateId) continue;
+                const effUid = entry.commitUpdateId !== null ? entry.commitUpdateId : (entry.updateId ?? null);
+                const coveredByUid = maxUpdateId !== null && effUid !== null && effUid <= maxUpdateId;
+                if (committedOnly && !entry.committed && !coveredByUid) continue;
+                if (maxUpdateId !== null && effUid !== null && effUid > maxUpdateId) continue;
                 let match = true;
                 if (pageId) {
                     match = (!entry.pageId || entry.pageId === pageId);
@@ -190,6 +192,7 @@
                     c: typeof msg.c === 'string' && msg.c ? msg.c : '#111111',
                     w: Number(msg.w) || 3,
                     p: msg.p.map(pt => [pt[0], pt[1]]),
+                    updateId: Number.isInteger(msg.updateId) ? msg.updateId : null,
                     committed: false,
                     commitUpdateId: null,
                     updatedAt: now
@@ -229,6 +232,7 @@
                         c: typeof msg.c === 'string' && msg.c ? msg.c : '#111111',
                         w: Number(msg.w) || 3,
                         p: [],
+                        updateId,
                         committed: true,
                         commitUpdateId: updateId,
                         updatedAt: now
@@ -368,6 +372,7 @@
                         c: typeof st.c === 'string' && st.c ? st.c : '#111111',
                         w: Number(st.w) || 3,
                         p: st.p.map(pt => [pt[0], pt[1]]),
+                        updateId: Number.isInteger(st.updateId) ? st.updateId : null,
                         committed: !!st.committed,
                         commitUpdateId: Number.isInteger(st.commitUpdateId) ? st.commitUpdateId : null,
                         updatedAt: now

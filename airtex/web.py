@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections import Counter
+from collections import Counter, deque
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -209,6 +209,9 @@ class AppCore:
         self.pc_doc = {"w": 1000, "h": 700, "strokes": []}   # 鼠标手写画板
         self.pc_rev = 0                    # 鼠标画板版本号，每写一笔 +1
         self.seq = 0                       # 状态广播序号（每次状态变化 +1）
+        self.last_writer_client = ""       # 最近写入当前画布的客户端，用于避免 HTTP 长轮询回传自己的整页 doc
+        self.last_writer_rev = -1
+        self._seq_log = deque(maxlen=64)   # (seq, exclude_client) 记录，避免长轮询被自身写入频繁唤醒
         self.session = "%08x" % (int(time.time() * 1000) & 0xFFFFFFFF)
         self.device = ""                   # 手机 UA 猜出的名字
         self.client_ip = ""
@@ -230,12 +233,14 @@ class AppCore:
         self._recog_thread = None
         self._recog_gen = 0
         self._recog_cancel = None
+        self._recog_request_id = ""
+        self._early_recog_cancels = {}
         self._state_cond = threading.Condition(self.lock)
         self._stopped = False
 
     # ---------- 状态快照 ----------
 
-    def snapshot(self, since_rev=None, since_seq=None, since_bg_rev=None, since_sidecar_seq=None, inline_bg=True):
+    def snapshot(self, since_rev=None, since_seq=None, since_bg_rev=None, since_sidecar_seq=None, inline_bg=True, client_id=""):
         """状态快照。
 
         since_rev / since_seq 为 None 时一定带上完整文档（客户端首次询问）；
@@ -287,7 +292,14 @@ class AppCore:
                     self.sidecar_select_page if (self.sidecar_select_mode and self.scene == "sidecar") else 0
                 ),
             }
-            if since_rev is None or since_rev != self.rev:
+            omit_own_doc = (
+                bool(client_id)
+                and since_rev is not None
+                and since_rev >= 0
+                and self.last_writer_client == client_id
+                and self.last_writer_rev == self.rev
+            )
+            if (since_rev is None or since_rev != self.rev) and not omit_own_doc:
                 data["doc"] = self.doc
             has_bg_url = bool(self.scene == "sidecar" and self.sidecar_bg_bytes)
             if has_bg_url:
@@ -310,7 +322,16 @@ class AppCore:
             self._stopped = True
             self._state_cond.notify_all()
 
-    def wait_for_change(self, since_seq=None, since_rev=None, since_bg_rev=None, timeout=12.0):
+    def _has_visible_seq_after_locked(self, since_seq, client_id=""):
+        if since_seq is None or self.seq == since_seq:
+            return False
+        if not client_id:
+            return True
+        if self.seq < since_seq or (self.seq - since_seq) > len(self._seq_log):
+            return True
+        return any(ex != client_id for s, ex in self._seq_log if s > since_seq)
+
+    def wait_for_change(self, since_seq=None, since_rev=None, since_bg_rev=None, timeout=12.0, client_id=""):
         """HTTP 长轮询等待状态变更（无 WebSocket 通道时实现近实时 PC->手机推送）。"""
         timeout = max(0.0, min(15.0, float(timeout or 0.0)))
         if timeout <= 0.0:
@@ -318,10 +339,17 @@ class AppCore:
         deadline = time.monotonic() + timeout
         with self.lock:
             while not self._stopped:
-                if since_seq is not None and self.seq != since_seq:
+                if self._has_visible_seq_after_locked(since_seq, client_id=client_id):
                     return
                 if since_rev is not None and self.rev != since_rev:
-                    return
+                    own_write = (
+                        bool(client_id)
+                        and since_rev >= 0
+                        and self.last_writer_client == client_id
+                        and self.last_writer_rev == self.rev
+                    )
+                    if not own_write:
+                        return
                 if since_bg_rev is not None and self.scene == "sidecar" and self.sidecar_bg_rev != since_bg_rev:
                     return
                 rem = deadline - time.monotonic()
@@ -423,6 +451,7 @@ class AppCore:
                     "c": e["c"],
                     "w": e["w"],
                     "p": [list(pt) for pt in e["p"]],
+                    "updateId": e.get("updateId"),
                     "committed": bool(e.get("committed")),
                     "commitUpdateId": e.get("commitUpdateId"),
                 }
@@ -500,9 +529,13 @@ class AppCore:
                         "sidecarPage": removed["sidecarPage"] if removed else sidecar_page,
                     }
                 elif op == "start":
+                    existing_live = self._live_strokes.get(key)
+                    if existing_live is not None and existing_live.get("committed"):
+                        return False
                     pts = _sanitize_live_points(msg.get("p"))
                     if not pts:
                         return False
+                    live_uid = raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
                     kind = "eraser" if msg.get("k") == "eraser" else "pen"
                     color = _sanitize_hex_color(msg.get("c"))
                     try:
@@ -521,7 +554,7 @@ class AppCore:
                         "id": sid, "client": cid, "wid": wid,
                         "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
                         "docSize": [dw, dh], "k": kind, "c": color, "w": width,
-                        "p": pts, "committed": False, "commitUpdateId": None,
+                        "p": pts, "updateId": live_uid, "committed": False, "commitUpdateId": None,
                         "updatedAt": now_mono,
                     }
                     self._prune_live_strokes_locked(now_mono)
@@ -529,11 +562,12 @@ class AppCore:
                         "type": "live", "op": "start", "id": sid, "client": cid,
                         "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
                         "docSize": [dw, dh], "k": kind, "c": color, "w": width, "p": pts,
+                        "updateId": live_uid,
                     }
                 elif op == "pts":
                     entry = self._live_strokes.get(key)
                     pts = _sanitize_live_points(msg.get("p"))
-                    if not entry or not pts:
+                    if not entry or entry.get("committed") or not pts:
                         return False
                     remain = 50000 - len(entry["p"])
                     if remain <= 0:
@@ -597,7 +631,7 @@ class AppCore:
                                 "id": sid, "client": cid, "wid": wid,
                                 "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
                                 "docSize": [dw, dh], "k": kind, "c": color, "w": width,
-                                "p": pts, "committed": True, "commitUpdateId": update_id,
+                                "p": pts, "updateId": update_id, "committed": True, "commitUpdateId": update_id,
                                 "updatedAt": now_mono,
                             }
                             self._prune_live_strokes_locked(now_mono)
@@ -668,6 +702,7 @@ class AppCore:
     def push_state(self, extra=None, exclude_wid=None, exclude_client=None, include_bg=False):
         with self.lock:
             self.seq += 1
+            self._seq_log.append((self.seq, str(exclude_client or "")))
             bg_rev = None if include_bg else self.sidecar_bg_rev
             self._state_cond.notify_all()
         payload = {"type": "state"}
@@ -750,6 +785,8 @@ class AppCore:
                 self.page_id = self.board_page_id
                 self.page_generation += 1
                 self.rev += 1
+                self.last_writer_client = ""
+                self.last_writer_rev = -1
                 self.result = None
                 self.error = ""
                 self.sidecar_select_mode = False
@@ -801,6 +838,8 @@ class AppCore:
                 self.page_id = f"sidecar:{page}"
                 self.page_generation += 1
                 self.rev += 1
+                self.last_writer_client = ""
+                self.last_writer_rev = -1
                 self.result = None
                 self.error = ""
                 self.sidecar_select_mode = False
@@ -813,13 +852,24 @@ class AppCore:
                     self.sidecar_docs[page]["w"] = w
                     self.sidecar_docs[page]["h"] = h
 
-            # PDF 在草稿左侧，切换背景不改变文档尺寸、笔迹或页版本。
-            bg_changed = isinstance(bg_image, str) and (bg_image != self.sidecar_bg or with_pdf != self.sidecar_with_pdf)
-            if bg_changed:
-                self.sidecar_with_pdf = with_pdf
-                self.sidecar_bg = bg_image
-                self.sidecar_bg_bytes, self.sidecar_bg_ctype = _decode_data_url(bg_image)
-                self.sidecar_bg_rev += 1
+            # PDF 在草稿左侧，切换背景不改变文档尺寸、笔迹或页版本；翻页若新页未提供底图，需清空旧页底图避免串页残留。
+            if isinstance(bg_image, str):
+                bg_changed = (bg_image != self.sidecar_bg or with_pdf != self.sidecar_with_pdf)
+                if bg_changed:
+                    self.sidecar_with_pdf = with_pdf
+                    self.sidecar_bg = bg_image
+                    self.sidecar_bg_bytes, self.sidecar_bg_ctype = _decode_data_url(bg_image)
+                    self.sidecar_bg_rev += 1
+            elif page_changed or with_pdf != self.sidecar_with_pdf:
+                bg_changed = bool(self.sidecar_bg or self.sidecar_bg_bytes or with_pdf != self.sidecar_with_pdf)
+                if bg_changed:
+                    self.sidecar_with_pdf = with_pdf
+                    self.sidecar_bg = ""
+                    self.sidecar_bg_bytes = b""
+                    self.sidecar_bg_ctype = ""
+                    self.sidecar_bg_rev += 1
+            else:
+                bg_changed = False
 
         if page_changed or bg_changed or was_board:
             self._notify()
@@ -843,6 +893,7 @@ class AppCore:
                 self.sidecar_doc_page = p
                 self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
                 self.seq += 1
+                self._seq_log.append((self.seq, ""))
                 self._clear_live_strokes_locked(page_id=f"sidecar:{p}", scene="sidecar", sidecar_page=p)
 
     def reset_sidecar(self):
@@ -869,6 +920,8 @@ class AppCore:
                 self.page_id = self.board_page_id
                 self.page_generation += 1
                 self.rev += 1
+                self.last_writer_client = ""
+                self.last_writer_rev = -1
                 self.result = None
                 self.error = ""
         if was_sidecar:
@@ -968,6 +1021,8 @@ class AppCore:
                     self.sidecar_doc_page = p
                     self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
                     self.rev += 1
+                    self.last_writer_client = ""
+                    self.last_writer_rev = -1
                     self.cleared_seq += 1
                     self._clear_live_strokes_locked(page_id=f"sidecar:{p}", scene="sidecar", sidecar_page=p)
                 self.result = None
@@ -981,6 +1036,7 @@ class AppCore:
                 self.sidecar_doc_page = p
                 self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
                 self.seq += 1
+                self._seq_log.append((self.seq, ""))
                 self._clear_live_strokes_locked(page_id=f"sidecar:{p}", scene="sidecar", sidecar_page=p)
 
         if is_current:
@@ -1054,6 +1110,8 @@ class AppCore:
                     self.board_doc = deepcopy(doc)
                     self.board_page_id = self.page_id
                 self.rev += 1
+                self.last_writer_client = client_id or ""
+                self.last_writer_rev = self.rev
                 self.error = ""
                 if self.cfg.get("auto_recognize") and core.ink_pixels(doc) > 0:
                     self.auto_recognize_at = (
@@ -1065,13 +1123,16 @@ class AppCore:
             committed_page_id = page_id if page_id is not None else (
                 f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id
             )
-            # 清理已被本次正式文档覆盖的已抬笔实时笔迹，保留仍在书写中的新笔画
+            # 清理已被本次正式文档覆盖的已抬笔/同版本实时笔迹，保留仍在书写中的新笔画（updateId > update_id）
             for lkey, lentry in list(self._live_strokes.items()):
-                if not lentry.get("committed"):
-                    continue
                 if client_id and lentry.get("client") != client_id:
                     continue
                 c_uid = lentry.get("commitUpdateId")
+                if c_uid is None:
+                    c_uid = lentry.get("updateId")
+                covered_by_uid = isinstance(update_id, int) and isinstance(c_uid, int) and c_uid <= update_id
+                if not lentry.get("committed") and not covered_by_uid:
+                    continue
                 if c_uid is None or not isinstance(update_id, int) or c_uid <= update_id:
                     if not committed_page_id or not lentry.get("pageId") or lentry.get("pageId") == committed_page_id:
                         self._live_strokes.pop(lkey, None)
@@ -1117,6 +1178,11 @@ class AppCore:
             if from_pc:
                 # 电脑端主动清空要让手机也清空；手机自己清空则无需回推
                 self.cleared_seq += 1
+                self.last_writer_client = ""
+                self.last_writer_rev = -1
+            else:
+                self.last_writer_client = client_id or ""
+                self.last_writer_rev = self.rev
             cur_rev = self.rev
         self._notify()
         if wid is not None and not from_pc:
@@ -1141,6 +1207,8 @@ class AppCore:
                     self.board_doc = deepcopy(self.doc)
                     self._clear_live_strokes_locked(page_id=self.page_id or None, scene="board")
                 self.rev += 1
+                self.last_writer_client = client_id or ""
+                self.last_writer_rev = self.rev
                 self.result = None
             cur_rev = self.rev
             n = len(self.doc["strokes"])
@@ -1154,7 +1222,7 @@ class AppCore:
 
     def start_recognize(self, payload_doc=None, client_id="", wid=None,
                         remote=False, page_id=None, cfg_override=None,
-                        purpose=None, target=None, region_doc=None):
+                        purpose=None, target=None, region_doc=None, request_id=""):
         """发起识别：识别**当前模式**正在写的那块画布（或手动框选的子区域笔迹）。
 
         手机端点识别时会顺手把当前笔迹一起带上来（保证识别的是它自己
@@ -1177,7 +1245,10 @@ class AppCore:
             self.set_doc(payload_doc, rev=payload_doc.get("rev"),
                          client_id=client_id, wid=wid)
         sanitized_region = core.sanitize_doc(region_doc) if isinstance(region_doc, dict) else None
+        req_id = str(request_id or "").strip()[:80]
         with self.lock:
+            if req_id and self._early_recog_cancels.pop(req_id, None) is not None:
+                return False
             if remote and page_id is not None and page_id != self.page_id:
                 return False
             if self.recognizing:
@@ -1228,8 +1299,11 @@ class AppCore:
             recog_gen = self._recog_gen
             cancel_token = core.CancelToken()
             self._recog_cancel = cancel_token
+            self._recog_request_id = req_id
             self.recognizing = True
             self.recognizing_target = eff_target or ""
+            if self.result is not None and (not self.result.get("target") or self.result.get("target") == (eff_target or "")):
+                self.result = None
             self.sidecar_select_mode = False
             self.sidecar_select_page = 0
             self.error = ""
@@ -1245,19 +1319,34 @@ class AppCore:
         self._recog_thread.start()
         return True
 
-    def cancel_recognize(self, client_id="", wid=None):
+    def cancel_recognize(self, client_id="", wid=None, request_id=""):
         """立即取消正在进行的识别并中断上游请求，避免接口卡死时长时间等待超时。"""
+        req_id = str(request_id or "").strip()[:80]
+        now = time.monotonic()
         with self.lock:
+            if not self.recognizing:
+                if req_id:
+                    self._early_recog_cancels[req_id] = now + 30.0
+                    for k, exp in list(self._early_recog_cancels.items()):
+                        if exp < now or len(self._early_recog_cancels) > 32:
+                            self._early_recog_cancels.pop(k, None)
+                return False
+            if req_id and self._recog_request_id and req_id != self._recog_request_id:
+                return False
             was_recognizing = self.recognizing
+            prev_target = self.recognizing_target
             cancel_token = self._recog_cancel
             self._recog_gen += 1
             self._recog_cancel = None
+            self._recog_request_id = ""
             self.recognizing = False
             self.recognizing_target = ""
             self.auto_recognize_at = 0.0
             if was_recognizing:
                 self.error = ""
                 self.error_target = ""
+                if self.result is not None and (not self.result.get("target") or self.result.get("target") == prev_target):
+                    self.result = None
         if cancel_token is not None:
             cancel_token.cancel()
         if was_recognizing:
@@ -1323,10 +1412,12 @@ class AppCore:
                     or res.get("cancelled")):
                 if recog_gen is None or recog_gen == self._recog_gen:
                     self._recog_cancel = None
+                    self._recog_request_id = ""
                     self.recognizing = False
                     self.recognizing_target = ""
                 return None
             self._recog_cancel = None
+            self._recog_request_id = ""
             self.recognizing = False
             self.recognizing_target = ""
             stale_page = mode == core.MODE_PHONE and page_generation is not None and page_generation != self.page_generation
@@ -1637,16 +1728,18 @@ class Handler(BaseHTTPRequestHandler):
                 wait_s = 0.0
             inline_bg = (query.get("bgMode", [""])[0] != "url")
             is_pc_monitor = query.get("role", [""])[0] == "pc"
+            req_cid = "" if is_pc_monitor else ((query.get("_c") or [""])[0] or self.headers.get("X-Airtex-Client", ""))
             if not is_pc_monitor:
                 self.app.touch(device=core.guess_device_name(self._ua()),
                                ip=self._client_ip())
                 if wait_s > 0.0 and (since_seq is not None or since is not None):
                     self.app.wait_for_change(
-                        since_seq=since_seq, since_rev=since, since_bg_rev=bg_rev, timeout=wait_s,
+                        since_seq=since_seq, since_rev=since, since_bg_rev=bg_rev,
+                        timeout=wait_s, client_id=req_cid,
                     )
                     self.app.touch(device=core.guess_device_name(self._ua()),
                                    ip=self._client_ip())
-            return self._json(200, self.app.snapshot(since, since_bg_rev=bg_rev, inline_bg=inline_bg))
+            return self._json(200, self.app.snapshot(since, since_bg_rev=bg_rev, inline_bg=inline_bg, client_id=req_cid))
         if path == "/api/health":
             return self._json(200, {"ok": True, "app": core.APP_NAME,
                                     "protocol": PROTOCOL_VERSION,
@@ -1716,13 +1809,16 @@ class Handler(BaseHTTPRequestHandler):
                 started = self.app.start_recognize(
                     doc, client_id=cid, remote=True, page_id=body.get('pageId'),
                     region_doc=region_doc if isinstance(region_doc, dict) else None,
+                    request_id=body.get('requestId') or '',
                 )
             except ValueError as exc:
                 return self._json(400, {'ok': False, 'error': str(exc)})
             return self._json(200, {"ok": True, "started": started,
                                     "recognizing": self.app.recognizing})
         if path == "/api/cancel_recognize":
-            cancelled = self.app.cancel_recognize(client_id=cid)
+            cancelled = self.app.cancel_recognize(
+                client_id=cid, request_id=body.get('requestId') or '',
+            )
             return self._json(200, {"ok": True, "cancelled": cancelled,
                                     "recognizing": self.app.recognizing})
         if path == "/api/clear":
@@ -1885,9 +1981,10 @@ class Handler(BaseHTTPRequestHandler):
                 msg.get("doc"), client_id=client_id, wid=wid,
                 remote=True, page_id=msg.get('pageId'),
                 region_doc=region_doc if isinstance(region_doc, dict) else None,
+                request_id=msg.get('requestId') or '',
             )
         elif kind == "cancel_recognize":
-            app.cancel_recognize(client_id=client_id, wid=wid)
+            app.cancel_recognize(client_id=client_id, wid=wid, request_id=msg.get('requestId') or '')
         elif kind == "clear":
             app.clear(client_id=client_id, wid=wid)
         elif kind == "undo":

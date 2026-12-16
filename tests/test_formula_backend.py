@@ -1036,6 +1036,230 @@ class FormulaTest(unittest.TestCase):
         finally:
             self.post('phone', {'action': 'close', 'session': sid})
 
+    def test_cancel_hung_https_handshake_aborts_immediately(self):
+        import socket
+        import api_settings
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(2)
+        port = srv.getsockname()[1]
+        accepted = threading.Event()
+        release = threading.Event()
+        conns = []
+
+        def hang_tls_handshake():
+            try:
+                c, _ = srv.accept()
+                conns.append(c)
+                c.settimeout(5.0)
+                try:
+                    c.recv(4096)  # Consume TLS ClientHello and hang without sending ServerHello
+                except OSError:
+                    pass
+                accepted.set()
+                release.wait(10.0)
+            except OSError:
+                pass
+
+        th = threading.Thread(target=hang_tls_handshake, daemon=True)
+        th.start()
+        try:
+            token = api_settings.CancelToken()
+            req = urllib.request.Request(f'https://127.0.0.1:{port}/v1/chat/completions', data=b'{}')
+            cfg = {'proxy': '', 'timeout': 30}
+            outcome = {}
+
+            def worker():
+                t0 = time.monotonic()
+                try:
+                    with api_settings.open_request(req, cfg, cancel_token=token) as resp:
+                        resp.read()
+                except api_settings.CancelledError:
+                    outcome['cancelled'] = True
+                    outcome['dt'] = time.monotonic() - t0
+                except Exception as exc:
+                    outcome['err'] = repr(exc)
+                    outcome['dt'] = time.monotonic() - t0
+
+            wt = threading.Thread(target=worker)
+            wt.start()
+            self.assertTrue(accepted.wait(3.0), 'TLS ClientHello must reach server')
+            t_cancel = time.monotonic()
+            token.cancel()
+            wt.join(2.0)
+            self.assertFalse(wt.is_alive())
+            self.assertTrue(outcome.get('cancelled'), f'Expected CancelledError, got {outcome}')
+            self.assertLess(time.monotonic() - t_cancel, 1.0)
+        finally:
+            release.set()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            srv.close()
+            th.join(2.0)
+
+    def test_http_live_cleanup_and_long_poll_no_self_echo(self):
+        origin, token, sid = self.phone_pair(purpose='unified', activePurpose='whiteboard', activeTarget='sidecar')
+        try:
+            self.post('phone', {
+                'action': 'sidecar_sync', 'session': sid, 'active': True,
+                'page': 1, 'totalPages': 3, 'width': 1000, 'height': 1400,
+                'bgImage': self.image, 'withPdf': False,
+            })
+            app = bridge._sessions[sid]['server'].app
+
+            # 1) HTTP-only live stroke WITHOUT explicit commit is still pruned when /api/update arrives with matching updateId,
+            #    while a newer stroke (updateId=11) currently being drawn is preserved.
+            self.request(origin + '/api/live?t=' + token, {
+                'op': 'start', 'id': 1, 'client': 'http-c1', 'updateId': 10,
+                'pageId': 'sidecar:1', 'scene': 'sidecar', 'sidecarPage': 1,
+                'docSize': [1000, 1400], 'k': 'pen', 'c': '#111111', 'w': 3,
+                'p': [[100, 100], [180, 120]],
+            })
+            self.request(origin + '/api/live?t=' + token, {
+                'op': 'start', 'id': 2, 'client': 'http-c1', 'updateId': 11,
+                'pageId': 'sidecar:1', 'scene': 'sidecar', 'sidecarPage': 1,
+                'docSize': [1000, 1400], 'k': 'pen', 'c': '#dc2626', 'w': 3,
+                'p': [[220, 200], [260, 220]],
+            })
+            self.assertEqual(len(app.live_strokes_snapshot()), 2)
+
+            self.request(origin + '/api/update?t=' + token, {
+                'doc': {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [{'k': 'pen', 'c': '#111111', 'w': 3, 'p': [[100, 100], [180, 120]]}]},
+                'pageId': 'sidecar:1', 'client': 'http-c1', 'updateId': 10,
+            })
+            remaining = app.live_strokes_snapshot()
+            self.assertEqual([s['id'] for s in remaining], ['2'])
+
+            # HTTP clear_page removes remaining uncommitted live stroke immediately (undo/erase/move path).
+            self.request(origin + '/api/live?t=' + token, {
+                'op': 'clear_page', 'client': 'http-c1', 'pageId': 'sidecar:1', 'scene': 'sidecar', 'sidecarPage': 1,
+            })
+            self.assertEqual(app.live_strokes_snapshot(), [])
+
+            # 2) Long-poll for writing client http-c1 must NOT wake or echo its own doc back on /api/update,
+            #    but MUST wake immediately on PC state change without echoing own doc.
+            _, st0 = self.request(origin + '/api/state?bgMode=url&_c=http-c1&t=' + token)
+            poll_out = {}
+
+            def run_poll():
+                t0 = time.monotonic()
+                st, data = self.request(
+                    f"{origin}/api/state?rev={st0['rev']}&seq={st0['seq']}&wait=4&bgMode=url&_c=http-c1&t={token}"
+                )
+                poll_out['status'] = st
+                poll_out['data'] = data
+                poll_out['dt'] = time.monotonic() - t0
+
+            th = threading.Thread(target=run_poll)
+            th.start()
+            time.sleep(0.15)
+            # Self-write by http-c1
+            self.request(origin + '/api/update?t=' + token, {
+                'doc': {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [
+                    {'k': 'pen', 'c': '#111111', 'w': 3, 'p': [[100, 100], [180, 120]]},
+                    {'k': 'pen', 'c': '#2563eb', 'w': 3, 'p': [[300, 300], [360, 320]]},
+                ]},
+                'pageId': 'sidecar:1', 'client': 'http-c1', 'updateId': 12,
+            })
+            time.sleep(0.25)
+            self.assertTrue(th.is_alive(), 'Long-poll must not wake on client own write')
+
+            # PC toggles region-select mode -> wakes http-c1 immediately, still omitting redundant doc echo.
+            self.post('phone', {'action': 'sidecar_select_mode', 'session': sid, 'active': True, 'page': 1})
+            th.join(2.0)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(poll_out['status'], 200)
+            self.assertTrue(poll_out['data']['sidecarSelectMode'])
+            self.assertNotIn('doc', poll_out['data'], 'Own latest doc must not be echoed back to writer')
+
+            # Another client still gets the updated doc.
+            _, other_st = self.request(f"{origin}/api/state?rev={st0['rev']}&bgMode=url&_c=other-client&t={token}")
+            self.assertIn('doc', other_st)
+            self.assertEqual(len(other_st['doc']['strokes']), 2)
+        finally:
+            self.post('phone', {'action': 'close', 'session': sid})
+
+    def test_cancel_clears_stale_result_and_handles_request_id_races(self):
+        origin, token, sid = self.phone_pair(purpose='unified', activePurpose='formula', activeTarget='formula')
+        try:
+            self.request(origin + '/api/update?t=' + token, {'doc': self.doc, 'pageId': 'p-race'})
+            # First recognition succeeds and populates app.result.
+            with patch.object(Upstream, 'reply', '$a=1$'):
+                self.post('phone', {'action': 'recognize', 'session': sid, 'purpose': 'formula', 'target': 'formula'})
+                for _ in range(60):
+                    _, st1 = self.post('phone', {'action': 'state', 'session': sid})
+                    if not st1['recognizing']:
+                        break
+                    time.sleep(0.05)
+            self.assertEqual(st1['result']['latex'], '$a=1$')
+
+            # Early cancel with requestId before /api/recognize arrives prevents late start.
+            _, early = self.request(origin + '/api/cancel_recognize?t=' + token, {'client': 'ph1', 'requestId': 'ph1:99'})
+            self.assertFalse(early['cancelled'])
+            _, late_start = self.request(origin + '/api/recognize?t=' + token, {'client': 'ph1', 'pageId': 'p-race', 'requestId': 'ph1:99'})
+            self.assertFalse(late_start['started'])
+            self.assertFalse(late_start['recognizing'])
+
+            # Starting a 2nd recognition clears old target result; stale cancel with wrong requestId cannot kill it.
+            entered, release = threading.Event(), threading.Event()
+            def slow_recog(_cfg, _doc, _mode, cancel_token=None):
+                entered.set()
+                if cancel_token is not None:
+                    cancel_token.wait(5.0)
+                    if cancel_token.is_cancelled:
+                        return {'ok': False, 'cancelled': True, 'error': '已取消识别', 'latex': '', 'model': '', 'empty': False}
+                else:
+                    release.wait(5.0)
+                return {'ok': True, 'latex': '$b=2$', 'model': 'm', 'empty': False}
+
+            with patch.object(core, 'recognize_doc', side_effect=slow_recog):
+                _, started = self.request(origin + '/api/recognize?t=' + token, {'client': 'ph1', 'pageId': 'p-race', 'requestId': 'ph1:100'})
+                self.assertTrue(started['started'])
+                self.assertTrue(entered.wait(3.0))
+
+                # Stale cancel for an older requestId must NOT abort ph1:100.
+                _, stale_c = self.request(origin + '/api/cancel_recognize?t=' + token, {'client': 'ph1', 'requestId': 'ph1:98'})
+                self.assertFalse(stale_c['cancelled'])
+                self.assertTrue(stale_c['recognizing'])
+
+                # Matching cancel aborts ph1:100 and leaves result=None (old $a=1$ does not resurrect).
+                _, real_c = self.request(origin + '/api/cancel_recognize?t=' + token, {'client': 'ph1', 'requestId': 'ph1:100'})
+                self.assertTrue(real_c['cancelled'])
+                self.assertFalse(real_c['recognizing'])
+                _, st_after = self.post('phone', {'action': 'state', 'session': sid})
+                self.assertIsNone(st_after['result'])
+        finally:
+            self.post('phone', {'action': 'close', 'session': sid})
+
+    def test_sidecar_bg_cleared_when_switching_page_without_bg(self):
+        origin, token, sid = self.phone_pair(purpose='unified', activePurpose='whiteboard', activeTarget='sidecar')
+        try:
+            _, s1 = self.post('phone', {
+                'action': 'sidecar_sync', 'session': sid, 'active': True,
+                'page': 1, 'totalPages': 3, 'width': 1000, 'height': 1400,
+                'bgImage': self.image, 'withPdf': True,
+            })
+            bg_rev1 = s1['sidecarBgRev']
+            self.assertEqual(self.request(origin + f'/api/sidecar_bg?rev={bg_rev1}&t=' + token)[0], 200)
+
+            # Switch to page 2 without bgImage (e.g., snapshot failed) -> old page 1 bg must be cleared.
+            _, s2 = self.post('phone', {
+                'action': 'sidecar_sync', 'session': sid, 'active': True,
+                'page': 2, 'totalPages': 3, 'width': 1000, 'height': 1400,
+                'withPdf': False,
+            })
+            self.assertGreater(s2['sidecarBgRev'], bg_rev1)
+            _, phone_s2 = self.request(origin + '/api/state?bgMode=url&t=' + token)
+            self.assertNotIn('sidecarBgUrl', phone_s2)
+            self.assertNotIn('sidecarBg', phone_s2)
+            self.assertEqual(self.request(origin + f"/api/sidecar_bg?rev={s2['sidecarBgRev']}&t=" + token)[0], 404)
+        finally:
+            self.post('phone', {'action': 'close', 'session': sid})
+
     def test_validation_and_private_configs(self):
         self.assertEqual(self.post('recognize', {'kind': 'image', 'image': 'bad'})[0], 400)
         self.assertEqual(self.post('recognize', {'kind': 'other'})[0], 400)

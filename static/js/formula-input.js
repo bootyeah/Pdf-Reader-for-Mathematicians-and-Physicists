@@ -478,7 +478,7 @@
             else if (!data.online) { phoneWasOnline = false; }
             updatePhoneRecognizeButton(myRecognizing, !!data.recognizing && !myRecognizing);
             if (changed) drawPhone();
-            if (myRecognizing) { clearResult(); phoneResult = ''; status(); }
+            if (myRecognizing) { clearResult(); status(); }
             const myError = data.myError !== undefined
                 ? data.myError
                 : (data.error && (!data.errorTarget || data.errorTarget === 'formula') ? data.error : '');
@@ -504,7 +504,7 @@
             phone.action('cancel_recognize');
             return;
         }
-        clearResult(); phoneResult = ''; phone.action('recognize');
+        clearResult(); phone.action('recognize');
     };
     $('phone-clear').onclick = () => { clearResult(); phoneResult = ''; phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phone?.state?.pageId || '' }); phone.action('clear'); };
     $('crop').onclick = () => {

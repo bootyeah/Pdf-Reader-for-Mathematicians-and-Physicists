@@ -580,6 +580,8 @@ async function makeBeamerPdf() {
         );
 
         // Enable side-by-side PDF on PC and wait for phone to receive it
+        await pcPage.locator('#sidecar-hw-pair').hover();
+        await pcPage.waitForTimeout(220);
         await pcPage.locator('#sidecar-hw-pdf').click();
         await phonePage.waitForFunction(() => window.__airtex.sidecarWithPdf === true && window.__airtex.sidecarBgLoaded === true, { timeout: 10000 });
 

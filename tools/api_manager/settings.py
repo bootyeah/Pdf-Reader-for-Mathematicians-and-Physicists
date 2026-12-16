@@ -2,15 +2,20 @@
 import ast
 import copy
 import datetime
+import errno
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
 from pathlib import Path
 import re
+import select
 import socket
+import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -598,7 +603,7 @@ class CancelledError(RuntimeError):
 
 
 class CancelToken:
-    """Cooperative + socket-abort cancellation handle for blocking urllib requests."""
+    """Cooperative cancellation handle for blocking HTTP/HTTPS urllib requests."""
 
     def __init__(self):
         self._event = threading.Event()
@@ -617,17 +622,9 @@ class CancelToken:
     def _close_handle(handle):
         if handle is None:
             return
-        try:
-            if hasattr(handle, 'shutdown'):
-                handle.shutdown(socket.SHUT_RDWR)
-        except Exception:
-            pass
-        if isinstance(handle, socket.socket):
+        if isinstance(handle, socket.socket) and not isinstance(handle, ssl.SSLSocket):
             try:
-                # http.client uses sock.makefile(), raising _io_refs > 0 so sock.close() alone
-                # defers closesocket() on Windows; _real_close() unblocks recv() immediately.
-                socket.socket._real_close(handle)
-                return
+                handle.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
         try:
@@ -661,24 +658,275 @@ class CancelToken:
         return self._event.wait(timeout)
 
 
+_CONNECT_IN_PROGRESS = frozenset(
+    code for code in (
+        getattr(errno, 'EINPROGRESS', None),
+        getattr(errno, 'EWOULDBLOCK', None),
+        getattr(errno, 'EAGAIN', None),
+        getattr(errno, 'WSAEWOULDBLOCK', None),
+        getattr(errno, 'WSAEINPROGRESS', None),
+        getattr(errno, 'WSAEALREADY', None),
+        10035, 10036,
+    ) if code is not None
+)
+
+
+def _normalize_timeout(timeout):
+    if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
+        return socket.getdefaulttimeout()
+    return timeout
+
+
+def _wait_cancellable_io(sock, mode, cancel_token, deadline):
+    while True:
+        cancel_token.raise_if_cancelled()
+        step = 0.05
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError('timed out')
+            step = min(step, rem)
+        rlist = [sock] if 'r' in mode else []
+        wlist = [sock] if 'w' in mode else []
+        xlist = [sock] if 'x' in mode else []
+        r, w, x = select.select(rlist, wlist, xlist, step)
+        cancel_token.raise_if_cancelled()
+        if r or w or x:
+            return r, w, x
+
+
+class _CancellableSocketIO(io.RawIOBase):
+    def __init__(self, csock):
+        super().__init__()
+        self._csock = csock
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        self._checkClosed()
+        if not len(b):
+            return 0
+        return self._csock.recv_into(b)
+
+    def close(self):
+        if self.closed:
+            return
+        super().close()
+        self._csock._decref_socketios()
+
+
+class _CancellableSocket:
+    """Non-blocking socket/SSLSocket proxy with cooperative <=50ms cancellation on the owning thread."""
+
+    def __init__(self, sock, cancel_token, timeout=None):
+        self._sock = sock
+        self._cancel = cancel_token
+        self._timeout = _normalize_timeout(timeout)
+        self._io_refs = 0
+        self._closed = False
+        self._sock.setblocking(False)
+
+    def _deadline(self):
+        return None if self._timeout is None else time.monotonic() + self._timeout
+
+    def _close_real(self):
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def detach_underlying(self):
+        sock = self._sock
+        self._sock = None
+        self._closed = True
+        return sock
+
+    def do_handshake(self):
+        deadline = self._deadline()
+        while True:
+            self._cancel.raise_if_cancelled()
+            try:
+                self._sock.do_handshake()
+                return
+            except ssl.SSLWantReadError:
+                _wait_cancellable_io(self._sock, 'r', self._cancel, deadline)
+            except ssl.SSLWantWriteError:
+                _wait_cancellable_io(self._sock, 'w', self._cancel, deadline)
+
+    def recv(self, bufsize, flags=0):
+        deadline = self._deadline()
+        while True:
+            self._cancel.raise_if_cancelled()
+            try:
+                return self._sock.recv(bufsize, flags) if flags else self._sock.recv(bufsize)
+            except (BlockingIOError, ssl.SSLWantReadError):
+                _wait_cancellable_io(self._sock, 'r', self._cancel, deadline)
+            except ssl.SSLWantWriteError:
+                _wait_cancellable_io(self._sock, 'w', self._cancel, deadline)
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        deadline = self._deadline()
+        while True:
+            self._cancel.raise_if_cancelled()
+            try:
+                if nbytes or flags:
+                    return self._sock.recv_into(buffer, nbytes, flags)
+                return self._sock.recv_into(buffer)
+            except (BlockingIOError, ssl.SSLWantReadError):
+                _wait_cancellable_io(self._sock, 'r', self._cancel, deadline)
+            except ssl.SSLWantWriteError:
+                _wait_cancellable_io(self._sock, 'w', self._cancel, deadline)
+
+    def send(self, data, flags=0):
+        deadline = self._deadline()
+        while True:
+            self._cancel.raise_if_cancelled()
+            try:
+                return self._sock.send(data, flags) if flags else self._sock.send(data)
+            except (BlockingIOError, ssl.SSLWantWriteError):
+                _wait_cancellable_io(self._sock, 'w', self._cancel, deadline)
+            except ssl.SSLWantReadError:
+                _wait_cancellable_io(self._sock, 'r', self._cancel, deadline)
+
+    def sendall(self, data, flags=0):
+        view = memoryview(data).cast('B')
+        total = len(view)
+        sent = 0
+        while sent < total:
+            n = self.send(view[sent:], flags)
+            if n <= 0:
+                raise ConnectionError('socket connection broken')
+            sent += n
+
+    def makefile(self, mode='r', buffering=None, **kwargs):
+        self._io_refs += 1
+        raw = _CancellableSocketIO(self)
+        bufsize = io.DEFAULT_BUFFER_SIZE if buffering is None or buffering < 0 else buffering
+        if bufsize == 0:
+            return raw
+        return io.BufferedReader(raw, bufsize)
+
+    def _decref_socketios(self):
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._closed and self._io_refs == 0 and self._sock is not None:
+            self._close_real()
+
+    def settimeout(self, value):
+        self._timeout = _normalize_timeout(value)
+
+    def gettimeout(self):
+        return self._timeout
+
+    def setsockopt(self, *args, **kwargs):
+        return self._sock.setsockopt(*args, **kwargs)
+
+    def getsockopt(self, *args, **kwargs):
+        return self._sock.getsockopt(*args, **kwargs)
+
+    def fileno(self):
+        return self._sock.fileno() if self._sock is not None else -1
+
+    def shutdown(self, how):
+        if self._sock is not None:
+            return self._sock.shutdown(how)
+
+    def close(self):
+        self._closed = True
+        if self._io_refs <= 0 and self._sock is not None:
+            self._close_real()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _create_cancellable_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, *, cancel_token):
+    host, port = address
+    cancel_token.raise_if_cancelled()
+    eff_timeout = _normalize_timeout(timeout)
+    deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+    err = None
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    cancel_token.raise_if_cancelled()
+    for af, socktype, proto, _canonname, sa in infos:
+        cancel_token.raise_if_cancelled()
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if source_address:
+                sock.bind(source_address)
+            sock.setblocking(False)
+            rc = sock.connect_ex(sa)
+            if rc in _CONNECT_IN_PROGRESS:
+                _wait_cancellable_io(sock, 'wx', cancel_token, deadline)
+                rc = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if rc != 0:
+                raise OSError(rc, os.strerror(rc))
+            return _CancellableSocket(sock, cancel_token, eff_timeout)
+        except CancelledError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            raise
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if err is not None:
+        raise err
+    raise OSError('getaddrinfo returns an empty list')
+
+
 def _cancellable_conn_class(base_cls, cancel_token):
+    is_https = issubclass(base_cls, http.client.HTTPSConnection)
+
     class _CancellableConn(base_cls):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            orig_create = self._create_connection
 
-            def tracked_create(*cargs, **ckwargs):
-                cancel_token.raise_if_cancelled()
-                sock = orig_create(*cargs, **ckwargs)
-                cancel_token.attach(sock)
-                return sock
+            def tracked_create(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+                return _create_cancellable_connection(
+                    address, timeout=timeout, source_address=source_address, cancel_token=cancel_token,
+                )
 
             self._create_connection = tracked_create
 
         def connect(self):
             cancel_token.raise_if_cancelled()
-            super().connect()
-            cancel_token.attach(self.sock)
+            if not is_https:
+                super().connect()
+                return
+            http.client.HTTPConnection.connect(self)
+            raw_sock = self.sock.detach_underlying() if isinstance(self.sock, _CancellableSocket) else self.sock
+            server_hostname = self._tunnel_host if self._tunnel_host else self.host
+            ssl_sock = None
+            try:
+                raw_sock.setblocking(False)
+                ssl_sock = self._context.wrap_socket(
+                    raw_sock,
+                    server_hostname=server_hostname,
+                    do_handshake_on_connect=False,
+                )
+                csock = _CancellableSocket(ssl_sock, cancel_token, self.timeout)
+                self.sock = csock
+                csock.do_handshake()
+            except Exception:
+                target = ssl_sock if ssl_sock is not None else raw_sock
+                try:
+                    target.close()
+                except OSError:
+                    pass
+                self.sock = None
+                raise
 
     return _CancellableConn
 

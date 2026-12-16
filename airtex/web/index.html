@@ -843,7 +843,7 @@
         if (activeLiveStroke && drawing && drawing.p.length > activeLiveStroke.sentCount && !locked()) {
           liveStrokeScheduleFlush();
         }
-      });
+      }, 5000);
     }
   }
   function liveStrokeStart(stroke) {
@@ -885,11 +885,15 @@
     var chunk = [];
     for (var i = live.sentCount; i < stroke.p.length; i++) chunk.push(roundPt(stroke.p[i]));
     if (live.sentCount > 0) {
-      send({
+      var commitMsg = {
         type: "live", op: "commit", id: live.id,
         pageId: live.pageId, scene: live.scene, sidecarPage: live.sidecarPage,
         updateId: commitUpdateId, p: chunk
-      });
+      };
+      if (!send(commitMsg) && httpOnline) {
+        commitMsg.client = CLIENT_ID;
+        api("/api/live", commitMsg, function () {}, 5000);
+      }
     } else if (chunk.length) {
       send({
         type: "live", op: "commit", id: live.id,
@@ -910,17 +914,21 @@
       };
       if (!send(cancelMsg) && httpOnline) {
         cancelMsg.client = CLIENT_ID;
-        api("/api/live", cancelMsg, function () {});
+        api("/api/live", cancelMsg, function () {}, 5000);
       }
     }
   }
   function liveStrokeClearPage() {
     liveStrokeCancel();
-    send({
+    var clearMsg = {
       type: "live", op: "clear_page",
       pageId: currentPageId(), scene: serverScene,
       sidecarPage: isSidecar() ? sidecarPage : 0
-    });
+    };
+    if (!send(clearMsg) && httpOnline) {
+      clearMsg.client = CLIENT_ID;
+      api("/api/live", clearMsg, function () {}, 5000);
+    }
   }
   var penColor = "#111111";
   var colorButtons = Array.from($("colorPalette").querySelectorAll("button"));
@@ -2108,9 +2116,9 @@
   stage.addEventListener("wheel", onWheel, { passive: false });
 
   // ---------- 与服务端同步 ----------
-  var wsUnsupported = /(^|\.)tunnelmole\.net$/i.test(location.hostname || "");
+  var wsUnsupported = /(^|\.)tunnelmole\.(?:net|com)$/i.test(location.hostname || "");
   var ws = null, wsReady = false, wsBlocked = wsUnsupported, wsFailCount = 0, lastWsRetryAt = 0, wsReconnectTimer = 0;
-  var httpOnline = false, pollTimer = null, longPollTimer = 0, syncTimer = null;
+  var httpOnline = false, httpPollFailures = 0, pollXhr = null, pollTimer = null, longPollTimer = 0, syncTimer = null;
   var busy = false;
   var serverSession = null;      // 服务端会话 id：变了说明电脑端重启过
   var serverRev = -1;            // 服务端文档版本号
@@ -2136,7 +2144,9 @@
     };
     xhr.ontimeout = function () { done(0, null); };
     xhr.onerror = function () { done(0, null); };
+    xhr.onabort = function () { done(-1, null); };
     xhr.send(body ? JSON.stringify(body) : null);
+    return xhr;
   }
 
   function wsUrl() {
@@ -2197,21 +2207,22 @@
     return false;
   }
 
-  function loadSidecarBg(src, targetBgRev, attempt) {
+  function loadSidecarBg(src, targetBgRev, attempt, baseSrc) {
     if (!src || sidecarBgRev !== targetBgRev) return;
     if (sidecarBgRetryTimer) { clearTimeout(sidecarBgRetryTimer); sidecarBgRetryTimer = 0; }
+    var rawSrc = baseSrc || src;
     var bg = new Image();
     bg.onload = function () {
       if (sidecarBgRev === targetBgRev) { sidecarBgImg = bg; redraw(); }
     };
     bg.onerror = function () {
       if (sidecarBgRev !== targetBgRev) return;
-      if (attempt < 3 && src.indexOf("data:") !== 0) {
+      if (attempt < 3 && rawSrc.indexOf("data:") !== 0) {
         sidecarBgRetryTimer = setTimeout(function () {
           sidecarBgRetryTimer = 0;
           if (sidecarBgRev !== targetBgRev) return;
-          var sep = src.indexOf("?") < 0 ? "?" : "&";
-          loadSidecarBg(src + sep + "_r=" + (attempt + 1), targetBgRev, attempt + 1);
+          var sep = rawSrc.indexOf("?") < 0 ? "?" : "&";
+          loadSidecarBg(rawSrc + sep + "_r=" + (attempt + 1), targetBgRev, attempt + 1, rawSrc);
         }, 1200 * (attempt + 1));
       } else {
         sidecarBgRev = -1;
@@ -2235,7 +2246,14 @@
       var targetBgRev = msg.sidecarBgRev;
       sidecarBgRev = targetBgRev;
       if (msg.sidecarPage !== sidecarPage || !!msg.sidecarWithPdf !== sidecarWithPdf) sidecarBgImg = null;
-      loadSidecarBg(bgSrc, targetBgRev, 0);
+      loadSidecarBg(bgSrc, targetBgRev, 0, bgSrc);
+    } else if (!bgSrc && msg.scene === "sidecar" && (
+      (typeof msg.sidecarBgRev === "number" && msg.sidecarBgRev !== sidecarBgRev) ||
+      (msg.sidecarPage > 0 && msg.sidecarPage !== sidecarPage)
+    )) {
+      if (typeof msg.sidecarBgRev === "number") sidecarBgRev = msg.sidecarBgRev;
+      if (sidecarBgRetryTimer) { clearTimeout(sidecarBgRetryTimer); sidecarBgRetryTimer = 0; }
+      if (sidecarBgImg) { sidecarBgImg = null; redraw(); }
     }
     if (msg.scene === undefined) return false;
     var nextScene = (msg.scene === "sidecar" && msg.sidecarPage > 0) ? "sidecar" : "board";
@@ -2432,7 +2450,10 @@
       serverCleared = msg.clearedSeq;
     }
     var wasBusy = busy;
-    if (msg.recognizing !== undefined) setBusy(!!msg.recognizing && !locked());
+    if (msg.recognizing !== undefined) {
+      if (!msg.recognizing) activeRecogReqId = "";
+      setBusy(!!msg.recognizing && !locked());
+    }
     if (msg.recognizeCancelled && wasBusy) toast("已取消识别");
     if (typeof msg.sidecarSelectMode === "boolean" && regionSelectPending === 0 && !pendingRecognition) {
       var wantRegion = msg.sidecarSelectMode && isSidecar() && !locked() && !busy &&
@@ -2566,7 +2587,13 @@
   }
 
   function poll(immediate) {
-    if (polling) return;
+    if (polling) {
+      if (!immediate || !pollXhr) return;
+      var oldXhr = pollXhr;
+      pollXhr = null;
+      polling = false;
+      try { oldXhr.abort(); } catch (e) {}
+    }
     if (longPollTimer) { clearTimeout(longPollTimer); longPollTimer = 0; }
     polling = true;
     var useWait = !immediate && !(ws && wsReady) && httpOnline && serverSeq >= 0;
@@ -2574,20 +2601,30 @@
       (isSidecar() && sidecarBgImg ? "&bgRev=" + sidecarBgRev : "") +
       (useWait ? "&seq=" + serverSeq + "&wait=12" : "");
     var prevSeq = serverSeq, prevRev = serverRev, prevBg = sidecarBgRev, startedAt = Date.now();
-    api(url, null, function (status, data) {
+    var curXhr = api(url, null, function (status, data) {
+      if (curXhr !== pollXhr) return;
+      pollXhr = null;
       polling = false;
       if (status === 200 && data) {
         httpOnline = true;
+        httpPollFailures = 0;
         handleMessage(Object.assign({ type: "state" }, data));
         var changed = (serverSeq !== prevSeq || serverRev !== prevRev || sidecarBgRev !== prevBg);
         if (useWait && !(ws && wsReady) && !document.hidden && (changed || Date.now() - startedAt >= 250)) {
           longPollTimer = setTimeout(function () { longPollTimer = 0; poll(false); }, 120);
         }
-      } else if (status === 0) {
+      } else if (status === 403) {
         httpOnline = false;
-        if (!(ws && wsReady)) setStatus("未连接", false);
+        setStatus("token 错误", false);
+      } else if (status === 0 || status === 404 || status >= 500) {
+        httpPollFailures++;
+        if (status === 0 || status === 404 || httpPollFailures >= 2) {
+          httpOnline = false;
+          if (!(ws && wsReady)) setStatus("未连接", false);
+        }
       }
     }, useWait ? 22000 : 15000);
+    pollXhr = curXhr;
   }
 
   // ---------- UI 状态 ----------
@@ -2640,27 +2677,36 @@
 
   // ---------- 按钮 ----------
   var recogReqSeq = 0;
+  var activeRecogReqId = "";
   function cancelRecognition() {
     recogReqSeq++;
+    var cancelReqId = activeRecogReqId;
+    activeRecogReqId = "";
     pendingRecognition = "";
     pendingRegionDoc = null;
     setBusy(false);
     setStatus(locked() ? "电脑鼠标手写中" : "已连接", true);
     toast("已取消识别");
-    send({ type: "cancel_recognize" });
-    api("/api/cancel_recognize", {}, function () {});
+    var cancelMsg = { type: "cancel_recognize" };
+    if (cancelReqId) cancelMsg.requestId = cancelReqId;
+    if (!send(cancelMsg)) {
+      api("/api/cancel_recognize", cancelReqId ? { requestId: cancelReqId } : {}, function () {});
+    }
   }
   function requestRecognition(regionDoc) {
     var mySeq = ++recogReqSeq;
+    var reqId = CLIENT_ID + ":" + mySeq;
+    activeRecogReqId = reqId;
     setBusy(true);
     setStatus("识别中…", true);
     $("err").className = "";
-    var body = { doc: compactDoc() };
+    var body = { doc: compactDoc(), requestId: reqId };
     if (pagesEnabled || isSidecar()) body.pageId = currentPageId();
     if (regionDoc) body.regionDoc = regionDoc;
     api("/api/recognize", body, function (status, data) {
         if (mySeq !== recogReqSeq) return;
         if (status !== 200 || (data && data.started === false && !data.recognizing)) {
+          if (activeRecogReqId === reqId) activeRecogReqId = "";
           setBusy(false);
           toast("识别请求失败");
         }
