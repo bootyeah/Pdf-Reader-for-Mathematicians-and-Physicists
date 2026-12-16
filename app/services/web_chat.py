@@ -86,7 +86,7 @@ def _request(handler, key, queue, seq_box, op, **payload):
     seq_box[0] += 1
     expected_seq = seq_box[0]
     handler._sse({'bridge': {'id': key, 'seq': expected_seq, 'op': op, **payload}})
-    until = time.monotonic() + (180 if op == 'prepare' else 60 if op == 'start' else 25)
+    until = time.monotonic() + (180 if op == 'prepare' else 120 if op == 'start' and payload.get('list') else 60 if op == 'start' else 25)
     while time.monotonic() < until:
         try:
             reply = queue.get(timeout=0.35)

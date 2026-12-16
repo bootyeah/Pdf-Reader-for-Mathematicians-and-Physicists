@@ -202,7 +202,19 @@ chrome.runtime.onConnect.addListener(port => {
         if (!alreadyLoaded) await waitForOrigin(site, false);
         if (closed) return null;
         const {id, seq, op, ...job} = cmd;
-        const result = await execute(readerPrepareChat, job);
+        let result;
+        try {
+            result = await execute(readerPrepareChat, job);
+        } catch (err) {
+            if (closed || job.continueTurn) throw err;
+            result = null;
+        }
+        if (!result && !closed && !job.continueTurn) {
+            await wait(300);
+            await waitForOrigin(site, false);
+            if (closed) return null;
+            result = await execute(readerPrepareChat, job);
+        }
         if (!result) throw new Error('网页未就绪，请检查登录状态后重试。');
         if (result.staleSession) return result;
         running = !!result.sent;

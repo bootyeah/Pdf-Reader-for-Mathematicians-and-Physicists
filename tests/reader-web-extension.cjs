@@ -9,8 +9,8 @@ const {deps} = require('./reader-performance.cjs');
 const {chromium} = require(path.join(deps, 'playwright'));
 const extension = path.resolve(__dirname, '../tools/reader_web_chat');
 
-async function until(read) {
-    const end = Date.now() + 6000;
+async function until(read, timeout = 6000) {
+    const end = Date.now() + timeout;
     while (Date.now() < end) {
         const value = await read();
         if (value) return value;
@@ -68,11 +68,14 @@ function fixture(studio) {
                 '--force-device-scale-factor=' + (process.env.READER_TEST_SCALE || '1')]
         });
         const sites = [];
+        let nextBody = null;
         await context.route('https://**/*', route => {
             const host = new URL(route.request().url()).hostname;
             if (!['gemini.google.com', 'aistudio.google.com'].includes(host) || !route.request().isNavigationRequest()) return route.abort();
             sites.push(host);
-            return route.fulfill({contentType: 'text/html', body: fixture(host.startsWith('aistudio'))});
+            const body = nextBody || fixture(host.startsWith('aistudio'));
+            nextBody = null;
+            return route.fulfill({contentType: 'text/html', body});
         });
         const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', {timeout: 8000});
         const popups = () => worker.evaluate(async () => (await chrome.windows.getAll({windowTypes: ['popup']})));
@@ -204,6 +207,59 @@ function fixture(studio) {
             await send({op:'release'});
             await until(async () => (await popups()).length === 0);
             console.log('PASS', site, 'warm reuse, watch unchanged, zero-reload multi-turn continuation, and release');
+        }
+        // Regression: Gemini model picker appears >7s after editor (previously timed out at 7s).
+        // And AI Studio Run Settings toggle mounts lazily after editor appears.
+        const slowGeminiHtml =
+            '<style>.ql-editor{height:30px}</style>' +
+            '<div class="ql-editor" contenteditable="true"></div>' +
+            '<aside hidden><button data-test-id="bard-mode-option-1">4 Neon</button></aside>' +
+            '<script>setTimeout(() => {' +
+            'const b=document.createElement("button");' +
+            'b.setAttribute("data-test-id","bard-mode-menu-button");' +
+            'b.textContent="Model";' +
+            'b.onclick=()=>document.querySelector("aside").toggleAttribute("hidden");' +
+            'document.body.appendChild(b);' +
+            '}, 8000);</script>';
+        const slowStudioHtml =
+            '<ms-prompt-box><textarea></textarea></ms-prompt-box>' +
+            '<ms-model-carousel hidden><ms-model-carousel-row><button class="content-button">gemini-3.8-flash</button></ms-model-carousel-row></ms-model-carousel>' +
+            '<script>setTimeout(() => {' +
+            'const t=document.createElement("button");' +
+            't.setAttribute("aria-label","Open run settings");' +
+            't.textContent="Settings";' +
+            't.onclick=()=>setTimeout(() => {' +
+            'const host=document.createElement("ms-model-selector");' +
+            'const b=document.createElement("button");' +
+            'b.textContent="Model";' +
+            'b.onclick=()=>document.querySelector("ms-model-carousel").hidden=false;' +
+            'host.appendChild(b);document.body.appendChild(host);' +
+            '}, 300);' +
+            'document.body.appendChild(t);' +
+            '}, 400);</script>';
+        for (const [site, html, expected, waitTimeout] of [
+            ['web:gemini', slowGeminiHtml, ['4 Neon'], 16000],
+            ['web:aistudio', slowStudioHtml, ['gemini-3.8-flash'], 10000],
+        ]) {
+            nextBody = html;
+            await worker.evaluate(() => {
+                const create = chrome.tabs.create.bind(chrome.tabs);
+                chrome.tabs.create = options => {
+                    chrome.tabs.create = create;
+                    self.slowSyncUrl = options.url;
+                    return create({...options, url: chrome.runtime.getURL('window.html')});
+                };
+            });
+            const id = randomBytes(16).toString('hex');
+            await send({op: 'start', site, id, list: true});
+            const slowPage = await until(() => context.pages().find(p => p.url().endsWith('window.html')));
+            const targetUrl = await worker.evaluate(() => self.slowSyncUrl);
+            await slowPage.goto(targetUrl);
+            const res = await until(() => results.shift(), waitTimeout);
+            assert.deepEqual(res, {id, models: expected});
+            await send({op: 'end', id});
+            await until(() => context.pages().length === 1);
+            console.log('PASS', site, 'slow delayed picker model sync');
         }
     } finally {
         if (context) await context.close();

@@ -76,14 +76,33 @@ async function readerPrepareChat(site, job) {
 
     async function models() {
         const selector = studio ? 'ms-model-carousel-row .content-button' : gemChoices;
-        if (!first(selector)) first(picker).click();
-        await until(() => first(selector), '未能读取网页模型，请检查登录。');
+        const menuOpen = () => !!first(studio ? 'ms-model-carousel' : '[role="menu"], .mat-mdc-menu-panel');
+        let lastClick = 0;
+        let clicks = 0;
+        if (!first(selector)) {
+            first(picker)?.click();
+            lastClick = Date.now();
+            clicks = 1;
+        }
+        await until(() => {
+            const item = first(selector);
+            if (item) return item;
+            if (!menuOpen() && clicks < 3 && Date.now() - lastClick >= 1500) {
+                const btn = first(picker);
+                if (enabled(btn)) {
+                    btn.click();
+                    lastClick = Date.now();
+                    clicks += 1;
+                }
+            }
+            return null;
+        }, '未能读取网页模型，请检查登录。', 15000);
         if (studio) {
             const tab = find('ms-model-carousel button').find(el => el.innerText.trim() === 'Gemini');
             if (tab && !tab.matches('[aria-selected="true"], .mdc-tab--active, .selected')) {
                 tab.click();
                 await sleep(120);
-                await until(() => first(selector), '未能读取网页模型，请检查登录。', 2500);
+                await until(() => first(selector), '未能读取网页模型，请检查登录。', 7000);
             }
         }
         const result = new Map();
@@ -147,7 +166,7 @@ async function readerPrepareChat(site, job) {
             }[job.level];
             const matches = el => el && names.includes(lines(el)[0]?.toLowerCase());
             if (studio) {
-                const levelEl = await until(() => first(levelSelector), errorLevel);
+                const levelEl = await until(() => first(levelSelector), errorLevel, 12000);
                 if (!matches(levelEl)) {
                     levelEl.click();
                     const value = await until(() => find('mat-option').find(matches), errorLevel);
@@ -257,9 +276,27 @@ async function readerPrepareChat(site, job) {
             return {sent: true, continued: true};
         }
 
-        const initialEditor = await until(() => first(editorSelector), '未找到输入框，请点右侧账号图标检查登录或首次使用提示。', 20000);
-        if (studio && !first(picker)) first('button[aria-label*="Toggle run settings" i],button[aria-label*="Open run settings" i]')?.click();
-        await until(() => first(picker), '未找到模型菜单，请检查网页是否已登录。');
+        const initialEditor = await until(() => first(editorSelector), '未找到输入框，请点右侧账号图标检查登录或首次使用提示。', 35000);
+        let toggledRunSettings = false;
+        const pickerWaitStart = Date.now();
+        await until(() => {
+            const btn = first(picker);
+            if (enabled(btn)) return btn;
+            if (studio && !toggledRunSettings) {
+                const openBtn = first('button[aria-label*="Open run settings" i],button[aria-label*="Toggle run settings" i][aria-expanded="false"],button[aria-label*="Toggle run settings" i][aria-pressed="false"]');
+                if (enabled(openBtn)) {
+                    toggledRunSettings = true;
+                    openBtn.click();
+                } else if (Date.now() - pickerWaitStart >= 1500) {
+                    const toggleBtn = first('button[aria-label*="Toggle run settings" i]');
+                    if (enabled(toggleBtn) && toggleBtn.getAttribute('aria-expanded') !== 'true' && toggleBtn.getAttribute('aria-pressed') !== 'true') {
+                        toggledRunSettings = true;
+                        toggleBtn.click();
+                    }
+                }
+            }
+            return null;
+        }, '未找到模型菜单，请检查网页是否已登录。', 45000);
         if (job.list) return {models: [...(await models()).keys()]};
         check(!first('model-response, ms-chat-turn .chat-turn-container.model, gem-media-attachment img, ms-prompt-media img')
             && !valueOf(initialEditor), '网站恢复了之前的草稿，请先在网页处理草稿再发送。');
