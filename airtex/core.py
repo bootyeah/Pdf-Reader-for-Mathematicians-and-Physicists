@@ -462,6 +462,8 @@ def rasterize(doc, target_w=1500, margin=28, min_side=64, crop=True):
 
 prepare_image = _tex.prepare_image
 ApiError = _tex.ApiError
+CancelledError = _tex.CancelledError
+CancelToken = _tex.CancelToken
 _is_overload = _tex._is_overload
 clean_code = _tex.clean_code
 normalize_delimiters = _tex.normalize_delimiters
@@ -470,14 +472,14 @@ normalize_paragraph = _tex.normalize_paragraph
 is_empty_paragraph = _tex.is_empty_paragraph
 
 
-def _post_chat(cfg, img_b64, model, prompt, is_fallback=False):
-    return _tex._post_chat(cfg, img_b64, model, is_fallback=is_fallback, prompt=prompt)
+def _post_chat(cfg, img_b64, model, prompt, is_fallback=False, cancel_token=None):
+    return _tex._post_chat(cfg, img_b64, model, is_fallback=is_fallback, prompt=prompt, cancel_token=cancel_token)
 
 
-def call_api(cfg, img_b64, mode=MODE_PHONE):
+def call_api(cfg, img_b64, mode=MODE_PHONE, cancel_token=None):
     """调用 OpenAI 兼容的 chat/completions 视觉接口，返回 (文本, 实际模型名)。"""
     prompt = build_prompt(cfg, mode)
-    return _tex.call_api(cfg, img_b64, prompt=prompt, logger=log)
+    return _tex.call_api(cfg, img_b64, prompt=prompt, logger=log, cancel_token=cancel_token)
 
 
 def is_empty_result(code):
@@ -515,13 +517,16 @@ def is_empty_result(code):
 # 一次完整的识别流程
 # --------------------------------------------------------------------------
 
-def recognize_doc(cfg, doc, mode=MODE_PHONE):
+def recognize_doc(cfg, doc, mode=MODE_PHONE, cancel_token=None):
     """把笔迹文档送去识别，返回 dict：
     {ok, latex, model, error, image, image_b64, empty}
 
     mode 只用来挑选提示词（手机手写 / 鼠标手写）；两种模式的笔迹走的
     是同一套栅格化与识别流程，裁剪、最小边长等行为完全一致。
     """
+    if cancel_token is not None and cancel_token.is_cancelled:
+        return {"ok": False, "cancelled": True, "error": "已取消识别", "empty": False,
+                "latex": "", "model": "", "image": None, "image_b64": ""}
     img = rasterize(doc, target_w=int(cfg.get("raster_width", 1500) or 1500),
                     margin=int(cfg.get("crop_margin", 28) or 28),
                     min_side=int(cfg.get("min_side", 64) or 64))
@@ -538,8 +543,20 @@ def recognize_doc(cfg, doc, mode=MODE_PHONE):
             pass
     b64 = prepare_image(cfg, img)
     try:
-        text, model = call_api(cfg, b64, mode)
+        if cancel_token is not None:
+            try:
+                text, model = call_api(cfg, b64, mode, cancel_token=cancel_token)
+            except TypeError:
+                text, model = call_api(cfg, b64, mode)
+        else:
+            text, model = call_api(cfg, b64, mode)
+    except CancelledError:
+        return {"ok": False, "cancelled": True, "error": "已取消识别", "latex": "", "model": "",
+                "image": img, "image_b64": b64, "empty": False}
     except Exception as exc:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            return {"ok": False, "cancelled": True, "error": "已取消识别", "latex": "", "model": "",
+                    "image": img, "image_b64": b64, "empty": False}
         return {"ok": False, "error": str(exc), "latex": "", "model": "",
                 "image": img, "image_b64": b64, "empty": False}
     raw = clean_code(text)

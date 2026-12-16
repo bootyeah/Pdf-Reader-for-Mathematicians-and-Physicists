@@ -3,11 +3,13 @@ import ast
 import copy
 import datetime
 import hashlib
+import http.client
 import json
 import math
 import os
 from pathlib import Path
 import re
+import socket
 import threading
 import urllib.error
 import urllib.parse
@@ -591,11 +593,116 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def open_request(req, cfg):
+class CancelledError(RuntimeError):
+    """Raised when an in-flight API request is cancelled by the user."""
+
+
+class CancelToken:
+    """Cooperative + socket-abort cancellation handle for blocking urllib requests."""
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._handles = []
+
+    @property
+    def is_cancelled(self):
+        return self._event.is_set()
+
+    def raise_if_cancelled(self):
+        if self._event.is_set():
+            raise CancelledError('已取消识别')
+
+    @staticmethod
+    def _close_handle(handle):
+        if handle is None:
+            return
+        try:
+            if hasattr(handle, 'shutdown'):
+                handle.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        if isinstance(handle, socket.socket):
+            try:
+                # http.client uses sock.makefile(), raising _io_refs > 0 so sock.close() alone
+                # defers closesocket() on Windows; _real_close() unblocks recv() immediately.
+                socket.socket._real_close(handle)
+                return
+            except Exception:
+                pass
+        try:
+            if hasattr(handle, 'close'):
+                handle.close()
+        except Exception:
+            pass
+
+    def attach(self, handle):
+        if handle is None:
+            return
+        with self._lock:
+            if self._event.is_set():
+                close_now = True
+            else:
+                self._handles.append(handle)
+                close_now = False
+        if close_now:
+            self._close_handle(handle)
+            raise CancelledError('已取消识别')
+
+    def cancel(self):
+        self._event.set()
+        with self._lock:
+            handles = list(self._handles)
+            self._handles.clear()
+        for handle in handles:
+            self._close_handle(handle)
+
+    def wait(self, timeout):
+        return self._event.wait(timeout)
+
+
+def _cancellable_conn_class(base_cls, cancel_token):
+    class _CancellableConn(base_cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            orig_create = self._create_connection
+
+            def tracked_create(*cargs, **ckwargs):
+                cancel_token.raise_if_cancelled()
+                sock = orig_create(*cargs, **ckwargs)
+                cancel_token.attach(sock)
+                return sock
+
+            self._create_connection = tracked_create
+
+        def connect(self):
+            cancel_token.raise_if_cancelled()
+            super().connect()
+            cancel_token.attach(self.sock)
+
+    return _CancellableConn
+
+
+def open_request(req, cfg, cancel_token=None):
     proxy = cfg.get('proxy', '').strip()
     handler = (urllib.request.ProxyHandler() if proxy == 'system' else
                urllib.request.ProxyHandler({'http': proxy, 'https': proxy} if proxy else {}))
-    return urllib.request.build_opener(handler, _NoRedirect()).open(req, timeout=cfg.get('timeout', 120))
+    if cancel_token is None:
+        return urllib.request.build_opener(handler, _NoRedirect()).open(req, timeout=cfg.get('timeout', 120))
+    cancel_token.raise_if_cancelled()
+    http_conn = _cancellable_conn_class(http.client.HTTPConnection, cancel_token)
+    https_conn = _cancellable_conn_class(http.client.HTTPSConnection, cancel_token)
+
+    class _HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, request):
+            return self.do_open(http_conn, request)
+
+    class _HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, request):
+            return self.do_open(https_conn, request, context=self._context)
+
+    opener = urllib.request.build_opener(handler, _NoRedirect(), _HTTPHandler(), _HTTPSHandler())
+    return opener.open(req, timeout=cfg.get('timeout', 120))
 
 
 def redact(text, cfg):

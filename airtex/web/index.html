@@ -258,8 +258,8 @@
     color:#7e8b9f;
   }
   #fullscreenRecognizeBtn.busy{
-    opacity:.85;
-    cursor:wait;
+    opacity:.9;
+    cursor:pointer;
   }
   #app.writing-fullscreen.tools-collapsed #fullscreenUndoBtn,
   #app.writing-fullscreen.tools-collapsed #fullscreenRecognizeBtn{display:none}
@@ -631,7 +631,7 @@
   var notebookDb = null, pagesReady = false, restoredPages = false, notebookSaveError = false;
   var notebookKey = TOKEN || "default", pendingRecognition = "";
   var serverScene = "board", activePurpose = window.AIRTEX_PARAGRAPH ? "whiteboard" : "formula";
-  var sidecarPage = 0, sidecarTotal = 0, sidecarBgRev = -1, sidecarBgImg = null;
+  var sidecarPage = 0, sidecarTotal = 0, sidecarBgRev = -1, sidecarBgImg = null, sidecarBgRetryTimer = 0;
   var sidecarWithPdf = false, sidecarViews = Object.create(null), savedBoardState = null;
 
   function isSidecar() { return serverScene === "sidecar" && sidecarPage > 0; }
@@ -789,6 +789,7 @@
   var liveFlushTimer = 0;
   var lastLiveFlushTs = 0;
   var LIVE_FLUSH_MS = 20;
+  var liveHttpInFlight = false;
 
   function roundPt(p) {
     return [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100];
@@ -796,35 +797,53 @@
   function liveStrokeFlush(forceStart) {
     if (liveFlushTimer) { clearTimeout(liveFlushTimer); liveFlushTimer = 0; }
     if (!activeLiveStroke || !drawing || locked()) return;
-    if (!ws || !wsReady || ws.readyState !== 1) return;
-    // 网络拥塞背压：缓冲区堆积时暂缓发送，后续合并所有增量点避免滞后雪崩
-    if (!forceStart && ws.bufferedAmount > 32768) {
+    var useWs = !!(ws && wsReady && ws.readyState === 1);
+    if (!useWs) {
+      if (!httpOnline || liveHttpInFlight) return;
+    } else if (!forceStart && ws.bufferedAmount > 32768) {
+      // 网络拥塞背压：缓冲区堆积时暂缓发送，后续合并所有增量点避免滞后雪崩
       liveFlushTimer = setTimeout(function () { liveFlushTimer = 0; liveStrokeFlush(false); }, 40);
       return;
     }
     var total = drawing.p.length;
     if (total <= activeLiveStroke.sentCount) return;
+    if (!useWs && activeLiveStroke.sentCount === 0 && total < 2) return;
     var chunk = [];
     for (var i = activeLiveStroke.sentCount; i < total; i++) chunk.push(roundPt(drawing.p[i]));
-    var ok = false;
+    var msg;
     if (activeLiveStroke.sentCount === 0) {
-      ok = send({
+      msg = {
         type: "live", op: "start", id: activeLiveStroke.id,
+        updateId: activeLiveStroke.updateId,
         pageId: activeLiveStroke.pageId, scene: activeLiveStroke.scene,
         sidecarPage: activeLiveStroke.sidecarPage,
         docSize: [activeLiveStroke.docW, activeLiveStroke.docH],
         k: activeLiveStroke.k, c: activeLiveStroke.c, w: activeLiveStroke.w, p: chunk
-      });
+      };
     } else {
-      ok = send({
+      msg = {
         type: "live", op: "pts", id: activeLiveStroke.id,
+        updateId: activeLiveStroke.updateId,
         pageId: activeLiveStroke.pageId, scene: activeLiveStroke.scene,
         sidecarPage: activeLiveStroke.sidecarPage, p: chunk
-      });
+      };
     }
-    if (ok) {
+    if (useWs) {
+      if (send(msg)) {
+        activeLiveStroke.sentCount = total;
+        lastLiveFlushTs = Date.now();
+      }
+    } else {
+      liveHttpInFlight = true;
       activeLiveStroke.sentCount = total;
       lastLiveFlushTs = Date.now();
+      msg.client = CLIENT_ID;
+      api("/api/live", msg, function () {
+        liveHttpInFlight = false;
+        if (activeLiveStroke && drawing && drawing.p.length > activeLiveStroke.sentCount && !locked()) {
+          liveStrokeScheduleFlush();
+        }
+      });
     }
   }
   function liveStrokeStart(stroke) {
@@ -832,6 +851,7 @@
     if (locked() || !stroke) return;
     activeLiveStroke = {
       id: ++liveStrokeSeq,
+      updateId: editVersion + 1,
       pageId: currentPageId(),
       scene: serverScene,
       sidecarPage: isSidecar() ? sidecarPage : 0,
@@ -884,10 +904,14 @@
     var live = activeLiveStroke;
     activeLiveStroke = null;
     if (live && live.sentCount > 0) {
-      send({
+      var cancelMsg = {
         type: "live", op: "cancel", id: live.id,
         pageId: live.pageId, scene: live.scene, sidecarPage: live.sidecarPage
-      });
+      };
+      if (!send(cancelMsg) && httpOnline) {
+        cancelMsg.client = CLIENT_ID;
+        api("/api/live", cancelMsg, function () {});
+      }
     }
   }
   function liveStrokeClearPage() {
@@ -1112,20 +1136,22 @@
     var hasSel = isSidecar() && selection && selection.indices && selection.indices.length > 0;
     var recogLabel = regionRecogMode ? "取消框选"
       : (hasSel ? "识别选区" : (isParagraphMode() ? "识别段落" : "识别公式"));
-    $("recognizeBtn").textContent = busy ? "识别中…" : recogLabel;
+    var activeRecog = busy || !!pendingRecognition;
+    $("recognizeBtn").textContent = activeRecog ? "取消识别" : recogLabel;
     if ($("fullscreenRecognizeBtn")) {
-      $("fullscreenRecognizeBtn").classList.toggle("busy", busy);
-      $("fullscreenRecognizeBtn").setAttribute("aria-label", recogLabel);
-      $("fullscreenRecognizeBtn").title = recogLabel;
+      $("fullscreenRecognizeBtn").classList.toggle("busy", activeRecog);
+      $("fullscreenRecognizeBtn").setAttribute("aria-label", activeRecog ? "取消识别" : recogLabel);
+      $("fullscreenRecognizeBtn").title = activeRecog ? "取消识别" : recogLabel;
       var fsTxt = $("fullscreenRecognizeBtn").querySelector(".fullscreen-recog-text");
-      if (fsTxt) fsTxt.textContent = busy ? "识别中…" : recogLabel;
+      if (fsTxt) fsTxt.textContent = activeRecog ? "取消识别" : recogLabel;
     }
   }
 
   // 电脑端鼠标手写时，本页所有书写/识别入口都停用
   function updateButtons() {
     var lock = locked();
-    var recogDisabled = lock || busy || !!pendingRecognition || (!regionRecogMode && doc.strokes.length === 0);
+    var activeRecog = busy || !!pendingRecognition;
+    var recogDisabled = lock || (!activeRecog && !regionRecogMode && doc.strokes.length === 0);
     $("recognizeBtn").disabled = recogDisabled;
     $("undoBtn").disabled = lock;
     $("clearBtn").disabled = lock;
@@ -2082,7 +2108,9 @@
   stage.addEventListener("wheel", onWheel, { passive: false });
 
   // ---------- 与服务端同步 ----------
-  var ws = null, wsReady = false, pollTimer = null, syncTimer = null;
+  var wsUnsupported = /(^|\.)tunnelmole\.net$/i.test(location.hostname || "");
+  var ws = null, wsReady = false, wsBlocked = wsUnsupported, wsFailCount = 0, lastWsRetryAt = 0, wsReconnectTimer = 0;
+  var httpOnline = false, pollTimer = null, longPollTimer = 0, syncTimer = null;
   var busy = false;
   var serverSession = null;      // 服务端会话 id：变了说明电脑端重启过
   var serverRev = -1;            // 服务端文档版本号
@@ -2090,14 +2118,14 @@
   var serverCleared = 0;         // 服务端主动清空的次数（电脑端点「清空」）
   var editVersion = Date.now() * 1000, polling = false, lastWsMessage = Date.now(), syncError = '';
 
-  function api(path, body, cb) {
+  function api(path, body, cb, timeoutMs) {
     var xhr = new XMLHttpRequest();
     var finished = false;
     function done(status, data) { if (!finished) { finished = true; cb(status, data); } }
     var url = path + (path.indexOf("?") < 0 ? "?" : "&") + "_c=" +
       encodeURIComponent(CLIENT_ID) + (TOKEN ? "&t=" + encodeURIComponent(TOKEN) : "");
     xhr.open(body ? "POST" : "GET", url, true);
-    xhr.timeout = 20000;
+    xhr.timeout = timeoutMs || 22000;
     if (body) xhr.setRequestHeader("Content-Type", "application/json");
     xhr.setRequestHeader("X-Airtex-Client", CLIENT_ID);
     xhr.onreadystatechange = function () {
@@ -2118,10 +2146,16 @@
   }
 
   function connect() {
-    if (ws) return;
-    try { ws = new WebSocket(wsUrl()); } catch (err) { ws = null; return; }
+    if (ws || wsUnsupported) return;
+    if (wsBlocked && Date.now() - lastWsRetryAt < 60000) return;
+    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = 0; }
+    lastWsRetryAt = Date.now();
+    try { ws = new WebSocket(wsUrl()); } catch (err) { ws = null; wsFailCount++; if (wsFailCount >= 2) wsBlocked = true; return; }
     ws.onopen = function () {
       wsReady = true;
+      wsFailCount = 0;
+      wsBlocked = false;
+      httpOnline = true;
       lastWsMessage = Date.now();
       setStatus(locked() ? "电脑鼠标手写中" : "已连接", true);
       send({ type: "hello", client: CLIENT_ID, device: navigator.userAgent });
@@ -2138,9 +2172,19 @@
       handleMessage(msg);
     };
     ws.onclose = function () {
+      var wasOpen = wsReady;
       wsReady = false; ws = null;
-      setStatus("已断开", false);
-      setTimeout(connect, 1500);
+      if (wasOpen) {
+        wsFailCount = 0;
+        if (!httpOnline) setStatus("已断开", false);
+        if (!wsReconnectTimer) wsReconnectTimer = setTimeout(function () { wsReconnectTimer = 0; connect(); }, 1500);
+      } else {
+        wsFailCount++;
+        if (wsFailCount >= 2) wsBlocked = true;
+        if (!httpOnline) setStatus("已断开", false);
+        else if (!polling) poll(false);
+        if (!wsBlocked && !wsReconnectTimer) wsReconnectTimer = setTimeout(function () { wsReconnectTimer = 0; connect(); }, 2000);
+      }
     };
     ws.onerror = function () { };
   }
@@ -2153,21 +2197,45 @@
     return false;
   }
 
+  function loadSidecarBg(src, targetBgRev, attempt) {
+    if (!src || sidecarBgRev !== targetBgRev) return;
+    if (sidecarBgRetryTimer) { clearTimeout(sidecarBgRetryTimer); sidecarBgRetryTimer = 0; }
+    var bg = new Image();
+    bg.onload = function () {
+      if (sidecarBgRev === targetBgRev) { sidecarBgImg = bg; redraw(); }
+    };
+    bg.onerror = function () {
+      if (sidecarBgRev !== targetBgRev) return;
+      if (attempt < 3 && src.indexOf("data:") !== 0) {
+        sidecarBgRetryTimer = setTimeout(function () {
+          sidecarBgRetryTimer = 0;
+          if (sidecarBgRev !== targetBgRev) return;
+          var sep = src.indexOf("?") < 0 ? "?" : "&";
+          loadSidecarBg(src + sep + "_r=" + (attempt + 1), targetBgRev, attempt + 1);
+        }, 1200 * (attempt + 1));
+      } else {
+        sidecarBgRev = -1;
+      }
+    };
+    bg.src = src;
+  }
+
   function applySceneAndSidecar(msg) {
     if (msg.activePurpose === "formula" || msg.activePurpose === "whiteboard") {
       activePurpose = msg.activePurpose;
       if (!busy) setBusy(false);
     }
-    if (typeof msg.sidecarBg === "string" && msg.sidecarBg && msg.sidecarBgRev !== sidecarBgRev) {
+    var bgSrc = "";
+    if (typeof msg.sidecarBgUrl === "string" && msg.sidecarBgUrl) {
+      bgSrc = msg.sidecarBgUrl + (TOKEN ? (msg.sidecarBgUrl.indexOf("?") < 0 ? "?t=" : "&t=") + encodeURIComponent(TOKEN) : "");
+    } else if (typeof msg.sidecarBg === "string" && msg.sidecarBg) {
+      bgSrc = msg.sidecarBg;
+    }
+    if (bgSrc && msg.sidecarBgRev !== sidecarBgRev) {
       var targetBgRev = msg.sidecarBgRev;
       sidecarBgRev = targetBgRev;
       if (msg.sidecarPage !== sidecarPage || !!msg.sidecarWithPdf !== sidecarWithPdf) sidecarBgImg = null;
-      var bg = new Image();
-      bg.onload = function () {
-        if (sidecarBgRev === targetBgRev) { sidecarBgImg = bg; redraw(); }
-      };
-      bg.onerror = function () { if (sidecarBgRev === targetBgRev) sidecarBgRev = -1; };
-      bg.src = msg.sidecarBg;
+      loadSidecarBg(bgSrc, targetBgRev, 0);
     }
     if (msg.scene === undefined) return false;
     var nextScene = (msg.scene === "sidecar" && msg.sidecarPage > 0) ? "sidecar" : "board";
@@ -2235,6 +2303,7 @@
       serverScene = "board";
       sidecarPage = 0;
       sidecarWithPdf = false; sidecarBgImg = null; sidecarBgRev = -1;
+      if (sidecarBgRetryTimer) { clearTimeout(sidecarBgRetryTimer); sidecarBgRetryTimer = 0; }
       if (!pagesEnabled) $("app").classList.remove("whiteboard-pages");
       if (savedBoardState) {
         doc = savedBoardState.doc;
@@ -2362,7 +2431,9 @@
     if (typeof msg.clearedSeq === "number" && (switchedScene || msg.clearedSeq <= serverCleared)) {
       serverCleared = msg.clearedSeq;
     }
+    var wasBusy = busy;
     if (msg.recognizing !== undefined) setBusy(!!msg.recognizing && !locked());
+    if (msg.recognizeCancelled && wasBusy) toast("已取消识别");
     if (typeof msg.sidecarSelectMode === "boolean" && regionSelectPending === 0 && !pendingRecognition) {
       var wantRegion = msg.sidecarSelectMode && isSidecar() && !locked() && !busy &&
         (!msg.sidecarSelectPage || msg.sidecarSelectPage === sidecarPage);
@@ -2494,18 +2565,29 @@
     });
   }
 
-  function poll() {
+  function poll(immediate) {
     if (polling) return;
+    if (longPollTimer) { clearTimeout(longPollTimer); longPollTimer = 0; }
     polling = true;
-    var url = "/api/state?rev=" + serverRev + (isSidecar() && sidecarBgImg ? "&bgRev=" + sidecarBgRev : "");
+    var useWait = !immediate && !(ws && wsReady) && httpOnline && serverSeq >= 0;
+    var url = "/api/state?rev=" + serverRev + "&bgMode=url" +
+      (isSidecar() && sidecarBgImg ? "&bgRev=" + sidecarBgRev : "") +
+      (useWait ? "&seq=" + serverSeq + "&wait=12" : "");
+    var prevSeq = serverSeq, prevRev = serverRev, prevBg = sidecarBgRev, startedAt = Date.now();
     api(url, null, function (status, data) {
       polling = false;
       if (status === 200 && data) {
+        httpOnline = true;
         handleMessage(Object.assign({ type: "state" }, data));
+        var changed = (serverSeq !== prevSeq || serverRev !== prevRev || sidecarBgRev !== prevBg);
+        if (useWait && !(ws && wsReady) && !document.hidden && (changed || Date.now() - startedAt >= 250)) {
+          longPollTimer = setTimeout(function () { longPollTimer = 0; poll(false); }, 120);
+        }
       } else if (status === 0) {
-        setStatus("未连接", false);
+        httpOnline = false;
+        if (!(ws && wsReady)) setStatus("未连接", false);
       }
-    });
+    }, useWait ? 22000 : 15000);
   }
 
   // ---------- UI 状态 ----------
@@ -2557,7 +2639,19 @@
   }
 
   // ---------- 按钮 ----------
+  var recogReqSeq = 0;
+  function cancelRecognition() {
+    recogReqSeq++;
+    pendingRecognition = "";
+    pendingRegionDoc = null;
+    setBusy(false);
+    setStatus(locked() ? "电脑鼠标手写中" : "已连接", true);
+    toast("已取消识别");
+    send({ type: "cancel_recognize" });
+    api("/api/cancel_recognize", {}, function () {});
+  }
   function requestRecognition(regionDoc) {
+    var mySeq = ++recogReqSeq;
     setBusy(true);
     setStatus("识别中…", true);
     $("err").className = "";
@@ -2565,6 +2659,7 @@
     if (pagesEnabled || isSidecar()) body.pageId = currentPageId();
     if (regionDoc) body.regionDoc = regionDoc;
     api("/api/recognize", body, function (status, data) {
+        if (mySeq !== recogReqSeq) return;
         if (status !== 200 || (data && data.started === false && !data.recognizing)) {
           setBusy(false);
           toast("识别请求失败");
@@ -2587,7 +2682,11 @@
   var suppressRecogClickUntil = 0;
   function handleRecognizeClick() {
     if (Date.now() < suppressRecogClickUntil) return;
-    if (busy || locked()) return;
+    if (locked()) return;
+    if (busy || pendingRecognition) {
+      cancelRecognition();
+      return;
+    }
     onUp({ type: "touchcancel", cancelable: false });
     if (regionRecogMode) {
       setRegionRecogMode(false, true);
@@ -2756,6 +2855,7 @@
     get client() { return CLIENT_ID; },
     get size() { return [doc.w, doc.h]; },
     get connected() { return !!(ws && wsReady); },
+    get httpOnline() { return httpOnline; },
     get busy() { return busy; },
     get latex() { return lastLatex; },
     get dirty() { return dirty || syncQueue.length > 0; },
@@ -2835,7 +2935,7 @@
     document.addEventListener("dblclick", function (e) { e.preventDefault(); });
 
     var helloPage = currentPageId(), helloEdit = editVersion;
-    api("/api/hello", { device: navigator.userAgent, client: CLIENT_ID },
+    api("/api/hello", { device: navigator.userAgent, client: CLIENT_ID, bgMode: "url" },
         function (status, data) {
       if (status === 200 && data) {
         if (data.protocol && PROTOCOL && data.protocol !== PROTOCOL) {
@@ -2867,31 +2967,41 @@
           if (r0 && r0.mode && r0.mode !== "phone") r0 = null;
           if (!(pagesEnabled || isSidecar()) || !data.state.pageId || data.state.pageId === currentPageId()) applyResult(r0, data.state.error, null);
         }
+        httpOnline = true;
         setStatus(locked() ? "电脑鼠标手写中" : "已连接", true);
         if (pagesEnabled && !isSidecar()) { dirty = true; queueSync(); }
+        if (!(ws && wsReady) && !polling) poll(false);
       } else if (status === 403) {
+        httpOnline = false;
         setStatus("token 错误", false);
         $("err").textContent = "连接被拒绝：访问地址里的 token 不正确，请重新扫二维码。";
         $("err").className = "show";
       } else {
+        httpOnline = false;
         setStatus("未连接", false);
       }
     });
 
     connect();
+    var lastPollAt = 0;
     pollTimer = setInterval(function () {
-      // 暂停期间也要轮询：电脑端切回手机手写时得第一时间知道
-      poll();
+      var now = Date.now();
+      var pollGap = (ws && wsReady) ? 6000 : 1500;
+      if (!polling && now - lastPollAt >= pollGap) {
+        lastPollAt = now;
+        // 暂停期间也要轮询：电脑端切回手机手写时得第一时间知道
+        poll(false);
+      }
       if ((dirty || syncQueue.length) && !locked()) syncNow();
-      if (ws && wsReady && Date.now() - lastWsMessage > 20000) ws.close();
-      if (!ws) connect();
+      if (ws && wsReady && now - lastWsMessage > 35000) ws.close();
+      if (!ws && !wsUnsupported && (!wsBlocked || now - lastWsRetryAt >= 60000)) connect();
     }, 1500);
     window.addEventListener("resize", scheduleFit);
     window.addEventListener("orientationchange", function () {
       setTimeout(scheduleFit, 250);
     });
     setInterval(function () { send({ type: "ping", t: Date.now() }); }, 8000);
-    function resumeSync() { if (!document.hidden) { poll(); if (dirty || syncQueue.length) syncNow(); if (!ws) connect(); } }
+    function resumeSync() { if (!document.hidden) { poll(true); if (dirty || syncQueue.length) syncNow(); if (!ws && !wsBlocked) connect(); } }
     window.addEventListener('online', resumeSync);
     document.addEventListener('visibilitychange', resumeSync);
     window.addEventListener("beforeunload", function () { if (dirty || syncQueue.length) syncNow(); });

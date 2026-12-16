@@ -24,6 +24,8 @@ WHITEBOARD_PROMPT = api_settings.WHITEBOARD_PROMPT
 _sessions = {}
 _lock = threading.RLock()
 _ocr_slots = threading.BoundedSemaphore(2)
+_direct_cancels = {}
+_early_cancels = {}
 _reaper_started = False
 
 
@@ -118,6 +120,23 @@ def _purpose_config(cfg, purpose):
     return cfg
 
 
+def cancel_recognize(body):
+    req_id = str(body.get('requestId') or '').strip()[:80]
+    if not req_id:
+        return {'ok': True, 'cancelled': False}
+    now = time.monotonic()
+    with _lock:
+        token = _direct_cancels.get(req_id)
+        if token is None:
+            _early_cancels[req_id] = now + 30.0
+            for k, exp in list(_early_cancels.items()):
+                if exp < now or len(_early_cancels) > 64:
+                    _early_cancels.pop(k, None)
+            return {'ok': True, 'cancelled': False}
+    token.cancel()
+    return {'ok': True, 'cancelled': True}
+
+
 def recognize(body, deepseek=None):
     core, _, _, tex = _modules()
     kind = body.get('kind')
@@ -125,14 +144,29 @@ def recognize(body, deepseek=None):
         raise ValueError('不支持的识别类型')
     purpose = body.get('purpose')
     cfg = _purpose_config(_engine_config(kind, _engine(body), deepseek, purpose=purpose), purpose)
-    if not _ocr_slots.acquire(blocking=False):
-        raise RuntimeError('正在识别其他公式，请稍后重试')
+    req_id = str(body.get('requestId') or '').strip()[:80]
+    cancel_token = tex.CancelToken()
+    if req_id:
+        with _lock:
+            if _early_cancels.pop(req_id, None) is not None:
+                return {'ok': False, 'cancelled': True, 'error': '已取消识别'}
+            _direct_cancels[req_id] = cancel_token
+    acquired = False
     try:
+        acquired = _ocr_slots.acquire(blocking=True, timeout=0.6)
+        if not acquired:
+            raise RuntimeError('正在识别其他公式，请稍后重试')
+        cancel_token.raise_if_cancelled()
         if kind == 'handwriting':
             doc = body.get('doc')
             if not isinstance(doc, dict):
                 raise ValueError('手写画板数据无效')
-            result = core.recognize_doc(cfg, core.sanitize_doc(doc), core.MODE_PC)
+            try:
+                result = core.recognize_doc(cfg, core.sanitize_doc(doc), core.MODE_PC, cancel_token=cancel_token)
+            except TypeError:
+                result = core.recognize_doc(cfg, core.sanitize_doc(doc), core.MODE_PC)
+            if result.get('cancelled') or cancel_token.is_cancelled:
+                return {'ok': False, 'cancelled': True, 'error': '已取消识别'}
             return {k: result.get(k) for k in ('ok', 'latex', 'model', 'empty', 'error')}
         from PIL import Image, ImageOps
         value = body.get('image', '')
@@ -153,7 +187,10 @@ def recognize(body, deepseek=None):
             raise ValueError('图片无法读取，请使用 PNG、JPEG 或 WebP 图片') from exc
         if min(img.size) < 2:
             raise ValueError('图片太小，请重新框选')
-        text, model = tex.call_api(cfg, tex.prepare_image(cfg, img))
+        try:
+            text, model = tex.call_api(cfg, tex.prepare_image(cfg, img), cancel_token=cancel_token)
+        except TypeError:
+            text, model = tex.call_api(cfg, tex.prepare_image(cfg, img))
         raw = tex.clean_code(text)
         paragraph = cfg.get('output_kind') == 'paragraph'
         if paragraph:
@@ -165,8 +202,15 @@ def recognize(body, deepseek=None):
             latex = '' if empty else tex.normalize_delimiters(raw)
             err = '未检测到公式，请缩小到公式区域后重试' if empty else ''
         return {'ok': True, 'latex': latex, 'model': model, 'empty': empty, 'error': err}
+    except tex.CancelledError:
+        return {'ok': False, 'cancelled': True, 'error': '已取消识别'}
     finally:
-        _ocr_slots.release()
+        if req_id:
+            with _lock:
+                if _direct_cancels.get(req_id) is cancel_token:
+                    _direct_cancels.pop(req_id, None)
+        if acquired:
+            _ocr_slots.release()
 
 
 def _close(sid, *, idle_unpaired_only=False):
@@ -182,6 +226,7 @@ def _close(sid, *, idle_unpaired_only=False):
     if entry.get('tunnel'):
         entry['tunnel'].stop()
     app = entry['server'].app
+    app.cancel_recognize()
     app.set_mode('pc', save=False)
     with app.ws_lock:
         clients = list(app.ws_clients.values())
@@ -222,7 +267,13 @@ def _set_connection(entry, connection, retry=False):
             old, entry['tunnel'] = tunnel, None
         elif not tunnel or retry:
             old = tunnel
-            entry['tunnel'] = QuickTunnel(entry['server'].port)
+            new_tunnel = QuickTunnel(entry['server'].port)
+            if hasattr(new_tunnel, 'configure_probe'):
+                new_tunnel.configure_probe(
+                    token=entry['base'].get('token', ''),
+                    session=entry['server'].app.session,
+                )
+            entry['tunnel'] = new_tunnel
             entry['tunnel'].start()
     if old:
         old.stop()
@@ -391,6 +442,8 @@ def phone(body, deepseek=None):
         region_doc = body.get('regionDoc') if isinstance(body.get('regionDoc'), dict) else None
         app.start_recognize(cfg_override=cfg_override, purpose=req_purpose,
                             target=req_target, region_doc=region_doc)
+    elif action == 'cancel_recognize':
+        app.cancel_recognize()
     elif action == 'clear':
         app.clear(from_pc=True)
     elif action == 'sidecar_sync':
@@ -470,6 +523,8 @@ def handle(handler, deepseek=None):
         route = urllib.parse.urlsplit(handler.path).path
         if route == '/api/formula/recognize':
             result = recognize(body, deepseek)
+        elif route == '/api/formula/cancel':
+            result = cancel_recognize(body)
         elif route == '/api/formula/phone':
             handler._formula_state_poll = body.get('action') in ('state', 'context', 'sidecar_sync')
             result = phone(body, deepseek)

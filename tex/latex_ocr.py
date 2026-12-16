@@ -154,8 +154,14 @@ class ApiError(RuntimeError):
         self.code = code
 
 
-def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None):
+CancelledError = api_settings.CancelledError
+CancelToken = api_settings.CancelToken
+
+
+def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token=None):
     """按指定模型发一次 chat/completions 请求。"""
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     url = api_settings.completion_url(str(cfg.get("base_url", "")))
     text_prompt = cfg.get("prompt", "") if prompt is None else prompt
     payload = {
@@ -186,9 +192,26 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None):
     )
     # Shared transport supports direct, system and explicitly configured proxies.
     try:
-        with api_settings.open_request(req, cfg) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        if cancel_token is not None:
+            try:
+                cm = api_settings.open_request(req, cfg, cancel_token=cancel_token)
+            except TypeError:
+                cm = api_settings.open_request(req, cfg)
+        else:
+            cm = api_settings.open_request(req, cfg)
+        with cm as resp:
+            if cancel_token is not None:
+                cancel_token.attach(resp)
+                cancel_token.raise_if_cancelled()
+            raw_bytes = resp.read()
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            data = json.loads(raw_bytes.decode("utf-8"))
+    except CancelledError:
+        raise
     except urllib.error.HTTPError as exc:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise CancelledError("已取消识别") from exc
         detail = ""
         code = ""
         try:
@@ -201,6 +224,8 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None):
         raise ApiError(f"HTTP {exc.code}: {detail}",
                        http_status=exc.code, code=code)
     except Exception as exc:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise CancelledError("已取消识别") from exc
         raise RuntimeError(f"网络请求失败：{exc}")
     try:
         content = api_settings.protocol.completion_text(data, allow_empty=True)
@@ -209,7 +234,7 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None):
         raise RuntimeError(str(exc)) from exc
 
 
-def call_api(cfg, img_b64, prompt=None, logger=None):
+def call_api(cfg, img_b64, prompt=None, logger=None, cancel_token=None):
     """调用 OpenAI 兼容的 chat/completions 视觉接口。
 
     主模型遇到拥堵（HTTP 429，例如错误码 1305「该模型当前访问量过大」、
@@ -219,15 +244,21 @@ def call_api(cfg, img_b64, prompt=None, logger=None):
     model = cfg.get("model", "")
     emit = logger or log
     try:
-        return _post_chat(cfg, img_b64, model, prompt=prompt)
+        return _post_chat(cfg, img_b64, model, prompt=prompt, cancel_token=cancel_token)
     except ApiError as exc:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         fallback = str(cfg.get("fallback_model", "") or "").strip()
         if not fallback or fallback == model or not _is_overload(exc):
             raise
         emit(f"主模型 {model} 拥堵（{exc}），自动降级到 {fallback} 重试")
-        time.sleep(0.4)  # 官方建议增加重试间隔，避免立即高频重试
+        if cancel_token is not None:
+            if cancel_token.wait(0.4):
+                raise CancelledError("已取消识别")
+        else:
+            time.sleep(0.4)  # 官方建议增加重试间隔，避免立即高频重试
         retry_cfg = dict(cfg, model=fallback)
-        return _post_chat(retry_cfg, img_b64, fallback, is_fallback=True, prompt=prompt)
+        return _post_chat(retry_cfg, img_b64, fallback, is_fallback=True, prompt=prompt, cancel_token=cancel_token)
 
 
 def _is_overload(exc):

@@ -34,6 +34,7 @@
     input.before(panel);
     const $ = id => document.getElementById('formula-' + id);
     let epoch = 0, requestId = 0, controller = null, activeMode = '', expanded = false;
+    let recognizingKind = '', activeReqId = '', phoneRecognizing = false;
     let target = '', selection = [0, 0], savedSize = null, imageData = '';
     let doc = { w: 900, h: 360, strokes: [] }, stroke = null, eraser = false;
     let phoneResult = '';
@@ -45,10 +46,42 @@
     function status(message = '', error = false) { $('status').textContent = message; $('status').classList.toggle('formula-error', error); }
     function remember() { selection = [input.selectionStart, input.selectionEnd]; }
     ['select', 'keyup', 'click', 'input'].forEach(name => input.addEventListener(name, remember));
-    function cancelRequest() {
-        requestId++; controller?.abort(); controller = null;
-        $('hand-recognize').disabled = false;
-        $('image-recognize').disabled = !imageData;
+    function updateDirectRecognizeButtons() {
+        const handBusy = recognizingKind === 'handwriting';
+        const imgBusy = recognizingKind === 'image';
+        $('hand-recognize').disabled = imgBusy;
+        $('hand-recognize').innerHTML = handBusy
+            ? '<i class="ph ph-spinner ph-spin text-xs"></i><span>取消识别</span>'
+            : '<i class="ph ph-sparkle text-xs"></i><span>识别手写</span>';
+        $('hand-recognize').title = handBusy ? '点击取消当前识别' : '';
+        $('image-recognize').disabled = handBusy || (!imgBusy && !imageData);
+        $('image-recognize').innerHTML = imgBusy
+            ? '<i class="ph ph-spinner ph-spin text-xs"></i><span>取消识别</span>'
+            : '<i class="ph ph-sparkle text-xs"></i><span>识别图片</span>';
+        $('image-recognize').title = imgBusy ? '点击取消当前识别' : '';
+    }
+    function updatePhoneRecognizeButton(myRecog, otherRecog = false) {
+        phoneRecognizing = !!myRecog;
+        const btn = $('phone-recognize');
+        btn.disabled = !!otherRecog && !myRecog;
+        btn.innerHTML = myRecog
+            ? '<i class="ph ph-spinner ph-spin text-xs"></i><span>取消识别</span>'
+            : '<i class="ph ph-sparkle text-xs"></i><span>识别手写</span>';
+        btn.title = myRecog ? '点击取消当前识别' : '';
+    }
+    function notifyServerCancel(reqId) {
+        if (!reqId) return;
+        fetch('/api/formula/cancel', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ requestId: reqId })
+        }).catch(() => {});
+    }
+    function cancelRequest(notifyServer = true) {
+        const cancelledId = activeReqId;
+        requestId++; activeReqId = ''; recognizingKind = '';
+        controller?.abort(); controller = null;
+        if (notifyServer && cancelledId) notifyServerCancel(cancelledId);
+        updateDirectRecognizeButtons();
     }
     async function api(path, body, signal) {
         let response;
@@ -326,23 +359,40 @@
     }
     $('pen').onclick = () => { eraser = !eraser; updatePen(); };
     async function recognize(kind) {
+        if (recognizingKind === kind) { cancelRequest(true); status('已取消识别'); return; }
         if (kind === 'handwriting' && !doc.strokes.some(s => s.k === 'pen')) return status('先在画板上写下公式', true);
         if (kind === 'image' && !imageData) return status('请先选择或框选一张公式图片', true);
-        cancelRequest(); clearResult(); const id = requestId, token = epoch;
+        cancelRequest(true); clearResult(); const id = requestId, token = epoch;
+        const reqId = `f_${Date.now()}_${id}`;
+        activeReqId = reqId; recognizingKind = kind;
+        let timedOut = false;
         const currentController = controller = new AbortController();
-        const timeout = setTimeout(() => currentController.abort(), 135000);
-        $('hand-recognize').disabled = $('image-recognize').disabled = true;
-        status('正在识别…');
+        const timeout = setTimeout(() => { timedOut = true; currentController.abort(); }, 135000);
+        updateDirectRecognizeButtons();
+        status('正在识别…（再点一次可取消）');
         try {
-            const result = await api('recognize', kind === 'image' ? { kind, image: imageData, engine } : { kind, doc, engine }, controller.signal);
+            const payload = kind === 'image'
+                ? { kind, image: imageData, engine, requestId: reqId }
+                : { kind, doc, engine, requestId: reqId };
+            const result = await api('recognize', payload, controller.signal);
             if (!valid(token) || id !== requestId) return;
+            if (result.cancelled) return status('已取消识别');
             if (result.empty || !result.latex) return status(result.error || '未检测到公式，请重试', true);
             previewResult(result.latex); status();
         } catch (error) {
-            if (valid(token) && id === requestId) status(error.name === 'AbortError' ? '识别超时，请重试' : error.message, true);
+            if (valid(token) && id === requestId) {
+                if (error.name === 'AbortError') {
+                    if (timedOut) { notifyServerCancel(reqId); status('识别超时，请重试', true); }
+                } else {
+                    status(error.message, true);
+                }
+            }
         } finally {
             clearTimeout(timeout);
-            if (id === requestId) { controller = null; $('hand-recognize').disabled = false; $('image-recognize').disabled = !imageData; }
+            if (id === requestId) {
+                controller = null; activeReqId = ''; recognizingKind = '';
+                updateDirectRecognizeButtons();
+            }
         }
     }
     $('hand-recognize').onclick = () => recognize('handwriting');
@@ -358,7 +408,7 @@
     }
     function setImage(data) {
         imageData = data; $('image').src = data; $('image').hidden = false; $('image-hint').hidden = true;
-        $('image-recognize').disabled = false; clearResult(); status('图片已就绪，点击“识别图片”');
+        updateDirectRecognizeButtons(); clearResult(); status('图片已就绪，点击“识别图片”');
     }
     $('upload').onclick = () => $('image-file').click();
     $('image-drop').onclick = () => $('image-file').click();
@@ -426,7 +476,7 @@
             $('phone-status').dataset.online = String(!!data.online);
             if (data.online && !phoneWasOnline) { phoneWasOnline = true; showPairing(false); }
             else if (!data.online) { phoneWasOnline = false; }
-            $('phone-recognize').disabled = !!data.recognizing;
+            updatePhoneRecognizeButton(myRecognizing, !!data.recognizing && !myRecognizing);
             if (changed) drawPhone();
             if (myRecognizing) { clearResult(); phoneResult = ''; status(); }
             const myError = data.myError !== undefined
@@ -447,7 +497,15 @@
     });
     $('phone-tunnel-retry').onclick = () => phone.setConnection('internet', true);
     $('phone-reconnect').onclick = startPhone;
-    $('phone-recognize').onclick = () => { clearResult(); phoneResult = ''; phone.action('recognize'); };
+    $('phone-recognize').onclick = () => {
+        if (phoneRecognizing) {
+            updatePhoneRecognizeButton(false, false);
+            status('已取消识别');
+            phone.action('cancel_recognize');
+            return;
+        }
+        clearResult(); phoneResult = ''; phone.action('recognize');
+    };
     $('phone-clear').onclick = () => { clearResult(); phoneResult = ''; phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phone?.state?.pageId || '' }); phone.action('clear'); };
     $('crop').onclick = () => {
         if (!state.pdfDoc) return status('请先打开 PDF', true);

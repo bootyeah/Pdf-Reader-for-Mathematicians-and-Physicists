@@ -15,6 +15,7 @@ const { chromium } = require(path.join(deps, 'playwright'));
 function startMockGlmServer() {
     const requests = [];
     let reply = '识别结果 $x=1$';
+    let holdGate = null;
     const srv = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', c => chunks.push(c));
@@ -23,12 +24,20 @@ function startMockGlmServer() {
             const prompt = body?.messages?.[0]?.content?.[0]?.text || '';
             const imageUrl = body?.messages?.[0]?.content?.[1]?.image_url?.url || '';
             requests.push({ model: body.model, prompt, imageUrl });
-            const payload = JSON.stringify({
-                model: body.model,
-                choices: [{ message: { content: reply } }]
-            });
-            res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
-            res.end(payload);
+            const finish = () => {
+                if (res.writableEnded || res.destroyed) return;
+                const payload = JSON.stringify({
+                    model: body.model,
+                    choices: [{ message: { content: reply } }]
+                });
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+                res.end(payload);
+            };
+            if (holdGate) {
+                holdGate.promise.then(finish);
+            } else {
+                finish();
+            }
         });
     });
     return new Promise(resolve => {
@@ -36,7 +45,17 @@ function startMockGlmServer() {
             server: srv,
             port: srv.address().port,
             requests,
-            setReply(next) { reply = next; }
+            setReply(next) { reply = next; },
+            hold() {
+                let release;
+                const promise = new Promise(r => { release = r; });
+                holdGate = { promise, release };
+                return () => {
+                    const g = holdGate;
+                    holdGate = null;
+                    g?.release();
+                };
+            }
         }));
     });
 }
@@ -402,6 +421,124 @@ async function analyzeCanvasColors(page, selector) {
         await desktop.waitForFunction(() => SidecarHandwriting.getPageDoc(1)?.strokes?.length === 0);
         await phone.waitForFunction(() => window.__airtex.strokes === 0, null, { timeout: 5000 });
         console.log('PASS 5: 左键整页识别与置入清空规则完全兼容');
+
+        // ---------------------------------------------------------------------
+        // 6. 开启 PDF 并排同步后：在 PDF 区域手写并分别用电脑矩形框选、手机自由圈选识别，
+        //    置入公式必须精准落在 PDF 手写对应位置（0 < x < 0.98，非 sidecar 区域），且草稿区域仍落在 x > 1
+        // ---------------------------------------------------------------------
+        await showTools();
+        await desktop.locator('#sidecar-hw-pdf').click();
+        await phone.waitForFunction(() => window.__airtex.sidecarWithPdf === true && window.__airtex.sidecarBgLoaded === true);
+        await phone.locator('#resetViewBtn').tap();
+        await phone.waitForTimeout(100);
+
+        // 在 PDF 左侧写两笔（上红、下绿），在右侧草稿纸写一笔（上蓝）
+        // 世界坐标中 PDF 占 [-1, 0]，草稿占 [0, 1]
+        await phoneTraceDoc([[-0.76, 0.22], [-0.42, 0.22]], '#dc2626'); // PDF 上部红 (relX ≈ 0.24, relY ≈ 0.22)
+        await phoneTraceDoc([[-0.62, 0.68], [-0.28, 0.68]], '#16a34a'); // PDF 下部绿 (relX ≈ 0.38, relY ≈ 0.68)
+        await phoneTraceDoc([[0.24, 0.26], [0.58, 0.26]], '#2563eb');   // 草稿纸上部蓝 (relX ≈ 1.24, relY ≈ 0.26)
+        await desktop.waitForFunction(() => SidecarHandwriting.getPageDoc(1)?.strokes?.length === 3);
+
+        // 6a. 电脑端在 PDF 区域（overlay 左半区）矩形框选上部红色笔迹 -> 置入落在 PDF 上部对应位置
+        await showTools();
+        await recogBtn.click({ button: 'right' });
+        await desktop.locator('#sidecar-region-overlay').waitFor({ state: 'visible' });
+        const pdfOverlayBox = await desktop.locator('#sidecar-region-overlay').boundingBox();
+        const reqBeforePdfPc = glm.requests.length;
+        glm.setReply('PDF 电脑框选 $E=mc^2$');
+        // withPdf 时 overlay 覆盖 [PDF(0..0.5), Sidecar(0.5..1.0)]；PDF 的 x=0.24..0.58 对应 overlay 的 0.12..0.29
+        await desktop.mouse.move(pdfOverlayBox.x + pdfOverlayBox.width * 0.08, pdfOverlayBox.y + pdfOverlayBox.height * 0.16);
+        await desktop.mouse.down();
+        await desktop.mouse.move(pdfOverlayBox.x + pdfOverlayBox.width * 0.33, pdfOverlayBox.y + pdfOverlayBox.height * 0.28, { steps: 6 });
+        assert.equal((await desktop.locator('.sidecar-region-badge').textContent()).trim(), '已选 1 笔');
+        await desktop.mouse.up();
+
+        await desktop.locator('#sidecar-hw-result').waitFor({ state: 'visible' });
+        assert.equal(glm.requests.length, reqBeforePdfPc + 1);
+        const pdfPcColors = await analyzeImageColors(desktop, glm.requests.at(-1).imageUrl);
+        assert.ok(pdfPcColors.red > 25 && pdfPcColors.green === 0 && pdfPcColors.blue === 0,
+            `电脑框选 PDF 上部红笔应只送检红色: ${JSON.stringify(pdfPcColors)}`);
+        assert.match(await desktop.locator('#sidecar-hw-stamp').textContent(), /置入 PDF/);
+
+        const annosBeforePdf = await desktop.evaluate(() => (state.annotations[1] || []).length);
+        await desktop.locator('#sidecar-hw-stamp').click();
+        await desktop.waitForFunction(n => (state.annotations[1] || []).length === n, annosBeforePdf + 1);
+        const stampedPdfPc = await desktop.evaluate(() => state.annotations[1].at(-1));
+        assert.match(stampedPdfPc.text, /E=mc\^2/);
+        assert.ok(stampedPdfPc.x > 0.15 && stampedPdfPc.x < 0.35, `PDF 电脑框选公式应落在 PDF 左侧对应位置而非草稿本: x=${stampedPdfPc.x}`);
+        assert.ok(stampedPdfPc.y > 0.15 && stampedPdfPc.y < 0.30, `PDF 电脑框选公式 Y 应匹配手写位置: y=${stampedPdfPc.y}`);
+        const isSidecarOnlyPc = await desktop.evaluate(id =>
+            document.querySelector(`.text-annotation[data-id="${id}"]`)?.classList.contains('sidecar-only-anno'), stampedPdfPc.id);
+        assert.equal(isSidecarOnlyPc, false, '置入 PDF 的公式不得标记为 sidecar-only-anno');
+        await desktop.waitForFunction(() => SidecarHandwriting.getPageDoc(1)?.strokes?.length === 2);
+
+        // 6b. 手机端在 PDF 下部自由圈选绿色笔迹 -> 置入落在 PDF 下部对应位置
+        await showTools();
+        await recogBtn.click({ button: 'right' });
+        await phone.waitForFunction(() => window.__airtex.regionRecogMode === true);
+        glm.setReply('PDF 手机圈选 $F=ma$');
+        await phoneTraceDoc([
+            [-0.70, 0.60],
+            [-0.20, 0.60],
+            [-0.20, 0.76],
+            [-0.70, 0.76]
+        ]);
+        await desktop.locator('#sidecar-hw-result').waitFor({ state: 'visible' });
+        assert.match(await desktop.locator('#sidecar-hw-stamp').textContent(), /置入 PDF/);
+        await desktop.locator('#sidecar-hw-stamp').click();
+        await desktop.waitForFunction(n => (state.annotations[1] || []).length === n, annosBeforePdf + 2);
+        const stampedPdfMobile = await desktop.evaluate(() => state.annotations[1].at(-1));
+        assert.match(stampedPdfMobile.text, /F=ma/);
+        assert.ok(stampedPdfMobile.x > 0.28 && stampedPdfMobile.x < 0.48, `PDF 手机圈选公式应落在 PDF 对应位置而非草稿本: x=${stampedPdfMobile.x}`);
+        assert.ok(stampedPdfMobile.y > 0.60 && stampedPdfMobile.y < 0.76, `PDF 手机圈选公式 Y 应匹配手写位置: y=${stampedPdfMobile.y}`);
+        await desktop.waitForFunction(() => SidecarHandwriting.getPageDoc(1)?.strokes?.length === 1);
+
+        // 6c. 剩余右侧无界草稿本上的蓝色笔迹整页识别 -> 依然精准落在无界草稿本区域 (x > 1.0)
+        glm.setReply('草稿本公式 $a+b=c$');
+        await showTools();
+        await recogBtn.click();
+        await desktop.locator('#sidecar-hw-result').waitFor({ state: 'visible' });
+        assert.match(await desktop.locator('#sidecar-hw-stamp').textContent(), /置入草稿/);
+        await desktop.locator('#sidecar-hw-stamp').click();
+        await desktop.waitForFunction(n => (state.annotations[1] || []).length === n, annosBeforePdf + 3);
+        const stampedDraft = await desktop.evaluate(() => state.annotations[1].at(-1));
+        assert.match(stampedDraft.text, /a\+b=c/);
+        assert.ok(stampedDraft.x > 1.15 && stampedDraft.x < 1.35, `无界草稿本手写仍应落在草稿本对应位置: x=${stampedDraft.x}`);
+        console.log('PASS 6: PDF 并排手写（电脑框选与手机圈选）识别后精准置入 PDF 对应位置，无界草稿本笔迹仍置入草稿本');
+
+        // ---------------------------------------------------------------------
+        // 7. 识别卡住时：电脑端与手机端识别按钮均保持可点，再按一次立即取消，随后可立刻重新识别
+        // ---------------------------------------------------------------------
+        await phoneTraceDoc([[0.22, 0.42], [0.56, 0.42]], '#2563eb');
+        await desktop.waitForFunction(() => SidecarHandwriting.getPageDoc(1)?.strokes?.length === 1);
+
+        // 7a. 电脑端点击无界草稿本识别按钮 -> 卡住 -> 再点同一按钮取消
+        let releaseHang = glm.hold();
+        await showTools();
+        await recogBtn.click();
+        await desktop.waitForFunction(() => document.getElementById('sidecar-hw-recognize')?.getAttribute('aria-label') === '取消识别');
+        assert.equal(await recogBtn.isEnabled(), true, '识别中草稿本识别按钮必须保持可点用于取消');
+        await phone.waitForFunction(() => window.__airtex.busy === true && document.getElementById('recognizeBtn').textContent === '取消识别');
+        assert.equal(await phone.locator('#recognizeBtn').isEnabled(), true, '识别中手机端识别按钮必须保持可点用于取消');
+
+        await recogBtn.click();
+        await desktop.waitForFunction(() => document.getElementById('sidecar-hw-recognize')?.getAttribute('aria-label') !== '取消识别');
+        await phone.waitForFunction(() => window.__airtex.busy === false);
+        releaseHang();
+
+        // 7b. 手机端点击识别按钮 -> 卡住 -> 再点手机端“取消识别”取消 -> 立即重新识别成功
+        releaseHang = glm.hold();
+        await phone.locator('#recognizeBtn').tap();
+        await phone.waitForFunction(() => window.__airtex.busy === true && document.getElementById('recognizeBtn').textContent === '取消识别');
+        await phone.locator('#recognizeBtn').tap();
+        await phone.waitForFunction(() => window.__airtex.busy === false);
+        releaseHang();
+
+        glm.setReply('取消后重试成功 $k=9$');
+        await phone.locator('#recognizeBtn').tap();
+        await desktop.locator('#sidecar-hw-result').waitFor({ state: 'visible' });
+        assert.match(await desktop.locator('#sidecar-hw-code').inputValue(), /k=9/);
+        console.log('PASS 7: 无界草稿本与手机端识别卡住时再点识别按钮均能立即取消，且随后可立刻重试成功');
 
         assert.deepEqual(errors, [], '全流程零前端报错');
     } finally {

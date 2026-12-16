@@ -9,7 +9,7 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
     const server = await startServer({ 'a.pdf': await fixture('text', 2) });
     const browser = await chromium.launch({ executablePath: process.env.READER_TEST_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
-    const errors = [], calls = []; let result = '$x^2$', delay = 0, fail = false, phoneLatex = '', whiteboardLatex = '', closes = 0, phoneOnline = false;
+    const errors = [], calls = []; let result = '$x^2$', delay = 0, fail = false, phoneLatex = '', whiteboardLatex = '', closes = 0, phoneOnline = false, phoneRecog = false, phoneRecogTarget = '';
     page.on('pageerror', e => errors.push(String(e)));
     const png = await sharp(Buffer.from('<svg width="200" height="80"><rect width="200" height="80" fill="white"/><text x="20" y="50" font-size="32">x + y = 2</text></svg>')).png().toBuffer();
     const dataUrl = 'data:image/png;base64,' + png.toString('base64');
@@ -33,6 +33,8 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
             const latex = result; const failed = fail;
             if (delay) await new Promise(r => setTimeout(r, delay));
             answer = failed ? { ok: false, error: '测试：识别服务暂时不可用' } : { ok: true, latex };
+        } else if (route.request().url().endsWith('/cancel')) {
+            answer = { ok: true, cancelled: true };
         } else if (body.action === 'start') {
             const sid = 'unified-session';
             connections.set(sid, { connection: body.connection || 'lan', rev: 0 });
@@ -41,6 +43,12 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
             connections.get(body.session).connection = body.connection;
             if (body.retry) tunnelStatus = 'connecting';
             answer = { ok: true, pairing: pairingFor(body.session) };
+        } else if (body.action === 'recognize') {
+            phoneRecog = true; phoneRecogTarget = body.target || body.activeTarget || 'formula';
+            answer = { ok: true, pairing: pairingFor(body.session), online: phoneOnline, recognizing: true, recognizingTarget: phoneRecogTarget, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: null };
+        } else if (body.action === 'cancel_recognize') {
+            phoneRecog = false; phoneRecogTarget = '';
+            answer = { ok: true, pairing: pairingFor(body.session), online: phoneOnline, recognizing: false, recognizingTarget: '', recognizeCancelled: true, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: null };
         }
         else if (body.action === 'close') { closes++; answer = { ok: true }; }
         else {
@@ -48,7 +56,7 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
             const useWb = activeTarget === 'whiteboard' && !!whiteboardLatex;
             const latex = useWb ? whiteboardLatex : phoneLatex;
             const target = useWb ? 'whiteboard' : 'formula';
-            answer = { ok: true, pairing: pairingFor(body.session), online: phoneOnline, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: latex ? { latex, cost: 1, target } : null };
+            answer = { ok: true, pairing: pairingFor(body.session), online: phoneOnline, recognizing: phoneRecog, recognizingTarget: phoneRecogTarget, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: (!phoneRecog && latex) ? { latex, cost: 1, target } : null };
         }
         await route.fulfill({ json: answer }).catch(() => {});
     });
@@ -146,6 +154,20 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
         assert.equal(await page.locator('#formula-result').isVisible(), false);
         assert.equal(await page.locator('#formula-image-recognize').isEnabled(), true); fail = false;
         pass('识别失败保留图片并允许重试');
+
+        // 识图卡住时，识别按钮变为“取消识别”且保持可点；再按一下立即取消并通知后端，随后可立刻重新识别。
+        delay = 4000; result = '$never-arrive$';
+        await click('image-recognize');
+        await page.waitForFunction(() => document.getElementById('formula-image-recognize').textContent.includes('取消识别'));
+        assert.equal(await page.locator('#formula-image-recognize').isEnabled(), true);
+        await click('image-recognize');
+        await page.waitForFunction(() => document.getElementById('formula-status').textContent.includes('已取消识别'));
+        assert.match(await page.locator('#formula-image-recognize').textContent(), /识别图片/);
+        assert.ok(calls.some(c => typeof c.requestId === 'string' && c.requestId.startsWith('f_')));
+        delay = 0; result = '$x^2$';
+        await click('image-recognize'); await page.locator('#formula-result').waitFor({ state: 'visible' });
+        assert.equal(await page.locator('#formula-code').inputValue(), '$x^2$');
+        pass('识图识别中再点识别按钮立即取消并允许立刻重试');
 
         // 「手写 / 识图 / 手机」右边新增的识别模型按钮：按下走 DeepSeek V4.1 Flash，再按切回 GLM。
         assert.deepEqual(await page.locator('#formula-input-bar button').evaluateAll(list => list.map(b => b.dataset.mode || b.id)),
@@ -378,6 +400,13 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
         await page.locator('#whiteboard-engine').click(); await page.waitForTimeout(800);
         assert.equal(calls.filter(c => c.action === 'state').at(-1).engine, 'deepseek');
         assert.equal(calls.filter(c => c.action === 'state').at(-1).activeTarget, 'whiteboard');
+        // 白板识别卡住时再点一次识别按钮立即取消。
+        await page.locator('#whiteboard-recognize').click();
+        await page.waitForFunction(() => document.getElementById('whiteboard-recognize').textContent.includes('取消'));
+        assert.equal(await page.locator('#whiteboard-recognize').isEnabled(), true);
+        await page.locator('#whiteboard-recognize').click();
+        await page.waitForFunction(() => document.getElementById('whiteboard-recognize').textContent.includes('识别'));
+        assert.ok(calls.some(c => c.action === 'cancel_recognize'), '白板再点识别按钮应发送 cancel_recognize');
         await page.locator('#whiteboard-close').click();
         await textTool.click(); await textTool.click();
         assert.equal(await whiteboard.isVisible(), true);
@@ -394,6 +423,14 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
         assert.equal(calls.filter(c => c.action === 'state').at(-1).engine, '');
         assert.equal(calls.filter(c => c.action === 'state').at(-1).activeTarget, 'formula');
         assert.equal(await page.locator('#formula-code').inputValue(), '$z=3$');
+        // 手机公式识别卡住时再点一次识别按钮立即取消。
+        const cancelBefore = calls.filter(c => c.action === 'cancel_recognize').length;
+        await click('phone-recognize');
+        await page.waitForFunction(() => document.getElementById('formula-phone-recognize').textContent.includes('取消识别'));
+        assert.equal(await page.locator('#formula-phone-recognize').isEnabled(), true);
+        await click('phone-recognize');
+        await page.waitForFunction(() => document.getElementById('formula-phone-recognize').textContent.includes('识别手写'));
+        assert.equal(calls.filter(c => c.action === 'cancel_recognize').length, cancelBefore + 1);
         pass('白板二次入口、外部点击常驻、自由拖动缩放、折叠隐藏保持同步、双模型和识别结果隔离、小窗口适配');
         assert.deepEqual(errors, []);
     } finally { await browser.close(); await new Promise(r => server.close(r)); }

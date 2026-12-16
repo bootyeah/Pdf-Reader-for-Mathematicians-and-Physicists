@@ -9,6 +9,7 @@
 * 静态文件从 web/ 目录读取，不把 HTML 塞进 Python 源码。
 """
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -126,6 +127,29 @@ def _sanitize_hex_color(value, default="#111111"):
     return default
 
 
+_SAFE_IMG_CTYPES = {
+    "image/webp", "image/png", "image/jpeg", "image/jpg", "image/gif", "image/svg+xml",
+}
+
+
+def _decode_data_url(value):
+    if not isinstance(value, str) or not value.startswith("data:"):
+        return b"", ""
+    semi = value.find(";base64,")
+    if semi <= 5:
+        return b"", ""
+    ctype = value[5:semi].strip().lower()
+    if ctype not in _SAFE_IMG_CTYPES:
+        return b"", ""
+    try:
+        raw = base64.b64decode(value[semi + 8:].strip(), validate=True)
+    except Exception:
+        return b"", ""
+    if not raw:
+        return b"", ""
+    return raw, ("image/jpeg" if ctype == "image/jpg" else ctype)
+
+
 # --------------------------------------------------------------------------
 # 应用状态
 # --------------------------------------------------------------------------
@@ -165,6 +189,8 @@ class AppCore:
         self.sidecar_size = [1000, 1414]
         self.sidecar_with_pdf = False
         self.sidecar_bg = ""
+        self.sidecar_bg_bytes = b""
+        self.sidecar_bg_ctype = ""
         self.sidecar_bg_rev = 0
         self.sidecar_docs = {}             # page_num(int) -> sanitized doc
         self.sidecar_doc_seq = 0
@@ -202,10 +228,14 @@ class AppCore:
         self._ws_id = 0
         self.on_change = None              # GUI 注册的回调（在 HTTP 线程里调用）
         self._recog_thread = None
+        self._recog_gen = 0
+        self._recog_cancel = None
+        self._state_cond = threading.Condition(self.lock)
+        self._stopped = False
 
     # ---------- 状态快照 ----------
 
-    def snapshot(self, since_rev=None, since_seq=None, since_bg_rev=None, since_sidecar_seq=None):
+    def snapshot(self, since_rev=None, since_seq=None, since_bg_rev=None, since_sidecar_seq=None, inline_bg=True):
         """状态快照。
 
         since_rev / since_seq 为 None 时一定带上完整文档（客户端首次询问）；
@@ -259,7 +289,10 @@ class AppCore:
             }
             if since_rev is None or since_rev != self.rev:
                 data["doc"] = self.doc
-            if self.scene == "sidecar" and self.sidecar_bg and (since_bg_rev is None or since_bg_rev != self.sidecar_bg_rev):
+            has_bg_url = bool(self.scene == "sidecar" and self.sidecar_bg_bytes)
+            if has_bg_url:
+                data["sidecarBgUrl"] = f"/api/sidecar_bg?rev={self.sidecar_bg_rev}"
+            if (inline_bg or not has_bg_url) and self.scene == "sidecar" and self.sidecar_bg and (since_bg_rev is None or since_bg_rev != self.sidecar_bg_rev):
                 data["sidecarBg"] = self.sidecar_bg
             if since_sidecar_seq is not None and since_sidecar_seq < self.sidecar_doc_seq:
                 data["sidecarDocs"] = {
@@ -269,10 +302,36 @@ class AppCore:
                 }
             return data
 
-    def is_online(self, timeout=6.0):
+    def is_online(self, timeout=20.0):
         return (time.time() - self.online_ts) < timeout
 
+    def stop_waiters(self):
+        with self.lock:
+            self._stopped = True
+            self._state_cond.notify_all()
+
+    def wait_for_change(self, since_seq=None, since_rev=None, since_bg_rev=None, timeout=12.0):
+        """HTTP 长轮询等待状态变更（无 WebSocket 通道时实现近实时 PC->手机推送）。"""
+        timeout = max(0.0, min(15.0, float(timeout or 0.0)))
+        if timeout <= 0.0:
+            return
+        deadline = time.monotonic() + timeout
+        with self.lock:
+            while not self._stopped:
+                if since_seq is not None and self.seq != since_seq:
+                    return
+                if since_rev is not None and self.rev != since_rev:
+                    return
+                if since_bg_rev is not None and self.scene == "sidecar" and self.sidecar_bg_rev != since_bg_rev:
+                    return
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return
+                self._state_cond.wait(rem)
+
     def _notify(self):
+        with self.lock:
+            self._state_cond.notify_all()
         if self.on_change:
             try:
                 self.on_change()
@@ -287,7 +346,7 @@ class AppCore:
         except OSError:
             pass
         try:
-            sndtimeo = struct.pack("I", 5000) if sys.platform == "win32" else struct.pack("ll", 5, 0)
+            sndtimeo = struct.pack("I", 10000) if sys.platform == "win32" else struct.pack("ll", 10, 0)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, sndtimeo)
         except OSError:
             pass
@@ -425,6 +484,11 @@ class AppCore:
                 raw_id = msg.get("id")
                 sid = str(raw_id)[:40] if raw_id is not None else ""
                 if not sid:
+                    return False
+                raw_uid = msg.get("updateId")
+                if (op in ("start", "pts") and isinstance(raw_uid, int)
+                        and not isinstance(raw_uid, bool) and cid
+                        and raw_uid <= self.client_updates.get(cid, -1)):
                     return False
                 key = (cid, sid)
                 if op == "cancel":
@@ -565,12 +629,12 @@ class AppCore:
         try:
             if send_lock:
                 with send_lock:
-                    _, writable, _ = select.select([], [sock], [], 2.0)
+                    _, writable, _ = select.select([], [sock], [], 10.0)
                     if not writable:
                         raise TimeoutError("WebSocket 写入超时")
                     sock.sendall(frame)
             else:
-                _, writable, _ = select.select([], [sock], [], 2.0)
+                _, writable, _ = select.select([], [sock], [], 10.0)
                 if not writable:
                     raise TimeoutError("WebSocket 写入超时")
                 sock.sendall(frame)
@@ -605,8 +669,9 @@ class AppCore:
         with self.lock:
             self.seq += 1
             bg_rev = None if include_bg else self.sidecar_bg_rev
+            self._state_cond.notify_all()
         payload = {"type": "state"}
-        payload.update(self.snapshot(since_bg_rev=bg_rev))
+        payload.update(self.snapshot(since_bg_rev=bg_rev, inline_bg=False))
         if extra:
             payload.update(extra)
         if exclude_wid is not None or exclude_client:
@@ -753,6 +818,7 @@ class AppCore:
             if bg_changed:
                 self.sidecar_with_pdf = with_pdf
                 self.sidecar_bg = bg_image
+                self.sidecar_bg_bytes, self.sidecar_bg_ctype = _decode_data_url(bg_image)
                 self.sidecar_bg_rev += 1
 
         if page_changed or bg_changed or was_board:
@@ -787,6 +853,8 @@ class AppCore:
             self.sidecar_doc_page = 0
             self.sidecar_page_request = 0
             self.sidecar_bg = ""
+            self.sidecar_bg_bytes = b""
+            self.sidecar_bg_ctype = ""
             self.sidecar_with_pdf = False
             self.sidecar_select_mode = False
             self.sidecar_select_page = 0
@@ -1156,6 +1224,10 @@ class AppCore:
             }
             while len(self.recognized_batches) > 24:
                 del self.recognized_batches[next(iter(self.recognized_batches))]
+            self._recog_gen += 1
+            recog_gen = self._recog_gen
+            cancel_token = core.CancelToken()
+            self._recog_cancel = cancel_token
             self.recognizing = True
             self.recognizing_target = eff_target or ""
             self.sidecar_select_mode = False
@@ -1168,14 +1240,36 @@ class AppCore:
         self._recog_thread = threading.Thread(
             target=self._recognize_worker,
             args=(doc, mode, page_generation, recognized_page, cfg_override, eff_purpose, eff_target,
-                  scope, bounds, recog_id, stroke_count, doc_size),
+                  scope, bounds, recog_id, stroke_count, doc_size, recog_gen, cancel_token),
             daemon=True)
         self._recog_thread.start()
         return True
 
+    def cancel_recognize(self, client_id="", wid=None):
+        """立即取消正在进行的识别并中断上游请求，避免接口卡死时长时间等待超时。"""
+        with self.lock:
+            was_recognizing = self.recognizing
+            cancel_token = self._recog_cancel
+            self._recog_gen += 1
+            self._recog_cancel = None
+            self.recognizing = False
+            self.recognizing_target = ""
+            self.auto_recognize_at = 0.0
+            if was_recognizing:
+                self.error = ""
+                self.error_target = ""
+        if cancel_token is not None:
+            cancel_token.cancel()
+        if was_recognizing:
+            log("已取消识别")
+            self._notify()
+            self.push_state({"recognizeCancelled": True})
+        return was_recognizing
+
     def _recognize_worker(self, doc, mode=core.MODE_PHONE, page_generation=None,
                           page_id="", cfg_override=None, purpose=None, target=None,
-                          scope="full", bounds=None, recog_id="", stroke_count=0, doc_size=None):
+                          scope="full", bounds=None, recog_id="", stroke_count=0, doc_size=None,
+                          recog_gen=None, cancel_token=None):
         log("开始识别（%s，%s，笔迹 %d 条）"
             % (core.mode_label(mode), "框选区域" if scope == "selection" else "整页", len(doc.get("strokes", []))))
         t0 = time.monotonic()
@@ -1191,7 +1285,13 @@ class AppCore:
                         cfg = provider()
                 else:
                     cfg = self.cfg
-            res = core.recognize_doc(cfg, doc, mode)
+            if cancel_token is not None:
+                try:
+                    res = core.recognize_doc(cfg, doc, mode, cancel_token=cancel_token)
+                except TypeError:
+                    res = core.recognize_doc(cfg, doc, mode)
+            else:
+                res = core.recognize_doc(cfg, doc, mode)
         except Exception as exc:
             res = {"ok": False, "error": "识别异常：" + str(exc), "latex": "",
                    "model": "", "image": None, "empty": False}
@@ -1218,6 +1318,15 @@ class AppCore:
         if doc_size:
             out["docSize"] = doc_size
         with self.lock:
+            if ((recog_gen is not None and recog_gen != self._recog_gen)
+                    or (cancel_token is not None and cancel_token.is_cancelled)
+                    or res.get("cancelled")):
+                if recog_gen is None or recog_gen == self._recog_gen:
+                    self._recog_cancel = None
+                    self.recognizing = False
+                    self.recognizing_target = ""
+                return None
+            self._recog_cancel = None
             self.recognizing = False
             self.recognizing_target = ""
             stale_page = mode == core.MODE_PHONE and page_generation is not None and page_generation != self.page_generation
@@ -1414,13 +1523,22 @@ class Handler(BaseHTTPRequestHandler):
               extra=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
+        headers = dict(extra or {})
+        if (self.command != "HEAD" and len(body) >= 1024
+                and not str(ctype or "").lower().startswith("image/")
+                and "Content-Encoding" not in headers
+                and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()):
+            body = gzip.compress(body, compresslevel=5)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if not any(k.lower() == "cache-control" for k in headers):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Access-Control-Allow-Origin", "*")
-        for k, v in (extra or {}).items():
+        for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
@@ -1483,22 +1601,52 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(204)
         if not self._authed(query):
             return self._json(403, {"error": "token 不正确"})
+        if path == "/api/sidecar_bg":
+            if query.get("role", [""])[0] != "pc":
+                self.app.touch(device=core.guess_device_name(self._ua()),
+                               ip=self._client_ip())
+            with self.app.lock:
+                bg_bytes = self.app.sidecar_bg_bytes
+                bg_ctype = self.app.sidecar_bg_ctype
+                bg_rev = self.app.sidecar_bg_rev
+            if not bg_bytes:
+                return self._send(404, b"", "text/plain; charset=utf-8")
+            req_rev = (query.get("rev") or [""])[0]
+            extra = {"Cache-Control": "private, max-age=300"} if req_rev == str(bg_rev) else None
+            return self._send(200, bg_bytes, bg_ctype or "application/octet-stream", extra=extra)
         if path == "/api/state":
             since = query.get("rev", [None])[0]
             try:
                 since = int(since) if since is not None else None
             except ValueError:
                 since = None
+            since_seq = query.get("seq", [None])[0]
+            try:
+                since_seq = int(since_seq) if since_seq is not None else None
+            except ValueError:
+                since_seq = None
             bg_rev = query.get("bgRev", [None])[0]
             try:
                 bg_rev = int(bg_rev) if bg_rev is not None else None
             except ValueError:
                 bg_rev = None
+            wait_s = query.get("wait", [None])[0]
+            try:
+                wait_s = max(0.0, min(15.0, float(wait_s))) if wait_s is not None else 0.0
+            except ValueError:
+                wait_s = 0.0
+            inline_bg = (query.get("bgMode", [""])[0] != "url")
             is_pc_monitor = query.get("role", [""])[0] == "pc"
             if not is_pc_monitor:
                 self.app.touch(device=core.guess_device_name(self._ua()),
                                ip=self._client_ip())
-            return self._json(200, self.app.snapshot(since, since_bg_rev=bg_rev))
+                if wait_s > 0.0 and (since_seq is not None or since is not None):
+                    self.app.wait_for_change(
+                        since_seq=since_seq, since_rev=since, since_bg_rev=bg_rev, timeout=wait_s,
+                    )
+                    self.app.touch(device=core.guess_device_name(self._ua()),
+                                   ip=self._client_ip())
+            return self._json(200, self.app.snapshot(since, since_bg_rev=bg_rev, inline_bg=inline_bg))
         if path == "/api/health":
             return self._json(200, {"ok": True, "app": core.APP_NAME,
                                     "protocol": PROTOCOL_VERSION,
@@ -1527,6 +1675,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/hello":
             self.app.touch(device=body.get("device") or who,
                            ip=self._client_ip())
+            inline_bg = (body.get("bgMode") != "url")
             with self.app.lock:
                 doc = self.app.doc
                 rev = self.app.rev
@@ -1534,7 +1683,12 @@ class Handler(BaseHTTPRequestHandler):
                 mode = self.app.mode
             return self._json(200, {"ok": True, "protocol": PROTOCOL_VERSION,
                                     "session": session, "rev": rev, "doc": doc,
-                                    "mode": mode, "state": self.app.snapshot()})
+                                    "mode": mode, "state": self.app.snapshot(inline_bg=inline_bg)})
+        if path == "/api/live":
+            accepted = self.app.handle_live(
+                body, client_id=cid, device=who, ip=self._client_ip(),
+            )
+            return self._json(200, {"ok": True, "accepted": accepted})
         if path == "/api/update":
             doc = body.get("doc") or {}
             try:
@@ -1566,6 +1720,10 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._json(400, {'ok': False, 'error': str(exc)})
             return self._json(200, {"ok": True, "started": started,
+                                    "recognizing": self.app.recognizing})
+        if path == "/api/cancel_recognize":
+            cancelled = self.app.cancel_recognize(client_id=cid)
+            return self._json(200, {"ok": True, "cancelled": cancelled,
                                     "recognizing": self.app.recognizing})
         if path == "/api/clear":
             self.app.clear(from_pc=False, client_id=cid)
@@ -1637,7 +1795,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             # 首帧只给这个新连接自己的状态（不是群发），避免打扰其它客户端
             init_bg_rev = app.sidecar_bg_rev if is_pc_monitor else None
-            init_payload = dict({"type": "state"}, **app.snapshot(since_bg_rev=init_bg_rev))
+            init_payload = dict({"type": "state"}, **app.snapshot(since_bg_rev=init_bg_rev, inline_bg=False))
             if is_pc_monitor:
                 live_init = app.live_strokes_snapshot()
                 if live_init:
@@ -1728,6 +1886,8 @@ class Handler(BaseHTTPRequestHandler):
                 remote=True, page_id=msg.get('pageId'),
                 region_doc=region_doc if isinstance(region_doc, dict) else None,
             )
+        elif kind == "cancel_recognize":
+            app.cancel_recognize(client_id=client_id, wid=wid)
         elif kind == "clear":
             app.clear(client_id=client_id, wid=wid)
         elif kind == "undo":
@@ -1744,8 +1904,9 @@ class Handler(BaseHTTPRequestHandler):
             if client_id != "__pc_monitor__":
                 app.touch(device=core.guess_device_name(self._ua()),
                           ip=self._client_ip())
+            bg_rev = app.sidecar_bg_rev if client_id == "__pc_monitor__" else None
             app.send_to(wid, dict({"type": "state", "hello": True},
-                                  **app.snapshot()))
+                                  **app.snapshot(since_bg_rev=bg_rev, inline_bg=False)))
         elif kind == "ping":
             if client_id != "__pc_monitor__":
                 app.touch(device=core.guess_device_name(self._ua()),
@@ -1797,6 +1958,10 @@ class AirtexServer:
         return self.port
 
     def stop(self):
+        try:
+            self.app.stop_waiters()
+        except Exception:
+            pass
         try:
             self.httpd.shutdown()
         except Exception:

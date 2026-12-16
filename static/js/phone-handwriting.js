@@ -660,7 +660,13 @@
         if (placeholder) {
             placeholder.hidden = !!info.qr;
             const label = placeholder.querySelector('span');
-            if (label) label.textContent = info.status === 'error' ? '连接未就绪' : '生成配对码…';
+            if (label) {
+                label.textContent = info.status === 'error'
+                    ? '连接未就绪'
+                    : info.status === 'verifying'
+                        ? '校验连通性…'
+                        : '生成配对码…';
+            }
         }
     }
     const drawStaticCache = new WeakMap();

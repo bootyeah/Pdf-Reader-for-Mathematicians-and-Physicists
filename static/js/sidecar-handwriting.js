@@ -229,8 +229,9 @@
         const originX = includePdf ? 0 : pageW;
         const cssW = includePdf ? pageW * 2 : pageW;
 
-        const maxSide = 1600;
-        let paperW = 1100;
+        const isRemote = phone?.connection === 'internet';
+        const maxSide = isRemote ? 1280 : 1600;
+        let paperW = isRemote ? (includePdf ? 800 : 900) : 1100;
         let snapH = Math.max(200, Math.round(paperW * (cssH / pageW)));
         if (snapH > maxSide) {
             snapH = maxSide;
@@ -419,10 +420,15 @@
         ctx.fillText(`草稿 · ${logical}`, snapW - Math.round(fontPx * 0.8), snapH - Math.round(fontPx * 0.65));
         ctx.restore();
 
+        const webpQuality = isRemote ? 0.72 : 0.85;
         let out = '';
         try {
             if (typeof canvas.toBlob === 'function') {
-                let blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.85));
+                let blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', webpQuality));
+                if (isRemote && blob && blob.type === 'image/webp' && blob.size > 240 * 1024) {
+                    const smaller = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.52));
+                    if (smaller && smaller.type === 'image/webp' && smaller.size < blob.size) blob = smaller;
+                }
                 if (!blob || blob.type !== 'image/webp') {
                     blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
                 }
@@ -432,7 +438,7 @@
                 }
             }
             if (!out) {
-                out = canvas.toDataURL('image/webp', 0.85);
+                out = canvas.toDataURL('image/webp', webpQuality);
                 if (!out.startsWith('data:image/webp')) out = canvas.toDataURL('image/png');
             }
         } catch (_) {
@@ -555,9 +561,19 @@
             }
         }
         if (stampBtn) {
+            const doc = pageDocs.get(activePage);
+            const bounds = entry.bounds || (doc ? PhoneHandwriting.getContentBounds(doc) : null);
+            const dw = (entry.docSize?.[0] > 0 ? entry.docSize[0] : doc?.w) || 1000;
+            const onPdf = isBoundsOnPdf(bounds, dw);
+            const labelEl = stampBtn.querySelector('span');
+            if (labelEl) labelEl.textContent = onPdf ? '置入 PDF' : '置入草稿';
             stampBtn.title = entry.scope === 'selection'
-                ? '作为文本块置入框选对应位置，仅清除本次框选笔迹（其余笔迹保留）'
-                : '作为文本块置入本页无界草稿纸对应位置';
+                ? (onPdf
+                    ? '作为文本块置入框选对应的 PDF 位置，仅清除本次框选笔迹（其余笔迹保留）'
+                    : '作为文本块置入框选对应位置，仅清除本次框选笔迹（其余笔迹保留）')
+                : (onPdf
+                    ? '作为文本块置入本页 PDF 对应位置'
+                    : '作为文本块置入本页无界草稿纸对应位置');
         }
         const visible = !entry.dismissed;
         if (resCard) resCard.hidden = !visible;
@@ -845,13 +861,13 @@
         if (clearBtn) clearBtn.disabled = !strokesExist || recognizing;
         const recogBtn = $('recognize');
         if (recogBtn) {
-            recogBtn.disabled = !strokesExist || recognizing;
+            recogBtn.disabled = myRecognizing ? false : (!strokesExist || recognizing);
             recogBtn.classList.toggle('is-selecting', regionSelectMode && !recognizing);
             recogBtn.setAttribute('aria-pressed', String(regionSelectMode && !recognizing));
             const modelName = window.ReaderModelLabels?.name('whiteboard', false);
             if (myRecognizing) {
-                recogBtn.title = '正在识别手写草稿…';
-                recogBtn.setAttribute('aria-label', '正在识别手写草稿');
+                recogBtn.title = '正在识别手写草稿（再点一次取消）';
+                recogBtn.setAttribute('aria-label', '取消识别');
                 recogBtn.innerHTML = `<i class="ph ph-spinner ph-spin"></i>`;
             } else if (regionSelectMode) {
                 recogBtn.title = '手动框选识别中：拖动矩形框选范围，或在手机上自由圈选（点击或按 Esc 退出）';
@@ -981,7 +997,7 @@
                 }
 
                 if (myRecognizing) {
-                    statusToast(pendingLocalSelection?.page === activePage ? '正在识别框选笔迹…' : '正在识别手写草稿…', 'info');
+                    statusToast(pendingLocalSelection?.page === activePage ? '正在识别框选笔迹…（再点识别按钮取消）' : '正在识别手写草稿…（再点识别按钮取消）', 'info');
                 } else if (myError && sidecarActive) {
                     if (pendingLocalSelection) {
                         pendingLocalSelection = null;
@@ -1125,6 +1141,15 @@
         q('#sidecar-hw-clear').onclick = () => clearPageStrokes(activePage);
         const recogBtn = q('#sidecar-hw-recognize');
         recogBtn.onclick = () => {
+            const myRecognizing = !!phone?.state?.recognizing && (!phone?.state?.recognizingTarget || phone.state.recognizingTarget === 'sidecar');
+            if (myRecognizing) {
+                pendingLocalSelection = null;
+                if (activePage > 0) scheduleDrawPageInk(activePage);
+                statusToast('已取消识别', 'warning');
+                setTimeout(() => { if ($('status')?.textContent === '已取消识别') statusToast(''); }, 1800);
+                ensurePhone().action('cancel_recognize');
+                return;
+            }
             if (regionSelectMode) {
                 setRegionSelectMode(false, { syncServer: true });
                 return;
@@ -1233,6 +1258,28 @@
         }
     }
 
+    function isBoundsOnPdf(bounds, dw) {
+        if (!bounds || !(dw > 0) || !Number.isFinite(bounds.left)) return false;
+        const rawLeft = 1 + bounds.left / dw;
+        const rawCenter = Number.isFinite(bounds.right)
+            ? 1 + ((bounds.left + bounds.right) / 2) / dw
+            : rawLeft;
+        return rawLeft < 1 && rawCenter < 1;
+    }
+
+    function computeStampPosition(bounds, dw, dh) {
+        let relX = 1.06, relY = 0.10;
+        if (bounds && dw > 0 && dh > 0) {
+            if (isBoundsOnPdf(bounds, dw)) {
+                relX = Math.max(0.03, Math.min(0.82, 1 + bounds.left / dw));
+            } else {
+                relX = 1 + Math.max(0.03, Math.min(0.82, bounds.left / dw));
+            }
+            relY = Math.max(0.03, Math.min(0.88, bounds.top / dh));
+        }
+        return { x: relX, y: relY };
+    }
+
     function stampToSidecarPage(pageNum) {
         if (!currentDocLoaded() || !pageNum) return;
         const entry = pageResults.get(pageNum);
@@ -1243,11 +1290,7 @@
         const bounds = entry?.bounds || (doc ? PhoneHandwriting.getContentBounds(doc) : null);
         const dw = (entry?.docSize?.[0] > 0 ? entry.docSize[0] : doc?.w) || 1000;
         const dh = (entry?.docSize?.[1] > 0 ? entry.docSize[1] : doc?.h) || 1414;
-        let relX = 1.06, relY = 0.10;
-        if (bounds && dw > 0 && dh > 0) {
-            relX = 1 + Math.max(0.03, Math.min(0.82, bounds.left / dw));
-            relY = Math.max(0.03, Math.min(0.88, bounds.top / dh));
-        }
+        const { x: relX, y: relY } = computeStampPosition(bounds, dw, dh);
 
         window.stampTextAnnotation?.(pageNum, {
             text: code,

@@ -843,6 +843,199 @@ class FormulaTest(unittest.TestCase):
         finally:
             self.post('phone', {'action': 'close', 'session': sid})
 
+    def test_sidecar_bg_binary_endpoint_and_url_mode(self):
+        origin, token, sid = self.phone_pair(purpose='unified', activePurpose='whiteboard', activeTarget='sidecar')
+        try:
+            _, sc = self.post('phone', {
+                'action': 'sidecar_sync', 'session': sid, 'active': True,
+                'page': 1, 'totalPages': 3, 'width': 1000, 'height': 1400,
+                'bgImage': self.image, 'withPdf': True,
+            })
+            bg_rev = sc['sidecarBgRev']
+            self.assertGreater(bg_rev, 0)
+
+            # Mobile URL mode omits huge inline base64 and supplies binary sidecarBgUrl instead.
+            _, url_state = self.request(origin + '/api/state?bgMode=url&t=' + token)
+            self.assertNotIn('sidecarBg', url_state)
+            self.assertEqual(url_state['sidecarBgUrl'], f'/api/sidecar_bg?rev={bg_rev}')
+            self.assertTrue(url_state['sidecarWithPdf'])
+
+            _, hello_res = self.request(origin + '/api/hello?t=' + token, {'client': 'phone-url', 'bgMode': 'url'})
+            self.assertNotIn('sidecarBg', hello_res['state'])
+            self.assertEqual(hello_res['state']['sidecarBgUrl'], f'/api/sidecar_bg?rev={bg_rev}')
+
+            # Unauthenticated binary background fetch is rejected.
+            self.assertEqual(self.request(origin + f'/api/sidecar_bg?rev={bg_rev}')[0], 403)
+
+            # Authenticated binary background fetch returns raw PNG bytes, cacheable, without gzip.
+            req = urllib.request.Request(
+                origin + f'/api/sidecar_bg?rev={bg_rev}&t=' + token,
+                headers={'Accept-Encoding': 'gzip'},
+            )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get('Content-Type'), 'image/png')
+                self.assertIsNone(resp.headers.get('Content-Encoding'))
+                self.assertIn('max-age=300', resp.headers.get('Cache-Control', ''))
+                raw = resp.read()
+            expected_png = base64.b64decode(self.image.split(';base64,', 1)[1])
+            self.assertEqual(raw, expected_png)
+        finally:
+            self.post('phone', {'action': 'close', 'session': sid})
+
+    def test_cancel_hung_recognition_phone_and_direct(self):
+        hang_entered = threading.Event()
+        hang_release = threading.Event()
+        hang_count = {'n': 0}
+
+        class HangingUpstream(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0') or 0)
+                if length:
+                    self.rfile.read(length)
+                hang_count['n'] += 1
+                if hang_count['n'] <= 3:
+                    hang_entered.set()
+                    hang_release.wait(15)
+                raw = json.dumps({'model': 'hang-test', 'choices': [{'message': {'content': '$$x=42$$'}}]}).encode()
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+
+        slow_srv = ThreadingHTTPServer(('127.0.0.1', 0), HangingUpstream)
+        threading.Thread(target=slow_srv.serve_forever, daemon=True).start()
+        try:
+            def slow_cfg(kind):
+                cfg = dict(latex_ocr.DEFAULT_CONFIG if kind == 'image' else core.DEFAULT_CONFIG)
+                cfg.update(api_key='test-only', base_url=f'http://127.0.0.1:{slow_srv.server_port}',
+                           model='hang-test', fallback_model='', timeout=20, debug_keep_png=False)
+                return cfg
+
+            with patch.object(bridge, '_config', slow_cfg):
+                # 1) Direct /api/formula/recognize hung -> /api/formula/cancel aborts socket & frees slot immediately.
+                results = {}
+                def run_direct(req_id):
+                    results[req_id] = self.post('recognize', {'kind': 'image', 'image': self.image, 'requestId': req_id})
+
+                t1 = threading.Thread(target=run_direct, args=('req-hang-1',))
+                t2 = threading.Thread(target=run_direct, args=('req-hang-2',))
+                t1.start()
+                self.assertTrue(hang_entered.wait(3))
+                hang_entered.clear()
+                t2.start()
+                self.assertTrue(hang_entered.wait(3))
+
+                t0 = time.monotonic()
+                _, c1 = self.post('cancel', {'requestId': 'req-hang-1'})
+                _, c2 = self.post('cancel', {'requestId': 'req-hang-2'})
+                self.assertTrue(c1['cancelled'])
+                self.assertTrue(c2['cancelled'])
+                t1.join(3)
+                t2.join(3)
+                self.assertFalse(t1.is_alive())
+                self.assertFalse(t2.is_alive())
+                self.assertLess(time.monotonic() - t0, 3.0)
+                self.assertTrue(results['req-hang-1'][1].get('cancelled'))
+                self.assertTrue(results['req-hang-2'][1].get('cancelled'))
+
+                # 2) Phone / sidecar hung recognition -> cancel_recognize resets state immediately & allows retry.
+                origin, token, sid = self.phone_pair(purpose='unified', activePurpose='formula', activeTarget='formula')
+                try:
+                    self.request(origin + '/api/update?t=' + token, {'doc': self.doc, 'pageId': 'p-cancel'})
+                    hang_entered.clear()
+                    self.post('phone', {'action': 'recognize', 'session': sid, 'purpose': 'formula', 'target': 'formula'})
+                    self.assertTrue(hang_entered.wait(3))
+                    _, busy_st = self.post('phone', {'action': 'state', 'session': sid})
+                    self.assertTrue(busy_st['recognizing'])
+
+                    _, after_cancel = self.post('phone', {'action': 'cancel_recognize', 'session': sid})
+                    self.assertFalse(after_cancel['recognizing'])
+
+                    # Immediate retry now succeeds (hang_count == 4 returns immediately).
+                    self.post('phone', {'action': 'recognize', 'session': sid, 'purpose': 'formula', 'target': 'formula'})
+                    for _ in range(60):
+                        _, done_st = self.post('phone', {'action': 'state', 'session': sid})
+                        if not done_st['recognizing']:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(done_st['result']['latex'], '$$x=42$$')
+                finally:
+                    self.post('phone', {'action': 'close', 'session': sid})
+        finally:
+            hang_release.set()
+            slow_srv.shutdown()
+            slow_srv.server_close()
+
+    def test_http_long_poll_and_live_stroke_api(self):
+        origin, token, sid = self.phone_pair(purpose='unified', activePurpose='whiteboard', activeTarget='sidecar')
+        try:
+            _, st0 = self.request(origin + '/api/state?bgMode=url&t=' + token)
+            seq0 = st0['seq']
+            rev0 = st0['rev']
+            poll_result = {}
+
+            def run_long_poll():
+                t0 = time.monotonic()
+                status, data = self.request(
+                    f'{origin}/api/state?rev={rev0}&seq={seq0}&wait=5&bgMode=url&t={token}'
+                )
+                poll_result['status'] = status
+                poll_result['data'] = data
+                poll_result['dt'] = time.monotonic() - t0
+
+            th = threading.Thread(target=run_long_poll)
+            th.start()
+            time.sleep(0.25)
+            self.assertTrue(th.is_alive(), 'long-poll must wait while state is unchanged')
+
+            # PC enters sidecar + withPdf -> long-poll wakes up immediately!
+            self.post('phone', {
+                'action': 'sidecar_sync', 'session': sid, 'active': True,
+                'page': 1, 'totalPages': 4, 'width': 1000, 'height': 1400,
+                'bgImage': self.image, 'withPdf': True,
+            })
+            th.join(2.0)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(poll_result['status'], 200)
+            self.assertLess(poll_result['dt'], 2.0)
+            self.assertEqual(poll_result['data']['scene'], 'sidecar')
+            self.assertTrue(poll_result['data']['sidecarWithPdf'])
+            self.assertNotIn('sidecarBg', poll_result['data'])
+            self.assertTrue(poll_result['data']['sidecarBgUrl'].startswith('/api/sidecar_bg?rev='))
+
+            # HTTP /api/live relays stroke deltas and ignores stale updateId after /api/update.
+            st_live, live_ans = self.request(origin + '/api/live?t=' + token, {
+                'op': 'start', 'id': 1, 'client': 'http-phone', 'updateId': 1,
+                'pageId': 'sidecar:1', 'scene': 'sidecar', 'sidecarPage': 1,
+                'docSize': [1000, 1400], 'k': 'pen', 'c': '#2563eb', 'w': 4,
+                'p': [[100, 100], [160, 120]],
+            })
+            self.assertEqual(st_live, 200)
+            self.assertTrue(live_ans['accepted'])
+
+            # Commit stroke with updateId=1 via /api/update, then late HTTP live with updateId=1 is rejected.
+            self.request(origin + '/api/update?t=' + token, {
+                'doc': {'w': 1000, 'h': 1400, 'infinite': True, 'strokes': [{'k': 'pen', 'c': '#2563eb', 'w': 4, 'p': [[100, 100], [160, 120]]}]},
+                'pageId': 'sidecar:1', 'client': 'http-phone', 'updateId': 1,
+            })
+            st_late, late_ans = self.request(origin + '/api/live?t=' + token, {
+                'op': 'pts', 'id': 1, 'client': 'http-phone', 'updateId': 1,
+                'pageId': 'sidecar:1', 'scene': 'sidecar', 'sidecarPage': 1,
+                'p': [[180, 130]],
+            })
+            self.assertEqual(st_late, 200)
+            self.assertFalse(late_ans['accepted'])
+        finally:
+            self.post('phone', {'action': 'close', 'session': sid})
+
     def test_validation_and_private_configs(self):
         self.assertEqual(self.post('recognize', {'kind': 'image', 'image': 'bad'})[0], 400)
         self.assertEqual(self.post('recognize', {'kind': 'other'})[0], 400)

@@ -18,12 +18,15 @@
         panel.classList.toggle('wb-narrow', w <= 420);
         panel.classList.toggle('wb-ultra-compact', w <= 320);
     }
-    function updateRecognizeButton(isRecognizing = false) {
+    let wbRecognizing = false;
+    function updateRecognizeButton(isRecognizing = false, otherRecognizing = false) {
+        wbRecognizing = !!isRecognizing;
         const btn = $('recognize');
         if (!btn) return;
-        btn.disabled = isRecognizing;
+        btn.disabled = !!otherRecognizing && !isRecognizing;
+        btn.title = isRecognizing ? '正在识别，点击取消 (Ctrl+Enter)' : '识别手写草稿为 LaTeX 段落 (Ctrl+Enter)';
         btn.innerHTML = isRecognizing
-            ? `<i class="ph ph-spinner ph-spin"></i><span class="wb-btn-label"><span class="wb-label-full">正在识别…</span><span class="wb-label-short">识别中…</span></span>`
+            ? `<i class="ph ph-spinner ph-spin"></i><span class="wb-btn-label"><span class="wb-label-full">取消识别</span><span class="wb-label-short">取消</span></span>`
             : `<i class="ph ph-sparkle"></i><span class="wb-btn-label"><span class="wb-label-full">识别 LaTeX 段落</span><span class="wb-label-short">识别段落</span></span>`;
     }
     function status(message = '', type = 'info') {
@@ -351,8 +354,7 @@
                 if (data.online) connected = true;
                 if (data.online && !wasOnline) { wasOnline = true; pairing(false); }
                 else if (!data.online) { wasOnline = false; }
-                updateRecognizeButton(myRecognizing);
-                $('recognize').disabled = !!data.recognizing;
+                updateRecognizeButton(myRecognizing, !!data.recognizing && !myRecognizing);
                 if (data.scene !== 'sidecar' && data.doc && data.doc !== board) { board = data.doc; scheduleDraw(); }
                 const myError = data.myError !== undefined
                     ? data.myError
@@ -434,6 +436,13 @@
         $('clear').onclick = () => { clearResult(); status(); phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phonePageId }); phone.action('clear'); };
         $('recognize').onclick = () => {
             if ($('recognize').disabled) return;
+            if (wbRecognizing) {
+                updateRecognizeButton(false, false);
+                status('已取消识别', 'info');
+                setTimeout(() => { if ($('status')?.textContent.includes('已取消识别')) status(); }, 1800);
+                phone.action('cancel_recognize');
+                return;
+            }
             clearResult(); status(); phone.action('recognize');
         };
         $('result-hide').onclick = () => showResult(false);
