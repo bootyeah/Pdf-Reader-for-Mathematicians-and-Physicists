@@ -59,7 +59,7 @@ DEFAULT_CONFIG = {
     "proxy": "",
     "temperature": None,
     "timeout": 60,
-    "max_side": 4096,
+    "max_side": 2048,
     # ---- 服务 ----
     "host": "0.0.0.0",
     "port": 8765,
@@ -73,12 +73,12 @@ DEFAULT_CONFIG = {
     "debug_keep_png": False,  # 每次识别把上传的图另存到 debug/ 便于排查
 }
 
-_PLACEHOLDER_PROMPT = """你是一个顶级的 LaTeX 排版专家。{source}请准确识别图片中的数学公式，并将其转换为 LaTeX 代码。
+_PLACEHOLDER_PROMPT = """你是一个精准的数学公式与文本 LaTeX 识别专家。{source}请准确识别图片中的内容并转换为可直接用 KaTeX 渲染的文本或 LaTeX 代码。
 要求：
 1. 如果是简单的、单行的公式，请使用 $ 包围（例如 $E=mc^2$）。
-2. 如果是大型公式、矩阵、多行公式、积分、求和等复杂结构，请使用 $$ 包围（例如 $$\\int_0^1 x^2\\,dx$$）。
-3. 严禁使用 \\[ \\] 、\\( \\) 或 equation 等环境包裹，只能使用 $ 或 $$ 两种形式。
-4. 只输出完整的 LaTeX 代码本身，不要解释，不要任何多余的废话（例如"好的，公式如下："）。
+2. 如果是大型公式、矩阵、多行公式、积分、求和等复杂结构，请使用 $$ 包围（例如 $$\\int_0^1 x^2\\,dx$$；多行对齐用 $$\\begin{{aligned}} ... \\end{{aligned}}$$）。
+3. 若图片中同时包含普通文字和公式，普通文字保持正文，仅将数学部分用 $ 或 $$ 包围，不要把中文或整句放进数学环境。
+4. 严禁使用 \\[ \\] 、\\( \\) 或 equation 等环境包裹，不要输出 Markdown 代码块围栏，不要解释或添加任何多余文字。
 5. 如果图片中没有数学公式，只输出：未检测到公式"""
 
 # 提示词里对「笔迹来自哪种书写方式」的交代：手机手指写和鼠标写的手感差别很大，
@@ -381,30 +381,45 @@ def ink_pixels(doc):
     return total
 
 
-def _draw_strokes(draw, strokes, sx, sy, sw, origin=(0, 0)):
+def _draw_strokes(draw, strokes, sx, sy, sw, origin=(0, 0), min_width=1):
     for st in strokes:
-        pts = [((p[0] - origin[0]) * sx, (p[1] - origin[1]) * sy)
-               for p in st.get("p", [])]
-        if not pts:
+        raw_pts = st.get("p", [])
+        if not raw_pts:
             continue
-        width = max(1, int(round(st.get("w", 3) * sw)))
+        pts = [((p[0] - origin[0]) * sx, (p[1] - origin[1]) * sy) for p in raw_pts]
+        width = max(min_width, int(round(st.get("w", 3) * sw)))
         color = "#ffffff" if st.get("k") == "eraser" else st.get("c", "#111111")
+        r = width / 2.0
         if len(pts) == 1:
             x, y = pts[0]
-            r = width / 2.0
             draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
-        else:
-            draw.line(pts, fill=color, width=width, joint="curve")
-            # 手写连笔的圆头端点：line 的 joint 不覆盖首尾
-            r = width / 2.0
-            for x, y in (pts[0], pts[-1]):
+            continue
+        # 过滤过密抖动点，避免 Pillow joint="curve" 在密集采样拐点处产生白色缺口。
+        min_step_sq = max(0.25, (width * 0.14) ** 2)
+        clean = [pts[0]]
+        for pt in pts[1:-1]:
+            dx = pt[0] - clean[-1][0]
+            dy = pt[1] - clean[-1][1]
+            if dx * dx + dy * dy >= min_step_sq:
+                clean.append(pt)
+        if pts[-1] != clean[-1]:
+            clean.append(pts[-1])
+        if len(clean) == 1:
+            x, y = clean[0]
+            draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
+            continue
+        # 分段直线 + 顶点圆盘：彻底消除 joint="curve" 的缺口伪影，并保证圆头圆角一致。
+        for i in range(len(clean) - 1):
+            draw.line([clean[i], clean[i + 1]], fill=color, width=width)
+        if width >= 2:
+            for x, y in clean:
                 draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
 
 
 def rasterize(doc, target_w=1500, margin=28, min_side=64, crop=True):
-    """把笔迹文档渲染成 PNG（黑字白底）。
+    """把笔迹文档渲染成 PNG（黑字白底，2x 超采样抗锯齿）。
 
-    crop=True （默认，识别用）：裁掉四周留白，只留有笔迹的区域 + margin，
+    crop=True （默认，识别用）：裁掉四周留白，保证四边完整留白，
         内容小的时候补白到 min_side，模型看得更清楚。
     crop=False（电脑端「整块画板」显示用）：有限画板保留原始尺寸/比例；
         无限画布取初始视野与全部笔迹的并集，不裁掉远处或负坐标的内容。
@@ -416,6 +431,7 @@ def rasterize(doc, target_w=1500, margin=28, min_side=64, crop=True):
         return None
     cw, ch = doc["w"], doc["h"]
     origin = (0, 0)
+    has_eraser = any(st.get("k") == "eraser" for st in doc["strokes"])
     if doc.get("infinite"):
         # 只分配输出图片，绝不创建与无限画布坐标范围同样大的位图。
         pens = [st for st in doc["strokes"] if st.get("k") != "eraser"]
@@ -432,32 +448,49 @@ def rasterize(doc, target_w=1500, margin=28, min_side=64, crop=True):
         pad = max(8, max(right - left, bottom - top) * .02)
         origin = (left - pad, top - pad)
         cw, ch = max(1, right - left + pad * 2), max(1, bottom - top + pad * 2)
+    elif crop and not has_eraser:
+        # 有限画板（如编辑框鼠标手写）若只在一角写了小公式，直接按笔迹包围盒高分渲染。
+        pens = [st for st in doc["strokes"] if st.get("k") != "eraser" and st.get("p")]
+        if not pens:
+            return None
+        left = max(0.0, min(p[0] - st["w"] / 2 for st in pens for p in st["p"]))
+        top = max(0.0, min(p[1] - st["w"] / 2 for st in pens for p in st["p"]))
+        right = min(float(cw), max(p[0] + st["w"] / 2 for st in pens for p in st["p"]))
+        bottom = min(float(ch), max(p[1] + st["w"] / 2 for st in pens for p in st["p"]))
+        pad = max(6.0, max(right - left, bottom - top) * .04)
+        origin = (left - pad, top - pad)
+        cw = max(1.0, right - left + pad * 2)
+        ch = max(1.0, bottom - top + pad * 2)
+
+    max_dim = 1800.0 if crop else 2400.0
     scale = max(1.0, float(target_w) / float(cw))
-    scale = min(scale, 2400.0 / max(cw, ch))  # 两个方向都别超过 2400
+    scale = min(scale, max_dim / max(cw, ch))
     iw, ih = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
-    img = Image.new("RGB", (iw, ih), (255, 255, 255))
+
+    # 2x BOX 超采样：线条边缘抗锯齿平滑，同时无振铃伪影且完全保留实心笔迹中心颜色。
+    ss = 2 if max(iw, ih) <= 1800 else 1
+    rw, rh = iw * ss, ih * ss
+    img = Image.new("RGB", (rw, rh), (255, 255, 255))
     draw = ImageDraw.Draw(img)
-    _draw_strokes(draw, doc["strokes"], scale, scale, scale, origin)
+    _draw_strokes(draw, doc["strokes"], scale * ss, scale * ss, scale * ss, origin, min_width=ss)
+    if ss > 1:
+        resample = getattr(Image, "Resampling", Image).BOX
+        img = img.resize((iw, ih), resample)
 
     bbox = ImageOps.invert(img.convert("L")).getbbox()
     if not bbox:
         return None
     if not crop:
         return img
-    left = max(0, bbox[0] - margin)
-    top = max(0, bbox[1] - margin)
-    right = min(iw, bbox[2] + margin)
-    bottom = min(ih, bbox[3] + margin)
-    if right - left < min_side or bottom - top < min_side:
-        # 内容太少（比如只点了一个点）：居中补白到最小边长
-        pad_w = max(right - left, min_side)
-        pad_h = max(bottom - top, min_side)
-        canvas = Image.new("RGB", (pad_w, pad_h), (255, 255, 255))
-        canvas.paste(img.crop((left, top, right, bottom)),
-                     ((pad_w - (right - left)) // 2,
-                      (pad_h - (bottom - top)) // 2))
-        return canvas
-    return img.crop((left, top, right, bottom))
+    ink_w = bbox[2] - bbox[0]
+    ink_h = bbox[3] - bbox[1]
+    eff_margin = max(margin, min(88, int(round(max(ink_w, ink_h) * 0.04))))
+    cropped = img.crop(bbox)
+    out_w = max(ink_w + eff_margin * 2, min_side)
+    out_h = max(ink_h + eff_margin * 2, min_side)
+    canvas = Image.new("RGB", (out_w, out_h), (255, 255, 255))
+    canvas.paste(cropped, ((out_w - ink_w) // 2, (out_h - ink_h) // 2))
+    return canvas
 
 
 prepare_image = _tex.prepare_image
@@ -482,12 +515,23 @@ def call_api(cfg, img_b64, mode=MODE_PHONE, cancel_token=None):
     return _tex.call_api(cfg, img_b64, prompt=prompt, logger=log, cancel_token=cancel_token)
 
 
+_LAYOUT_ONLY_COMMANDS = frozenset({
+    "quad", "qquad", "hspace", "vspace", "left", "right", "middle",
+    "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr",
+    "text", "textrm", "textbf", "textit", "mathrm", "mathbf", "mathit", "mathcal", "mathbb", "mathfrak",
+    "mathscr", "mathsf", "mathtt", "boldsymbol", "bm", "operatorname", "displaystyle", "textstyle",
+    "scriptstyle", "scriptscriptstyle", "limits", "nolimits", "color", "textcolor", "colorbox",
+    "phantom", "hphantom", "vphantom", "hline", "cline", "newline", "linebreak", "noindent",
+    "par", "centering", "label", "tag", "notag", "nonumber", "strut", "mathstrut", "kern", "mkern",
+})
+
+
 def is_empty_result(code):
     """模型表示「没看到公式」时视为空结果。
 
-    除了显式的「未检测到公式」，也要识别模型对潦草笔迹给出的空壳/噪声输出：
-      $$\\begin{array}{c}\\end{array}$$、$ $、$\\triangle$ 这类没有实际内容的
-    片段都算「没看出公式」，避免把垃圾塞进剪贴板。
+    除了显式的「未检测到公式」，也要识别空壳输出（例如
+    $$\\begin{array}{c}\\end{array}$$、$ $），但保留合法的单变量或纯符号公式
+    （例如 $x$、$\\alpha$、$\\alpha = \\beta$、$\\frac{\\alpha}{\\beta}$）。
     """
     c = (code or "").strip()
     if not c:
@@ -498,17 +542,15 @@ def is_empty_result(code):
     compact = re.sub(r"\s+", "", inner)
     if not compact:
         return True
-    # 去掉环境、命令、括号、上下标等纯排版符号
+    # 去掉空环境壳，再检查是否包含真实字符或有效数学命令（希腊字母、算子、箭头等）
     body = re.sub(r"\\begin\{[^}]*\}(?:\{[^}]*\})?", "", compact)
     body = re.sub(r"\\end\{[^}]*\}", "", body)
-    body = re.sub(r"\\[a-zA-Z]+", "", body)          # 命令名
-    body = re.sub(r"[\\{}&_^~$]", "", body)          # 排版符号
-    if not body:
-        return True                                      # 只剩命令/环境
-    if not re.search(r"[0-9A-Za-z\u4e00-\u9fff]", body):
-        return True                                      # 只剩符号（+-=等）
-    # 单个字符（例如只认出一个字母）也基本是噪声
-    if len(re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", body)) < 2:
+    cmds = [m.group(1) for m in re.finditer(r"\\([a-zA-Z]+)", body)]
+    has_math_symbol = any(cmd not in _LAYOUT_ONLY_COMMANDS for cmd in cmds)
+    plain = re.sub(r"\\[a-zA-Z]+", "", body)
+    plain = re.sub(r"[\\{}&_^~$]", "", plain)
+    has_alnum = bool(re.search(r"[0-9A-Za-z\u4e00-\u9fff]", plain))
+    if not has_alnum and not has_math_symbol:
         return True
     return False
 

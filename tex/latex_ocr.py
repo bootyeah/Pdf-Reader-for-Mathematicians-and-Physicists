@@ -33,19 +33,19 @@ DEFAULT_CONFIG = {
     # 留空 = 关闭自动降级。
     "fallback_model": "glm-4v-flash",
     "prompt": (
-        "你是一个顶级的 LaTeX 排版专家。请准确识别图片中的数学公式，并将其转换为 LaTeX 代码。\n"
+        "你是一个精准的数学公式与文本 LaTeX 识别专家。请准确识别图片中的内容并转换为可直接用 KaTeX 渲染的文本或 LaTeX 代码。\n"
         "要求：\n"
         "1. 如果是简单的、单行的公式，请使用 $ 包围（例如 $E=mc^2$）。\n"
         "2. 如果是大型公式、矩阵、多行公式、积分、求和等复杂结构，请使用 $$ 包围"
-        "（例如 $$\\int_0^1 x^2\\,dx$$）。\n"
-        "3. 严禁使用 \\[ \\] 、\\( \\) 或 equation 等环境包裹，只能使用 $ 或 $$ 两种形式。\n"
-        "4. 只输出完整的 LaTeX 代码本身，不要解释，不要任何多余的废话（例如“好的，公式如下：”）。\n"
+        "（例如 $$\\int_0^1 x^2\\,dx$$；多行对齐用 $$\\begin{aligned} ... \\end{aligned}$$）。\n"
+        "3. 若图片中同时包含普通文字和公式，普通文字保持正文，仅将数学部分用 $ 或 $$ 包围，不要把中文或整句放进数学环境。\n"
+        "4. 严禁使用 \\[ \\] 、\\( \\) 或 equation 等环境包裹，不要输出 Markdown 代码块围栏，不要解释或添加任何多余文字。\n"
         "5. 如果图片中没有数学公式，只输出：未检测到公式"
     ),
     "proxy": "",
     "temperature": None,
     "timeout": 60,
-    "max_side": 4096,  # 图片最长边超过该像素值时等比缩小后再上传
+    "max_side": 2048,  # 图片最长边超过该像素值时等比缩小后再上传
 }
 
 
@@ -166,6 +166,7 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token
     text_prompt = cfg.get("prompt", "") if prompt is None else prompt
     payload = {
         "model": model,
+        "stream": False,
         "messages": [
             {
                 "role": "user",
@@ -184,11 +185,13 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token
     api_settings.apply_parameters(payload, cfg, model=model, allow_fallback=is_fallback)
     req = urllib.request.Request(
         url,
-        data=json.dumps(payload).encode("utf-8"),
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + str(cfg.get("api_key", "")).strip(),
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         },
+        method="POST",
     )
     # Shared transport supports direct, system and explicitly configured proxies.
     try:
@@ -214,9 +217,15 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token
         detail = ""
         code = ""
         try:
-            body = json.loads(exc.read().decode("utf-8"))
-            detail = body.get("error", {}).get("message", "") or str(body)
-            code = str(body.get("error", {}).get("code", ""))
+            body = json.loads(exc.read().decode("utf-8", errors="replace"))
+            if isinstance(body, list) and body and isinstance(body[0], dict):
+                body = body[0]
+            if isinstance(body, dict):
+                err_obj = body.get("error") if isinstance(body.get("error"), dict) else {}
+                detail = err_obj.get("message", "") or body.get("message", "") or str(body)
+                code = str(err_obj.get("code", ""))
+            else:
+                detail = str(body)
         except Exception:
             pass
         detail = api_settings.redact(detail or exc.reason, cfg)
@@ -265,24 +274,89 @@ def _is_overload(exc):
     return api_settings.protocol.retryable_overload(exc.http_status, exc.code, str(exc))
 
 
+_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*[ \t]*\r?\n?([\s\S]*?)\r?\n?```$")
+_EQUATION_ENV_RE = re.compile(r"\\begin\{equation\*?\}([\s\S]*?)\\end\{equation\*?\}")
+_MATH_SPAN_RE = re.compile(r"\$\$[\s\S]+?\$\$|(?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\\)\$")
+
+
 def clean_code(text):
     """去掉模型偶尔附带的 ```latex 代码块围栏等多余内容。"""
     text = (text or "").strip()
+    if not text:
+        return ""
+    m = _FENCE_RE.match(text)
+    if m:
+        return m.group(1).strip()
     if text.startswith("```"):
-        text = text.strip("`").strip()
-        first_line = text.split("\n", 1)[0].strip().lower()
-        if first_line in ("latex", "tex", "katex", "math"):
-            text = text.split("\n", 1)[1].strip()
+        text = re.sub(r"^```[a-zA-Z0-9_-]*[ \t]*\r?\n?", "", text)
+        text = re.sub(r"\r?\n?```[ \t]*$", "", text)
+        return text.strip()
     return text
 
 
+def _convert_brackets(text):
+    out = _EQUATION_ENV_RE.sub(lambda m: "$$" + m.group(1).strip() + "$$", text)
+    out = re.sub(r"\\\[(.*?)\\\]", lambda m: "$$" + m.group(1).strip() + "$$", out, flags=re.S)
+    return re.sub(r"\\\((.*?)\\\)", lambda m: "$" + m.group(1).strip() + "$", out, flags=re.S)
+
+
+def _clean_plain_segment(segment):
+    """清理数学环境外的裸 LaTeX 文本排版命令（KaTeX 不解析正文里的 \\\\、\\newline、\\quad 等）。"""
+    out = re.sub(r"\\newline\b[ \t]*", "\n", segment)
+    out = re.sub(r"\\\\(?:\[[^\]]*\])?[ \t]*(?=\r?\n|$)", "", out)
+    out = re.sub(r"\\(?:qquad|quad)\b[ \t]*", "  ", out)
+    out = re.sub(r"\\hspace\*?\{[^}]*\}[ \t]*", "  ", out)
+    return out
+
+
+def _has_balanced_math(text):
+    """判断文本是否已包含成对的 $...$ 或 $$...$$ 数学定界符（支持图文混排或多行块公式）。"""
+    i = 0
+    n = len(text)
+    found = 0
+    delim = ""
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$":
+            tok = "$$" if (i + 1 < n and text[i + 1] == "$") else "$"
+            if not delim:
+                delim = tok
+            elif delim == tok:
+                delim = ""
+                found += 1
+            elif delim == "$" and tok == "$$":
+                # 兼容紧邻的 $...$$$...$$
+                delim = ""
+                found += 1
+                i += 1
+                continue
+            i += len(tok)
+            continue
+        i += 1
+    return found > 0 and not delim
+
+
 def normalize_paragraph(text):
-    """保留段落正文，仅把 \\[...\\] 和 \\(...\\) 定界符规范成 $$...$$ / $...$。"""
+    """保留段落正文，规范 \\[...\\]/\\(...\\) 定界符，并清理正文里的裸 LaTeX 换行/间距命令。"""
     raw = (text or "").strip()
     if not raw:
         return raw
-    final = re.sub(r'\\\[(.*?)\\\]', lambda m: '$$' + m[1].strip() + '$$', raw, flags=re.S)
-    return re.sub(r'\\\((.*?)\\\)', lambda m: '$' + m[1].strip() + '$', final, flags=re.S)
+    converted = _convert_brackets(raw)
+    parts = []
+    last = 0
+    for m in _MATH_SPAN_RE.finditer(converted):
+        if m.start() > last:
+            parts.append(_clean_plain_segment(converted[last:m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    if last < len(converted):
+        parts.append(_clean_plain_segment(converted[last:]))
+    joined = "".join(parts)
+    joined = re.sub(r"\n{3,}", "\n\n", joined)
+    return joined.strip()
 
 
 def is_empty_paragraph(raw):
@@ -293,22 +367,21 @@ def is_empty_paragraph(raw):
 
 def normalize_delimiters(code):
     """确保公式被 $...$ 或 $$...$$ 包裹：
-    - 已是 $...$ / $$...$$ 则原样保留
-    - \\[...\\] 转成 $$...$$，\\(...\\) 转成 $...$
-    - 其它情况（无包裹、包裹不完整）统一包成 $$...$$
+    - 先将 \\[...\\]、\\(...\\)、equation 环境规范为 $$...$$ / $...$
+    - 已包含完整配对的 $...$ / $$...$$（含图文混排或多段公式）时原样保留，绝不错误二次包裹
+    - 裸 LaTeX 源码统一包成 $$...$$
     """
     code = (code or "").strip()
     if not code:
         return code
-    if code.startswith("$$") and code.endswith("$$") and len(code) >= 4:
-        return code
-    if code.startswith("$") and code.endswith("$") and len(code) >= 2:
-        return code
-    if code.startswith("\\[") and code.endswith("\\]"):
-        return "$$" + code[2:-2].strip() + "$$"
-    if code.startswith("\\(") and code.endswith("\\)"):
-        return "$" + code[2:-2].strip() + "$"
-    core = code.strip("$").strip()
+    converted = _convert_brackets(code)
+    if converted.startswith("$$") and converted.endswith("$$") and len(converted) >= 4 and _has_balanced_math(converted):
+        return converted
+    if converted.startswith("$") and converted.endswith("$") and len(converted) >= 2 and _has_balanced_math(converted):
+        return converted
+    if _has_balanced_math(converted):
+        return normalize_paragraph(converted)
+    core = converted.strip("$").strip()
     return "$$" + core + "$$"
 
 

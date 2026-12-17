@@ -375,6 +375,20 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(p_ds_off['temperature'], 0.5)
         self.assertNotIn('reasoning_effort', p_ds_off)
         self.assertNotIn('chat_template_kwargs', p_ds_off)
+        p_ds_official_off = settings.apply_parameters(
+            {'model': 'DeepSeek-V4.1-Flash'},
+            {'base_url': 'https://api.deepseek.com/v1', 'thinking': 'disabled', 'temperature': 0.1},
+        )
+        self.assertEqual(p_ds_official_off['thinking'], {'type': 'disabled'})
+        self.assertEqual(p_ds_official_off['temperature'], 0.1)
+        self.assertNotIn('reasoning_effort', p_ds_official_off)
+        p_ds_gateway_off = settings.apply_parameters(
+            {'model': 'DeepSeek-V4.1-Flash'},
+            {'base_url': 'https://gateway.example/v1', 'thinking': 'disabled', 'temperature': 0.1},
+        )
+        self.assertEqual(p_ds_gateway_off['thinking'], {'type': 'disabled'})
+        self.assertEqual(p_ds_gateway_off['reasoning_effort'], 'none')
+        self.assertEqual(p_ds_gateway_off['temperature'], 0.1)
         for model, unsupported in [('Kimi-K3.1-Pro', 'disabled'), ('GLM-5.3-Flash', 'medium'),
                                    ('GLM-5.3-Flash', 'disabled'), ('gemini-4-argon', 'max'),
                                    ('gemini-4-argon', 'disabled'), ('gpt-5', 'max'),

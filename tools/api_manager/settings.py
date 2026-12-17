@@ -56,11 +56,11 @@ PAGE_GRID_PROMPT = (
     '4. 只输出编号行列表本身，不要输出 Markdown 代码块围栏或任何额外说明。'
 )
 
-WHITEBOARD_PROMPT = r'''输出这段内容在latex文档中相应段落的代码。
-忠实识别手写草稿中的文字与公式，保留段落、换行和推导顺序，不补写、不解题。
-普通文字作为 LaTeX 正文输出；行内公式用 $...$，独立公式用 $$...$$，排版多行公式用$$\begin{aligned}& \\& \end{aligned}$$。
-不要使用 \(\)、\[\] 或 equation 环境包裹公式；不要把整段文字包进数学环境。
-只输出可直接放入 LaTeX 文档正文的代码，不输出 Markdown 围栏、解释或导言区。
+WHITEBOARD_PROMPT = r'''请忠实识别图片中的手写草稿，输出可直接渲染的相应段落文本与 LaTeX 公式。
+保留原有换行、段落和推导顺序，不补写、不解题、不解释。
+普通文字直接作为纯文本输出，用普通换行和空格排版，不要把整段文字包进数学环境，也不要在数学环境外使用 \\、\newline、\quad、\hspace 等排版命令。
+行内公式用 $...$，独立公式用 $$...$$，多行对齐公式用 $$\begin{aligned} ... \end{aligned}$$。
+不要使用 \(\)、\[\] 或 equation 环境包裹公式；不要输出 Markdown 代码块围栏或导言区。
 如果画面没有可识别内容，只输出：未检测到内容。'''
 
 # Google AI Studio 的 OpenAI 兼容端点；Key 走 Authorization: Bearer，与 DeepSeek 调用方式一致。
@@ -225,6 +225,7 @@ def default_prompts():
     """返回各项功能的默认内置提示词，供管理页面一键重置使用。"""
     doc = legacy_document()
     prompts = {fid: cfg.get('prompt', '') for fid, cfg in doc['features'].items()}
+    prompts['formula_image'] = _literals(ROOT / 'tex' / 'latex_ocr.py')['DEFAULT_CONFIG'].get('prompt', '')
     if not prompts.get('chat_gemini'):
         prompts['chat_gemini'] = prompts.get('chat', '')
     # Empty means inherit the appropriate image/PC/phone template at call time.
@@ -549,6 +550,13 @@ def apply_temperature(payload, cfg, enable_thinking=None, model=None):
     return payload
 
 
+def _uses_third_party_gateway(base_url, official_hosts):
+    host = (urllib.parse.urlsplit(str(base_url or '').strip()).hostname or '').lower()
+    if not host:
+        return False
+    return not any(host == h or host.endswith('.' + h) for h in official_hosts)
+
+
 def apply_parameters(payload, cfg, enable_thinking=None, model=None, allow_fallback=False):
     target_model = model or payload.get('model') or cfg.get('model')
     try:
@@ -573,6 +581,11 @@ def apply_parameters(payload, cfg, enable_thinking=None, model=None, allow_fallb
             payload['thinking'] = {'type': 'enabled' if active else 'disabled'}
             if active and thinking != 'enabled':
                 payload['reasoning_effort'] = thinking
+            elif (not active and cap['family'] == 'deepseek'
+                  and _uses_third_party_gateway(cfg.get('base_url', ''), ('deepseek.com',))):
+                # OpenAI-compatible gateways (vLLM/SGLang/LiteLLM/campus proxies) often ignore
+                # thinking.type=disabled for DeepSeek-V4 unless reasoning_effort=none is also sent.
+                payload['reasoning_effort'] = 'none'
         elif cap['protocol'] == 'legacy':
             # Retain custom gateway behavior only for models without a verified profile.
             payload['thinking'] = {'type': 'enabled' if active else 'disabled'}

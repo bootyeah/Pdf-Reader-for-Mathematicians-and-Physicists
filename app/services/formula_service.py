@@ -187,6 +187,25 @@ def recognize(body, deepseek=None):
             raise ValueError('图片无法读取，请使用 PNG、JPEG 或 WebP 图片') from exc
         if min(img.size) < 2:
             raise ValueError('图片太小，请重新框选')
+        # 过小的公式截图适当放大并补白边缘，避免视觉模型分块裁切掉首尾字符或看不清上下标。
+        w, h = img.size
+        if min(w, h) < 96 or max(w, h) < 360:
+            up = min(3.0, max(96.0 / max(1, min(w, h)), 360.0 / max(1, max(w, h))))
+            up = min(up, 1600.0 / max(1, max(w, h)))
+            if up > 1.08:
+                resample = getattr(Image, 'Resampling', Image).LANCZOS
+                img = img.resize((max(2, int(round(w * up))), max(2, int(round(h * up)))), resample)
+        gray = img.convert('L')
+        bw, bh = gray.size
+        edge_min = min(
+            gray.crop((0, 0, bw, min(4, bh))).getextrema()[0],
+            gray.crop((0, max(0, bh - 4), bw, bh)).getextrema()[0],
+            gray.crop((0, 0, min(4, bw), bh)).getextrema()[0],
+            gray.crop((max(0, bw - 4), 0, bw, bh)).getextrema()[0],
+        )
+        if edge_min < 240:
+            pad = max(16, min(40, int(round(min(bw, bh) * 0.14))))
+            img = ImageOps.expand(img, border=pad, fill=(255, 255, 255))
         try:
             text, model = tex.call_api(cfg, tex.prepare_image(cfg, img), cancel_token=cancel_token)
         except TypeError:

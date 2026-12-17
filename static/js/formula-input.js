@@ -367,7 +367,7 @@
         activeReqId = reqId; recognizingKind = kind;
         let timedOut = false;
         const currentController = controller = new AbortController();
-        const timeout = setTimeout(() => { timedOut = true; currentController.abort(); }, 135000);
+        const timeout = setTimeout(() => { timedOut = true; currentController.abort(); }, 310000);
         updateDirectRecognizeButtons();
         status('正在识别…（再点一次可取消）');
         try {
@@ -539,14 +539,16 @@
             const r = rect(e); start = null; cropPointerId = null;
             if (overlay.hasPointerCapture?.(e.pointerId)) { try { overlay.releasePointerCapture(e.pointerId); } catch (_) {} }
             if (r.w < 5 || r.h < 5) { box.hidden = true; return; }
-            try {
-                const sx = source.width / bounds.width, sy = source.height / bounds.height;
-                const canvas = document.createElement('canvas'); const scale = Math.min(1, 4096 / Math.max(r.w * sx, r.h * sy));
-                canvas.width = Math.max(2, Math.round(r.w * sx * scale)); canvas.height = Math.max(2, Math.round(r.h * sy * scale));
-                const ctx = canvas.getContext('2d'); ctx.fillStyle = 'white'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-                ctx.drawImage(source, (r.x - bounds.left) * sx, (r.y - bounds.top) * sy, r.w * sx, r.h * sy, 0, 0, canvas.width, canvas.height);
-                const cropEpoch = epoch, cropTarget = target;
-                cancelCrop();
+            const cropEpoch = epoch, cropTarget = target;
+            const sx = source.width / bounds.width, sy = source.height / bounds.height;
+            const srcX = (r.x - bounds.left) * sx, srcY = (r.y - bounds.top) * sy;
+            const srcW = r.w * sx, srcH = r.h * sy;
+            const u0 = (r.x - bounds.left) / bounds.width, v0 = (r.y - bounds.top) / bounds.height;
+            const uw = r.w / bounds.width, vh = r.h / bounds.height;
+            const pageMatch = /^canvas-(\d+)$/.exec(source.id || '');
+            const pageNum = pageMatch ? Number(pageMatch[1]) : 0;
+            cancelCrop();
+            const exportCanvas = (canvas) => {
                 const finishCrop = dataUrl => {
                     canvas.width = canvas.height = 0;
                     if (editing() && epoch === cropEpoch && target === cropTarget && dataUrl) setImage(dataUrl);
@@ -568,7 +570,70 @@
                 } else {
                     finishCrop(canvas.toDataURL('image/png'));
                 }
-            } catch (_) { cancelCrop(); status('框选失败，请等待页面显示完成后重试', true); }
+            };
+            const cropFromBitmap = () => {
+                const canvas = document.createElement('canvas');
+                let scale = Math.min(1, 2048 / Math.max(srcW, srcH));
+                if (Math.min(srcW, srcH) < 96) {
+                    scale = Math.min(2.5, 96 / Math.max(1, Math.min(srcW, srcH)), 1600 / Math.max(1, Math.max(srcW, srcH)));
+                }
+                const drawW = Math.max(2, Math.round(srcW * scale));
+                const drawH = Math.max(2, Math.round(srcH * scale));
+                const pad = Math.max(16, Math.min(40, Math.round(Math.min(drawW, drawH) * 0.14)));
+                canvas.width = drawW + pad * 2;
+                canvas.height = drawH + pad * 2;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = 'white';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(source, srcX, srcY, srcW, srcH, pad, pad, drawW, drawH);
+                exportCanvas(canvas);
+            };
+            // 低缩放下框选小公式时，直接按高 DPI 从 PDF 矢量重绘框选区域并加白边，大幅提高上下标清晰度。
+            if (state.pdfDoc && pageNum >= 1 && (srcW < 640 || srcH < 180)) {
+                (async () => {
+                    let page = null;
+                    try {
+                        page = await state.pdfDoc.getPage(pageNum);
+                        if (!editing() || epoch !== cropEpoch || target !== cropTarget) return;
+                        const baseVp = page.getViewport({ scale: 1 });
+                        const ptW = Math.max(1, baseVp.width * uw);
+                        const ptH = Math.max(1, baseVp.height * vh);
+                        const desiredScale = Math.max(3.0, 180 / Math.min(ptW, ptH));
+                        const renderScale = Math.max(1.5, Math.min(4.5, desiredScale, 1600 / Math.max(ptW, ptH)));
+                        const vp = page.getViewport({ scale: renderScale });
+                        const drawW = Math.max(2, Math.round(vp.width * uw));
+                        const drawH = Math.max(2, Math.round(vp.height * vh));
+                        const pad = Math.max(16, Math.min(40, Math.round(Math.min(drawW, drawH) * 0.14)));
+                        const canvas = document.createElement('canvas');
+                        canvas.width = drawW + pad * 2;
+                        canvas.height = drawH + pad * 2;
+                        const ctx = canvas.getContext('2d');
+                        ctx.fillStyle = 'white';
+                        ctx.fillRect(0, 0, canvas.width, canvas.height);
+                        ctx.save();
+                        ctx.beginPath();
+                        ctx.rect(pad, pad, drawW, drawH);
+                        ctx.clip();
+                        await page.render({
+                            canvasContext: ctx,
+                            viewport: vp,
+                            transform: [1, 0, 0, 1, pad - vp.width * u0, pad - vp.height * v0]
+                        }).promise;
+                        ctx.restore();
+                        exportCanvas(canvas);
+                    } catch (_) {
+                        try { cropFromBitmap(); } catch (__) { status('框选失败，请等待页面显示完成后重试', true); }
+                    } finally {
+                        if (page && typeof window.cleanupPdfPageSafely === 'function') {
+                            window.cleanupPdfPageSafely(state.pdfDoc, pageNum, page);
+                        }
+                    }
+                })();
+            } else {
+                try { cropFromBitmap(); } catch (_) { status('框选失败，请等待页面显示完成后重试', true); }
+            }
         });
         overlay.addEventListener('pointercancel', cancelCrop);
         overlay.addEventListener('lostpointercapture', () => { if (start) cancelCrop(); });

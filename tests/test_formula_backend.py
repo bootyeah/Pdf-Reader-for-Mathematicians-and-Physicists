@@ -1260,6 +1260,44 @@ class FormulaTest(unittest.TestCase):
         finally:
             self.post('phone', {'action': 'close', 'session': sid})
 
+    def test_latex_postprocessing_and_empty_detection(self):
+        # 1. Mixed text + balanced math delimiters must NEVER be re-wrapped in outer $$...$$
+        mixed = '$xy$可逆 $\\Longleftrightarrow$ $x$可逆, $y$可逆'
+        self.assertEqual(latex_ocr.normalize_delimiters(mixed), mixed)
+        self.assertEqual(latex_ocr.normalize_delimiters('\\(a=1\\) 且 \\[b=2\\]'), '$a=1$ 且 $$b=2$$')
+        self.assertEqual(latex_ocr.normalize_delimiters('\\begin{equation}\nx^2+1=0\n\\end{equation}'), '$$x^2+1=0$$')
+        self.assertEqual(latex_ocr.normalize_delimiters('x^2 + y^2 = 1'), '$$x^2 + y^2 = 1$$')
+
+        # 2. Paragraph normalization cleans stray text-mode LaTeX commands outside math, preserving math internals
+        raw_para = '$\\Rightarrow$\\\\\n$$\\begin{aligned}\na &= 1 \\\\\nb &= 2\n\\end{aligned}$$\n$x$ \\quad 有逆\\newline\\hspace{1em}完'
+        cleaned_para = latex_ocr.normalize_paragraph(raw_para)
+        self.assertIn('$$\\begin{aligned}\na &= 1 \\\\\nb &= 2\n\\end{aligned}$$', cleaned_para)
+        self.assertNotIn('\\newline', cleaned_para)
+        self.assertNotIn('\\quad', cleaned_para)
+        self.assertNotIn('\\hspace', cleaned_para)
+        self.assertTrue(cleaned_para.startswith('$\\Rightarrow$\n'))
+
+        # 3. Single-variable and pure-Greek/symbol formulas must NOT be discarded as empty
+        for valid_formula in ('$x$', '$\\alpha$', '$\\alpha = \\beta$', '$\\frac{\\alpha}{\\beta}$', '$\\Rightarrow$', '$0$'):
+            self.assertFalse(core.is_empty_result(valid_formula), valid_formula)
+        for empty_formula in ('', '   ', '$ $', '$$\\begin{array}{c}\\end{array}$$', '未检测到公式', '$.$', '$+$'):
+            self.assertTrue(core.is_empty_result(empty_formula), empty_formula)
+
+        # 4. Tiny tight-cropped formula image gets upscaled & padded with white border before OCR
+        tight = Image.new('RGB', (80, 24), 'white')
+        for px in range(0, 80):
+            tight.putpixel((px, 1), (10, 10, 10))
+        buf = io.BytesIO()
+        tight.save(buf, 'PNG')
+        tight_url = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
+        status, data = self.post('recognize', {'kind': 'image', 'image': tight_url})
+        self.assertEqual(status, 200, data)
+        sent_url = Upstream.requests[-1]['messages'][0]['content'][1]['image_url']['url']
+        sent_img = Image.open(io.BytesIO(base64.b64decode(sent_url.split(',')[1])))
+        self.assertGreater(sent_img.width, 80)
+        self.assertGreater(sent_img.height, 24)
+        self.assertEqual(sent_img.getpixel((0, 0)), (255, 255, 255))
+
     def test_validation_and_private_configs(self):
         self.assertEqual(self.post('recognize', {'kind': 'image', 'image': 'bad'})[0], 400)
         self.assertEqual(self.post('recognize', {'kind': 'other'})[0], 400)
