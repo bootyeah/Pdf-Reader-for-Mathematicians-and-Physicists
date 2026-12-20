@@ -91,12 +91,16 @@ const { chromium } = require(path.join(deps, 'playwright'));
         assert.ok(counts.blue > 5 && counts.red > 5, 'canvas must render both original stroke colors after redraw/rotation');
     }
     async function fullscreenTools(g) {
-        for (const id of ['dot', 'palmGuardBtn', 'fullscreenSelectBtn', 'fullscreenEraserBtn', 'fullscreenUndoBtn', 'fullscreenClearBtn', 'viewBtn']) {
+        for (const id of ['dot', 'palmGuardBtn', 'fullscreenSelectBtn', 'fullscreenWidthBar', 'fullscreenEraserBtn', 'fullscreenUndoBtn', 'fullscreenClearBtn', 'viewBtn']) {
             const box = await page.locator('#' + id).boundingBox();
             assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= g.vw && box.y + box.height <= g.vh, `${id} must be reachable in fullscreen`);
         }
         const select = await page.locator('#fullscreenSelectBtn').boundingBox();
+        const widthBar = await page.locator('#fullscreenWidthBar').boundingBox();
+        const canvasView = await page.locator('#canvasView').boundingBox();
         assert.ok(select.x + select.width <= (await page.locator('#dot').boundingBox()).x, 'fullscreen tools must not overlap selection');
+        assert.ok(widthBar.x < g.vw * 0.15 && widthBar.y >= select.y + select.height && widthBar.y + widthBar.height <= canvasView.y,
+            `fullscreen width bar must sit cleanly at the left edge between select and canvasView: ${JSON.stringify({ select, widthBar, canvasView })}`);
     }
     function contained(doc) {
         for (const s of doc.strokes) for (const [x, y] of s.p) {
@@ -127,7 +131,7 @@ const { chromium } = require(path.join(deps, 'playwright'));
         const beforeCollapse = structuredClone(remoteDoc);
         await page.locator('#dot').tap();
         assert.equal(await page.locator('#dot').getAttribute('aria-expanded'), 'false');
-        for (const id of ['palmGuardBtn', 'fullscreenSelectBtn', 'fullscreenEraserBtn', 'fullscreenClearBtn', 'viewBtn', 'colorPalette', 'canvasView']) assert.equal(await page.locator('#' + id).isVisible(), false);
+        for (const id of ['palmGuardBtn', 'fullscreenSelectBtn', 'fullscreenWidthBar', 'fullscreenEraserBtn', 'fullscreenClearBtn', 'viewBtn', 'colorPalette', 'canvasView']) assert.equal(await page.locator('#' + id).isVisible(), false);
         assert.deepEqual(await page.evaluate(() => Array.from(document.querySelector('header').children).filter(el => getComputedStyle(el).display !== 'none').map(el => el.id)), ['dot']);
         assert.equal((await geometry()).full, true);
         assert.equal((await geometry()).h, g.h);
@@ -226,8 +230,8 @@ const { chromium } = require(path.join(deps, 'playwright'));
             }), ['none', '50%', '1px solid rgb(153, 153, 153)', 'rgba(0, 0, 0, 0)', 'none']);
         };
         assert.equal(await ring.isVisible(), false);
-        await checkRing('touchStart', g.x + g.w * .45, g.y + g.h * .5, 35);
-        await checkRing('touchMove', g.x + g.w * .55, g.y + g.h * .5, 35);
+        await checkRing('touchStart', g.x + g.w * .45, g.y + g.h * .5, 27.5);
+        await checkRing('touchMove', g.x + g.w * .55, g.y + g.h * .5, 27.5);
         if (process.env.READER_TEST_ARTIFACTS === '1') await page.screenshot({ path: path.join(resultsDir, 'airtex-eraser-ring.png') });
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [
             { x: g.x + g.w * .55, y: g.y + g.h * .5, id: 1 }, { x: g.x + g.w * .7, y: g.y + g.h * .5, id: 2 }
@@ -248,7 +252,7 @@ const { chromium } = require(path.join(deps, 'playwright'));
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
         assert.equal(await ring.isVisible(), false);
         assert.equal((await geometry()).strokes, 1);
-        await page.locator('#width').fill('3');
+        await page.locator('#width').fill('1.5');
         console.log('PASS: eraser ring follows touch and width, disappears on lift, cancellation and pinch');
         await page.locator('#eraserBtn').click();
         assert.equal(await page.locator('#fullscreenEraserBtn').getAttribute('aria-pressed'), 'false');
@@ -331,10 +335,12 @@ const { chromium } = require(path.join(deps, 'playwright'));
         remoteMode = 'pc';
         await page.waitForFunction(() => __airtex.locked);
         assert.equal(await page.locator('#colorPalette button:disabled').count(), 6);
+        assert.equal(await page.locator('#fullscreenWidthBar').getAttribute('aria-disabled'), 'true');
         for (const id of ['fullscreenEraserBtn', 'fullscreenClearBtn']) assert.equal(await page.locator('#' + id).isDisabled(), true);
         assert.equal(await page.locator('#fullscreenEraserBtn').getAttribute('aria-pressed'), 'false');
         remoteMode = 'phone';
         await page.waitForFunction(() => !__airtex.locked);
+        assert.equal(await page.locator('#fullscreenWidthBar').getAttribute('aria-disabled'), 'false');
         for (const id of ['fullscreenEraserBtn', 'fullscreenClearBtn']) assert.equal(await page.locator('#' + id).isEnabled(), true);
         page.once('dialog', dialog => dialog.accept());
         await page.locator('#fullscreenClearBtn').tap();

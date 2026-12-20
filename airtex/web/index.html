@@ -83,6 +83,7 @@
   }
   @media (max-width:380px){
     .tools{gap:4px}.tools button.ghost{min-width:44px;padding:10px 6px;font-size:13px}
+    #widthValue{display:none}
   }
   #hint{position:absolute;inset:0;display:flex;align-items:center;
     justify-content:center;color:#bcc2cc;font-size:15px;pointer-events:none;
@@ -121,6 +122,34 @@
   .tools label{font-size:12px;color:var(--dim);display:flex;align-items:center;
     gap:6px}
   #width{flex:1;min-width:32px;width:60px;accent-color:var(--accent)}
+  #widthValue{flex:none;min-width:22px;font-size:11px;color:var(--dim);text-align:right;font-variant-numeric:tabular-nums}
+  #fullscreenWidthBar{display:none;position:absolute;left:calc(6px + var(--safe-l));top:calc(58px + var(--safe-t));
+    z-index:10;width:44px;height:clamp(136px,44vh,210px);
+    max-height:calc(100% - 116px - var(--safe-t) - var(--safe-b));
+    padding:7px 0 6px;border:1px solid var(--line);border-radius:12px;
+    background:rgba(26,29,36,.88);flex-direction:column;align-items:center;gap:5px;
+    touch-action:none;user-select:none;-webkit-user-select:none}
+  #app.writing-fullscreen #fullscreenWidthBar{display:flex}
+  #app.writing-fullscreen.tools-collapsed #fullscreenWidthBar,
+  #app.writing-fullscreen.is-selecting #fullscreenWidthBar{display:none}
+  #fullscreenWidthBar.disabled{opacity:.4;pointer-events:none}
+  #fullscreenWidthPreview{width:22px;height:22px;display:grid;place-items:center;flex:none;pointer-events:none}
+  #fullscreenWidthDot{width:6px;height:6px;border-radius:50%;background:#111111;
+    border:1px solid rgba(255,255,255,.55);box-shadow:0 0 0 1px rgba(0,0,0,.25)}
+  #fullscreenWidthReadout{font-size:10px;line-height:1;color:var(--dim);font-variant-numeric:tabular-nums;
+    flex:none;pointer-events:none;transition:color .12s}
+  #fullscreenWidthBar.dragging #fullscreenWidthReadout{color:var(--fg);font-weight:600}
+  #fullscreenWidthSlider{position:relative;flex:1;min-height:64px;width:100%;padding:9px 0;display:flex;
+    justify-content:center;align-items:center;cursor:ns-resize;touch-action:none;outline:none}
+  #fullscreenWidthSlider:focus-visible{box-shadow:inset 0 0 0 2px var(--accent);border-radius:8px}
+  .fs-width-track{position:relative;width:6px;height:100%;border-radius:999px;
+    background:rgba(255,255,255,.16);pointer-events:none}
+  #fullscreenWidthFill{position:absolute;left:0;right:0;bottom:0;height:18.18%;border-radius:999px;
+    background:var(--accent);pointer-events:none}
+  #fullscreenWidthThumb{position:absolute;left:50%;bottom:18.18%;width:18px;height:18px;
+    transform:translate(-50%,50%);border-radius:50%;background:#fff;border:2px solid var(--accent);
+    box-shadow:0 1px 6px rgba(0,0,0,.45);pointer-events:none;transition:transform .08s}
+  #fullscreenWidthBar.dragging #fullscreenWidthThumb{transform:translate(-50%,50%) scale(1.16)}
   #colorPalette{display:flex;flex:none;justify-content:center;gap:4px;margin:6px 8px 0;
     padding:4px;border:1px solid var(--line);border-radius:12px;background:var(--panel);z-index:10}
   #colorPalette button{flex:none;width:40px;height:40px;min-height:40px;padding:8px;
@@ -206,6 +235,7 @@
   @media (max-width:359px){
     #app.writing-fullscreen header{gap:1px;right:calc(2px + var(--safe-r))}
     #app.writing-fullscreen #fullscreenSelectBtn{left:calc(2px + var(--safe-l))}
+    #app.writing-fullscreen #fullscreenWidthBar{left:calc(2px + var(--safe-l))}
     #app.writing-fullscreen #viewBtn{width:44px;height:44px;line-height:1.25}
   }
 
@@ -314,6 +344,13 @@
       border-radius:14px;min-height:44px;width:44px;
       box-shadow:0 4px 20px rgba(0,0,0,.35);
     }
+    #app.writing-fullscreen #fullscreenWidthBar{
+      left:calc(12px + var(--safe-l));top:calc(70px + var(--safe-t));
+      width:46px;height:clamp(180px,34vh,240px);
+      max-height:calc(100% - 134px - var(--safe-t) - var(--safe-b));
+      border-radius:14px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+      box-shadow:0 4px 20px rgba(0,0,0,.35);
+    }
     #app.writing-fullscreen #selectionModes{
       left:calc(62px + var(--safe-l));top:calc(10px + var(--safe-t));
       box-shadow:0 4px 20px rgba(0,0,0,.35);
@@ -341,7 +378,7 @@
   }
 
   /* iPad 全局文本选区与系统长按菜单禁用，保障 Apple Pencil 纯粹手写 */
-  .is-ipad body, .is-ipad #stage, .is-ipad #board, .is-ipad #palmRest, .is-ipad #palmRestArea, .is-ipad .palm-rest-divider{
+  .is-ipad body, .is-ipad #stage, .is-ipad #board, .is-ipad #palmRest, .is-ipad #palmRestArea, .is-ipad .palm-rest-divider, .is-ipad #fullscreenWidthBar{
     -webkit-touch-callout:none;
     -webkit-user-select:none;
     user-select:none;
@@ -468,6 +505,17 @@
     <button type="button" data-color="#9333ea" style="--pen-color:#9333ea" aria-label="紫色画笔" title="紫色画笔" aria-pressed="false"></button>
   </div>
 
+  <div id="fullscreenWidthBar" role="group" aria-label="画笔粗细调节">
+    <div id="fullscreenWidthPreview" aria-hidden="true"><span id="fullscreenWidthDot"></span></div>
+    <span id="fullscreenWidthReadout" aria-hidden="true">1.5</span>
+    <div id="fullscreenWidthSlider" role="slider" tabindex="0" aria-label="笔画粗细" aria-orientation="vertical" aria-valuemin="0.5" aria-valuemax="6" aria-valuenow="1.5" aria-valuetext="笔粗 1.5">
+      <div class="fs-width-track">
+        <div id="fullscreenWidthFill"></div>
+        <div id="fullscreenWidthThumb"></div>
+      </div>
+    </div>
+  </div>
+
   <nav id="pageNav" aria-label="手机白板翻页" hidden>
     <button id="prevPageBtn" type="button" aria-label="上一页" title="上一页">‹</button>
     <span id="pageNumber" role="status" aria-live="polite">1 / 1</span>
@@ -478,7 +526,8 @@
   <footer>
     <div class="tools">
       <span style="font-size:12px;color:var(--dim)">笔粗</span>
-      <input id="width" type="range" min="1" max="10" step="1" value="3" aria-label="笔画粗细">
+      <input id="width" type="range" min="0.5" max="6" step="0.1" value="1.5" aria-label="笔画粗细">
+      <span id="widthValue" aria-hidden="true">1.5</span>
       <button id="selectBtn" class="ghost" type="button" aria-pressed="false">框选</button>
       <button id="eraserBtn" class="ghost">擦笔画</button>
       <button id="undoBtn" class="ghost">撤销</button>
@@ -774,7 +823,21 @@
   var mode = "phone";
   function locked() { return mode === "pc"; }
 
-  var penWidth = 3;
+  var DEFAULT_PEN_WIDTH = 1.5;
+  var MIN_PEN_WIDTH = 0.5;
+  var MAX_PEN_WIDTH = 6;
+  var PEN_WIDTH_STEP = 0.1;
+  var penWidth = DEFAULT_PEN_WIDTH;
+  function normalizePenWidth(val) {
+    var n = parseFloat(val);
+    if (!Number.isFinite(n)) return DEFAULT_PEN_WIDTH;
+    n = Math.max(MIN_PEN_WIDTH, Math.min(MAX_PEN_WIDTH, n));
+    return Math.round(n * 10) / 10;
+  }
+  try {
+    var savedWidth = localStorage.getItem("airtex_pen_width");
+    if (savedWidth !== null && savedWidth !== "") penWidth = normalizePenWidth(savedWidth);
+  } catch (e) {}
   var eraser = false;
   var selecting = false, selection = null, selectionDrag = null;
   var selectionMode = "lasso";
@@ -859,7 +922,7 @@
       docH: doc.h,
       k: stroke.k || "pen",
       c: stroke.c || "#111111",
-      w: stroke.w || 3,
+      w: stroke.w || DEFAULT_PEN_WIDTH,
       sentCount: 0
     };
     liveStrokeFlush(true);
@@ -940,6 +1003,7 @@
     colorButtons.forEach(function (button) {
       button.setAttribute("aria-pressed", String(button.dataset.color === penColor));
     });
+    if ($("fullscreenWidthDot")) $("fullscreenWidthDot").style.backgroundColor = penColor;
   }
   updateColorButtons();
   colorButtons.forEach(function (button) {
@@ -967,8 +1031,39 @@
     return (px - qx) * (px - qx) + (py - qy) * (py - qy);
   }
 
+  function strokeBBox(s) {
+    var p = s && s.p;
+    if (!p || !p.length) return null;
+    var len = p.length;
+    var w = s.w || DEFAULT_PEN_WIDTH;
+    var p0 = p[0], pLast = p[len - 1];
+    var cached = s._bbox;
+    if (cached && cached.len === len && cached.w === w
+        && cached.x0 === p0[0] && cached.y0 === p0[1]
+        && cached.x1 === pLast[0] && cached.y1 === pLast[1]) {
+      return cached;
+    }
+    var r = Math.max(0.5, w * 0.5);
+    var left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (var i = 0; i < len; i++) {
+      var x = p[i][0], y = p[i][1];
+      if (x - r < left) left = x - r;
+      if (y - r < top) top = y - r;
+      if (x + r > right) right = x + r;
+      if (y + r > bottom) bottom = y + r;
+    }
+    var box = { left: left, top: top, right: right, bottom: bottom, len: len, w: w, x0: p0[0], y0: p0[1], x1: pLast[0], y1: pLast[1] };
+    s._bbox = box;
+    return box;
+  }
+
   function strokeHit(s, x, y, tol) {
     var p = s.p, i;
+    if (!p || !p.length) return false;
+    var bb = strokeBBox(s);
+    if (bb && (x + tol < bb.left || x - tol > bb.right || y + tol < bb.top || y - tol > bb.bottom)) {
+      return false;
+    }
     var t2 = tol * tol;
     if (p.length === 1) {
       var dx = x - p[0][0], dy = y - p[0][1];
@@ -1065,23 +1160,40 @@
   }
 
   // ---------- 绘制 ----------
+  // 统一中点二次贝塞尔路径：保证 C1 连续平滑、零过冲，高倍缩放下依然丝滑无小折线。
+  function traceSmoothStroke(p) {
+    var len = p.length;
+    ctx.beginPath();
+    var x0 = offX + p[0][0] * scale, y0 = offY + p[0][1] * scale;
+    ctx.moveTo(x0, y0);
+    if (len === 2) {
+      ctx.lineTo(offX + p[1][0] * scale, offY + p[1][1] * scale);
+    } else if (len > 2) {
+      var x1 = offX + p[1][0] * scale, y1 = offY + p[1][1] * scale;
+      ctx.lineTo((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+      for (var i = 1; i < len - 1; i++) {
+        var cx = offX + p[i][0] * scale, cy = offY + p[i][1] * scale;
+        var nx = offX + p[i + 1][0] * scale, ny = offY + p[i + 1][1] * scale;
+        ctx.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
+      }
+      ctx.lineTo(offX + p[len - 1][0] * scale, offY + p[len - 1][1] * scale);
+    }
+    ctx.stroke();
+  }
+
   function strokePath(s, alpha, glow) {
     var p = s.p;
-    if (p.length === 0) return;
-    ctx.save();
-    if (typeof alpha === "number" && alpha < 1) ctx.globalAlpha = alpha;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    var lw = Math.max(1, s.w * scale);
-    if (glow && s.k !== "eraser") {
+    if (!p || p.length === 0) return;
+    var hasAlpha = typeof alpha === "number" && alpha < 1;
+    if (hasAlpha) {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+    }
+    var lw = Math.max(0.75, (s.w || DEFAULT_PEN_WIDTH) * scale);
+    if (glow && s.k !== "eraser" && p.length > 1) {
       ctx.strokeStyle = "rgba(79,70,229,0.28)";
       ctx.lineWidth = lw + 4 * dpr;
-      ctx.beginPath();
-      ctx.moveTo(offX + p[0][0] * scale, offY + p[0][1] * scale);
-      for (var gi = 1; gi < p.length; gi++) {
-        ctx.lineTo(offX + p[gi][0] * scale, offY + p[gi][1] * scale);
-      }
-      ctx.stroke();
+      traceSmoothStroke(p);
     }
     ctx.lineWidth = lw;
     ctx.strokeStyle = ctx.fillStyle = s.k === "eraser" ? "#ffffff" : (s.c || "#111111");
@@ -1091,14 +1203,9 @@
       ctx.arc(offX + p[0][0] * scale, offY + p[0][1] * scale, r, 0, Math.PI * 2);
       ctx.fill();
     } else {
-      ctx.beginPath();
-      ctx.moveTo(offX + p[0][0] * scale, offY + p[0][1] * scale);
-      for (var i = 1; i < p.length; i++) {
-        ctx.lineTo(offX + p[i][0] * scale, offY + p[i][1] * scale);
-      }
-      ctx.stroke();
+      traceSmoothStroke(p);
     }
-    ctx.restore();
+    if (hasAlpha) ctx.restore();
   }
 
   function redraw() {
@@ -1125,15 +1232,28 @@
     if (regionDrag && doc.strokes.length <= 600) {
       previewHit = computeRegionMatches(regionDrag);
     }
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    var invScale = 1 / Math.max(scale, 0.0001);
+    var padDoc = (6 * dpr) * invScale;
+    var visLeft = -offX * invScale - padDoc;
+    var visTop = -offY * invScale - padDoc;
+    var visRight = (canvas.width - offX) * invScale + padDoc;
+    var visBottom = (canvas.height - offY) * invScale + padDoc;
     for (var i = 0; i < doc.strokes.length; i++) {
+      var st = doc.strokes[i];
+      var bb = strokeBBox(st);
+      if (!bb || bb.right < visLeft || bb.left > visRight || bb.bottom < visTop || bb.top > visBottom) continue;
       if (previewHit) {
         var matched = !!previewHit[i];
-        strokePath(doc.strokes[i], matched ? 1 : 0.28, matched);
+        strokePath(st, matched ? 1 : 0.28, matched);
       } else {
-        strokePath(doc.strokes[i]);
+        strokePath(st);
       }
     }
     if (drawing) strokePath(drawing);
+    ctx.restore();
     drawSelection();
     drawRegionRecog();
     $("hint").className = (doc.strokes.length || locked() || isSidecar()) ? "hide" : "";
@@ -1173,6 +1293,14 @@
     $("lassoSelectBtn").disabled = lock || busy;
     $("rectSelectBtn").disabled = lock || busy;
     $("width").disabled = lock;
+    if ($("fullscreenWidthBar")) {
+      $("fullscreenWidthBar").classList.toggle("disabled", lock);
+      $("fullscreenWidthBar").setAttribute("aria-disabled", String(lock));
+    }
+    if ($("fullscreenWidthSlider")) {
+      $("fullscreenWidthSlider").setAttribute("aria-disabled", String(lock));
+      $("fullscreenWidthSlider").tabIndex = lock ? -1 : 0;
+    }
     colorButtons.forEach(function (button) { button.disabled = lock; });
     updateRecognizeButtonLabels();
     updatePages();
@@ -1217,14 +1345,27 @@
   function recordUndo(entry) { undo.push(entry); redo = []; }
   function boundsOf(strokes, pad) {
     var b = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
-    strokes.forEach(function (s) {
-      if (s.k === "eraser") return;
-      var r = (s.w || 3) / 2 + (pad || 0);
-      s.p.forEach(function (p) {
-        b.left = Math.min(b.left, p[0] - r); b.top = Math.min(b.top, p[1] - r);
-        b.right = Math.max(b.right, p[0] + r); b.bottom = Math.max(b.bottom, p[1] + r);
-      });
-    });
+    var extra = pad || 0;
+    for (var i = 0; i < strokes.length; i++) {
+      var s = strokes[i];
+      if (!s || s.k === "eraser" || !s.p || !s.p.length) continue;
+      if (s.w === 0) {
+        for (var j = 0; j < s.p.length; j++) {
+          var pt = s.p[j];
+          if (pt[0] - extra < b.left) b.left = pt[0] - extra;
+          if (pt[1] - extra < b.top) b.top = pt[1] - extra;
+          if (pt[0] + extra > b.right) b.right = pt[0] + extra;
+          if (pt[1] + extra > b.bottom) b.bottom = pt[1] + extra;
+        }
+        continue;
+      }
+      var bb = strokeBBox(s);
+      if (!bb) continue;
+      if (bb.left - extra < b.left) b.left = bb.left - extra;
+      if (bb.top - extra < b.top) b.top = bb.top - extra;
+      if (bb.right + extra > b.right) b.right = bb.right + extra;
+      if (bb.bottom + extra > b.bottom) b.bottom = bb.bottom + extra;
+    }
     return isFinite(b.left) ? b : null;
   }
   function inside(p, b) { return p[0] >= b.left && p[0] <= b.right && p[1] >= b.top && p[1] <= b.bottom; }
@@ -1340,6 +1481,7 @@
       selectionDrag.dx = dx; selectionDrag.dy = dy;
       selection.indices.forEach(function (index, n) {
         doc.strokes[index].p = selectionDrag.original[n].map(function (p) { return [p[0] + dx, p[1] + dy]; });
+        doc.strokes[index]._bbox = null;
       });
       selection.bounds = boundsOf(selection.indices.map(function (i) { return doc.strokes[i]; }), 8 * dpr / scale);
       if (selectionDrag.originalPath) selection.path = selectionDrag.originalPath.map(function (p) { return [p[0] + dx, p[1] + dy]; });
@@ -1365,6 +1507,7 @@
     selectionDrag = null; redraw();
   }
   function updateSelectionButtons() {
+    $("app").classList.toggle("is-selecting", selecting || regionRecogMode);
     $("selectBtn").className = selecting ? "ghost on" : "ghost";
     $("selectBtn").setAttribute("aria-pressed", String(selecting));
     $("fullscreenSelectBtn").classList.toggle("on", selecting);
@@ -1504,6 +1647,7 @@
 
   function updateRegionRecogUI() {
     var active = regionRecogMode && isSidecar() && !locked();
+    $("app").classList.toggle("is-selecting", selecting || active);
     if ($("regionRecogBar")) $("regionRecogBar").hidden = !active;
     if ($("stage")) $("stage").classList.toggle("region-recog-active", active);
     if ($("regionLassoBtn")) {
@@ -1811,7 +1955,7 @@
     liveStrokeCancel();
     drawing = null; lastPt = null;
     if (selectionDrag && selectionDrag.kind === "move") {
-      selection.indices.forEach(function (i, n) { doc.strokes[i].p = selectionDrag.original[n]; });
+      selection.indices.forEach(function (i, n) { doc.strokes[i].p = selectionDrag.original[n]; doc.strokes[i]._bbox = null; });
       if (selectionDrag.originalPath) selection.path = selectionDrag.originalPath;
       selection.bounds = boundsOf(selection.indices.map(function (i) { return doc.strokes[i]; }), 8 * dpr / scale);
     }
@@ -1998,7 +2142,9 @@
     if (!drawing) return;
     var xy = toDoc(t.clientX, t.clientY);
     var dx = xy[0] - lastPt[0], dy = xy[1] - lastPt[1];
-    if (dx * dx + dy * dy < 1.2) { e.preventDefault(); return; }
+    // 按屏幕 CSS 像素自适应采样间距：常规视图保持 1.1 世界单位上限，高倍放大下缩至约 1.5 CSS px，避免小折线同时控制点数。
+    var minDoc = Math.min(1.1, 1.5 / Math.max(view.scale, 0.01));
+    if (dx * dx + dy * dy < minDoc * minDoc) { e.preventDefault(); return; }
     drawing.p.push(xy);
     lastPt = xy;
     liveStrokeScheduleFlush();
@@ -2006,12 +2152,22 @@
     if (n >= 2) {
       ctx.save();
       ctx.lineCap = "round"; ctx.lineJoin = "round";
-      ctx.lineWidth = Math.max(1, drawing.w * scale);
+      ctx.lineWidth = Math.max(0.75, drawing.w * scale);
       ctx.strokeStyle = drawing.c || "#111111";
       ctx.beginPath();
-      ctx.moveTo(offX + drawing.p[n - 2][0] * scale,
-                 offY + drawing.p[n - 2][1] * scale);
-      ctx.lineTo(offX + xy[0] * scale, offY + xy[1] * scale);
+      if (n === 2) {
+        var p0 = drawing.p[0];
+        ctx.moveTo(offX + p0[0] * scale, offY + p0[1] * scale);
+        ctx.lineTo(offX + (p0[0] + xy[0]) * 0.5 * scale, offY + (p0[1] + xy[1]) * 0.5 * scale);
+      } else {
+        var pPrev = drawing.p[n - 3];
+        var pCtrl = drawing.p[n - 2];
+        ctx.moveTo(offX + (pPrev[0] + pCtrl[0]) * 0.5 * scale, offY + (pPrev[1] + pCtrl[1]) * 0.5 * scale);
+        ctx.quadraticCurveTo(
+          offX + pCtrl[0] * scale, offY + pCtrl[1] * scale,
+          offX + (pCtrl[0] + xy[0]) * 0.5 * scale, offY + (pCtrl[1] + xy[1]) * 0.5 * scale
+        );
+      }
       ctx.stroke();
       ctx.restore();
     }
@@ -2488,6 +2644,20 @@
     }, isSidecar() ? 80 : 180);
   }
 
+  function roundedStrokePoints(s, points) {
+    if (points === s.p && s._rpSrc === s.p && s._rpLen === points.length) return s._rp;
+    var out = new Array(points.length);
+    for (var i = 0; i < points.length; i++) {
+      out[i] = [Math.round(points[i][0] * 100) / 100, Math.round(points[i][1] * 100) / 100];
+    }
+    if (points === s.p) {
+      s._rpSrc = s.p;
+      s._rpLen = points.length;
+      s._rp = out;
+    }
+    return out;
+  }
+
   function compactDoc() {
     // 同步与识别使用相同的坐标精度，避免长草稿携带冗长浮点尾数。
     // 尚未收笔的擦除/移动只是预览，旧同步请求不能提前上传临时改动。
@@ -2498,9 +2668,7 @@
     }
     return { w: doc.w, h: doc.h, infinite: true, strokes: strokes.map(function (s, index) {
       var points = selectionDrag && selectionDrag.kind === "move" && selectionDrag.originalByIndex[index] || s.p;
-      return { k: s.k, c: s.c || "#111111", w: s.w, p: points.map(function (p) {
-        return [Math.round(p[0] * 100) / 100, Math.round(p[1] * 100) / 100];
-      }) };
+      return { k: s.k, c: s.c || "#111111", w: s.w, p: roundedStrokePoints(s, points) };
     }) };
   }
 
@@ -2789,6 +2957,7 @@
     } else if (entry.kind === "move") {
       entry.indices.forEach(function (index) {
         doc.strokes[index].p = doc.strokes[index].p.map(function (p) { return [p[0] - entry.dx, p[1] - entry.dy]; });
+        doc.strokes[index]._bbox = null;
       });
     }
     liveStrokeClearPage();
@@ -2881,7 +3050,153 @@
     }
   });
 
-  $("width").oninput = function () { penWidth = parseInt(this.value, 10) || 3; };
+  function formatPenWidth(w) {
+    return (Math.round(w * 10) / 10).toFixed(1);
+  }
+  function updateWidthControls() {
+    var str = String(penWidth);
+    var label = formatPenWidth(penWidth);
+    if ($("width") && $("width").value !== str) $("width").value = str;
+    if ($("widthValue")) $("widthValue").textContent = label;
+    if ($("fullscreenWidthReadout")) $("fullscreenWidthReadout").textContent = label;
+    var ratio = (penWidth - MIN_PEN_WIDTH) / (MAX_PEN_WIDTH - MIN_PEN_WIDTH);
+    ratio = Math.max(0, Math.min(1, ratio));
+    var pct = (ratio * 100).toFixed(2) + "%";
+    if ($("fullscreenWidthFill")) $("fullscreenWidthFill").style.height = pct;
+    if ($("fullscreenWidthThumb")) $("fullscreenWidthThumb").style.bottom = pct;
+    if ($("fullscreenWidthDot")) {
+      var dotPx = Math.round((3 + ratio * 15) * 10) / 10;
+      $("fullscreenWidthDot").style.width = dotPx + "px";
+      $("fullscreenWidthDot").style.height = dotPx + "px";
+      $("fullscreenWidthDot").style.backgroundColor = penColor;
+    }
+    if ($("fullscreenWidthSlider")) {
+      $("fullscreenWidthSlider").setAttribute("aria-valuenow", label);
+      $("fullscreenWidthSlider").setAttribute("aria-valuetext", "笔粗 " + label);
+    }
+  }
+  function setPenWidth(val, persist) {
+    penWidth = normalizePenWidth(val);
+    updateWidthControls();
+    if (persist) {
+      try { localStorage.setItem("airtex_pen_width", String(penWidth)); } catch (e) {}
+    }
+  }
+  $("width").oninput = function () { setPenWidth(this.value, true); };
+  updateWidthControls();
+
+  (function initFullscreenWidthBar() {
+    var bar = $("fullscreenWidthBar");
+    var slider = $("fullscreenWidthSlider");
+    var track = slider && slider.querySelector(".fs-width-track");
+    if (!bar || !slider || !track) return;
+
+    var dragging = false;
+    var dragPointerId = null;
+
+    function applyFromClientY(clientY) {
+      var rect = track.getBoundingClientRect();
+      if (!rect || rect.height <= 0) return;
+      var ratio = 1 - (clientY - rect.top) / rect.height;
+      ratio = Math.max(0, Math.min(1, ratio));
+      var val = MIN_PEN_WIDTH + ratio * (MAX_PEN_WIDTH - MIN_PEN_WIDTH);
+      setPenWidth(val, false);
+    }
+
+    function beginDrag(clientY, pointerId) {
+      if (locked()) return;
+      if (inputDown) onUp({ type: "touchcancel", cancelable: false });
+      dragging = true;
+      dragPointerId = pointerId !== undefined ? pointerId : null;
+      bar.classList.add("dragging");
+      if (pointerId !== undefined && slider.setPointerCapture) {
+        try { slider.setPointerCapture(pointerId); } catch (_) {}
+      }
+      applyFromClientY(clientY);
+    }
+
+    function finishDrag(pointerId) {
+      if (!dragging) return;
+      if (pointerId !== undefined && dragPointerId !== null && pointerId !== dragPointerId) return;
+      dragging = false;
+      var pid = dragPointerId;
+      dragPointerId = null;
+      bar.classList.remove("dragging");
+      if (pid !== null && slider.releasePointerCapture) {
+        try { slider.releasePointerCapture(pid); } catch (_) {}
+      }
+      try { localStorage.setItem("airtex_pen_width", String(penWidth)); } catch (_) {}
+    }
+
+    ["touchstart", "touchmove", "touchend", "mousedown", "pointerdown"].forEach(function (evt) {
+      bar.addEventListener(evt, function (e) { e.stopPropagation(); }, { passive: false });
+    });
+
+    if (window.PointerEvent) {
+      slider.addEventListener("pointerdown", function (e) {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        beginDrag(e.clientY, e.pointerId);
+      });
+      slider.addEventListener("pointermove", function (e) {
+        if (!dragging || (dragPointerId !== null && e.pointerId !== dragPointerId)) return;
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        applyFromClientY(e.clientY);
+      });
+      var onDone = function (e) {
+        if (!dragging) return;
+        if (dragPointerId !== null && e.pointerId !== dragPointerId) return;
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        finishDrag(e.pointerId);
+      };
+      slider.addEventListener("pointerup", onDone);
+      slider.addEventListener("pointercancel", onDone);
+      slider.addEventListener("lostpointercapture", onDone);
+      window.addEventListener("pointerup", onDone);
+      window.addEventListener("pointercancel", onDone);
+    } else {
+      slider.addEventListener("touchstart", function (e) {
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        if (e.touches.length) beginDrag(e.touches[0].clientY);
+      }, { passive: false });
+      window.addEventListener("touchmove", function (e) {
+        if (!dragging) return;
+        if (e.cancelable) e.preventDefault();
+        if (e.touches.length) applyFromClientY(e.touches[0].clientY);
+      }, { passive: false });
+      window.addEventListener("touchend", function () { finishDrag(); });
+      window.addEventListener("touchcancel", function () { finishDrag(); });
+      slider.addEventListener("mousedown", function (e) {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        beginDrag(e.clientY);
+      });
+      window.addEventListener("mousemove", function (e) {
+        if (dragging) applyFromClientY(e.clientY);
+      });
+      window.addEventListener("mouseup", function () { finishDrag(); });
+    }
+
+    slider.addEventListener("keydown", function (e) {
+      if (locked()) return;
+      var delta = 0;
+      if (e.key === "ArrowUp" || e.key === "ArrowRight") delta = PEN_WIDTH_STEP;
+      else if (e.key === "ArrowDown" || e.key === "ArrowLeft") delta = -PEN_WIDTH_STEP;
+      else if (e.key === "PageUp") delta = 0.5;
+      else if (e.key === "PageDown") delta = -0.5;
+      else if (e.key === "Home") { e.preventDefault(); setPenWidth(MIN_PEN_WIDTH, true); return; }
+      else if (e.key === "End") { e.preventDefault(); setPenWidth(MAX_PEN_WIDTH, true); return; }
+      if (delta !== 0) {
+        e.preventDefault();
+        setPenWidth(penWidth + delta, true);
+      }
+    });
+  })();
 
   $("connectBtn").onclick = function () {
     var v = ($("serverInput").value || "").trim();
@@ -2906,6 +3221,7 @@
     get latex() { return lastLatex; },
     get dirty() { return dirty || syncQueue.length > 0; },
     get eraser() { return eraser; },
+    get penWidth() { return penWidth; },
     get selecting() { return selecting; },
     get selectionMode() { return selectionMode; },
     get selection() { return selection ? selection.indices.length : 0; },

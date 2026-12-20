@@ -738,7 +738,7 @@
         const idx = options?.index ?? -1;
         const isHighlighted = highlightSet ? highlightSet.has(idx) : false;
         const baseWidth = Number(st.w) || 3;
-        const lw = sx === 1 ? baseWidth : Math.max(0.75, baseWidth * sx);
+        const lw = sx === 1 ? baseWidth : Math.max(0.35, baseWidth * sx);
         const color = isEraser
             ? (eraserMode === 'destination-out' ? '#000000' : (options?.eraserColor || '#ffffff'))
             : (st.c || options?.defaultColor || '#172033');
@@ -754,9 +754,20 @@
 
         const trace = () => {
             ctx.beginPath();
-            ctx.moveTo(pts[0][0] * sx, pts[0][1] * sy);
-            for (let i = 1; i < pts.length; i++) {
-                ctx.lineTo(pts[i][0] * sx, pts[i][1] * sy);
+            const x0 = pts[0][0] * sx, y0 = pts[0][1] * sy;
+            ctx.moveTo(x0, y0);
+            if (pts.length === 2) {
+                ctx.lineTo(pts[1][0] * sx, pts[1][1] * sy);
+            } else if (pts.length > 2) {
+                const x1 = pts[1][0] * sx, y1 = pts[1][1] * sy;
+                ctx.lineTo((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+                for (let i = 1; i < pts.length - 1; i++) {
+                    const cx = pts[i][0] * sx, cy = pts[i][1] * sy;
+                    const nx = pts[i + 1][0] * sx, ny = pts[i + 1][1] * sy;
+                    ctx.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
+                }
+                const last = pts[pts.length - 1];
+                ctx.lineTo(last[0] * sx, last[1] * sy);
             }
             ctx.stroke();
         };
