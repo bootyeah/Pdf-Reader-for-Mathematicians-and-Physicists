@@ -941,6 +941,8 @@
                                            .replace(/&lt;/g, '<')
                                            .replace(/&gt;/g, '>')
                                            .replace(/&amp;/g, '&')
+                                           .replace(/&quot;/g, '"')
+                                           .replace(/&#0?39;/g, "'")
                                            .replace(/&nbsp;/g, ' ');
                     const cachedAnno = tikzMatches.length === 1 ? anno : null;
                     const cachedEntry = TIKZ_CACHE.get(tikzCacheKey(buildStandaloneTex(cleanTikz, { extractBody: false })));

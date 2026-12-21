@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.parse
 from app.services import (
     cloud_sync,
@@ -542,8 +543,8 @@ def handle_chat(handler):
         handler._json_response(502, {'ok': False, 'error': result['error']})
 
 
-_GRID_BOX_RE = re.compile(r'^\s*\[\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\]\s*[:：\-]?\s*(.*)$')
-_GRID_IDX_RE = re.compile(r'^\s*(?:\[\s*#?(\d+)\s*\]|#(\d+))\s*[:：\-]?\s*(.*)$')
+_GRID_BOX_RE = re.compile(r'^\s*(?:[-*•]\s*)?(?:\*\*)?\[\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\](?:\*\*)?\s*[:：\-]?\s*(.*)$')
+_GRID_IDX_RE = re.compile(r'^\s*(?:[-*•]\s*)?(?:\*\*)?(?:\\?\[\s*#?(\d+)\s*\\?\]|【\s*#?(\d+)\s*】|#(\d+))(?:\*\*)?\s*[:：\-]?\s*(.*)$')
 _GRID_PLAIN_IDX_RE = re.compile(r'^\s*(\d+)\s*[:：.、)）]\s*(.+)$')
 
 
@@ -569,8 +570,8 @@ def _parse_page_grid_output(raw_text):
             continue
         im = _GRID_IDX_RE.match(line)
         if im:
-            idx = str(int(im.group(1) or im.group(2)))
-            lines_map[idx] = im.group(3).strip()
+            idx = str(int(im.group(1) or im.group(2) or im.group(3)))
+            lines_map[idx] = im.group(4).strip()
             current_idx = idx
         elif current_idx is not None and current_idx in lines_map:
             lines_map[current_idx] = (lines_map[current_idx] + ' ' + line).strip()
@@ -621,7 +622,7 @@ def handle_page_grid(handler):
         user_prompt = (
             f"{base_prompt}\n\n"
             f"当前页面尺寸为 {page_w:.1f}×{page_h:.1f}，图片中已标出 {line_count} 个待识别文字行框"
-            f"（编号 [1] 至 [{line_count}]）。请严格按 [1] 到 [{line_count}] 逐行输出各框内的文字内容。"
+            f"（编号 [1] 至 [{line_count}]）。请直接快速、严格按 [1] 到 [{line_count}] 逐行输出各框内的文字内容。"
         )
     else:
         user_prompt = (
@@ -638,14 +639,21 @@ def handle_page_grid(handler):
         ],
     }]
     handler._active_chat_config = cfg
+    started = time.monotonic()
     print("[自动分格] 模型 %s · 待识别 %d 行 (%.0f×%.0f)" % (cfg['model'], line_count, page_w, page_h))
-    result = handler._chat_once(messages, cfg['model'], None, cfg['temperature'], cfg['max_tokens'])
+    chat_fn = getattr(handler, '_chat_once_streamed', None) or handler._chat_once
+    result = chat_fn(messages, cfg['model'], None, cfg['temperature'], cfg['max_tokens'])
     if not result.get('ok'):
-        print("[自动分格] 失败: %s" % result.get('error'))
+        print("[自动分格] 失败 (%.1fs): %s" % (time.monotonic() - started, result.get('error')))
         handler._json_response(502, {'ok': False, 'error': result.get('error') or '自动分格识别失败'})
         return
 
     lines_map, boxes_list = _parse_page_grid_output(result.get('content', ''))
+    if line_count > 0 and not lines_map and not boxes_list:
+        print("[自动分格] 解析为空 (%.1fs)" % (time.monotonic() - started))
+        handler._json_response(502, {'ok': False, 'error': '模型未返回有效的编号行文本，请重试'})
+        return
+    print("[自动分格] 完成 %d/%d 行 (%.1fs)" % (len(lines_map) or len(boxes_list), line_count, time.monotonic() - started))
     handler._json_response(200, {
         'ok': True,
         'model': result.get('model') or cfg['model'],

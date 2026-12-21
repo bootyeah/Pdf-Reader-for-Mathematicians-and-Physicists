@@ -33,14 +33,19 @@ DEFAULT_CONFIG = {
     # 留空 = 关闭自动降级。
     "fallback_model": "glm-4v-flash",
     "prompt": (
-        "你是一个精准的数学公式与文本 LaTeX 识别专家。请准确识别图片中的内容并转换为可直接用 KaTeX 渲染的文本或 LaTeX 代码。\n"
+        "你是一个精准的数学公式、交换图与文本 LaTeX/TikZ 识别专家。请准确识别图片中的内容，并转换为可直接用 KaTeX 或本地 TikZ 渲染的代码。\n"
         "要求：\n"
-        "1. 如果是简单的、单行的公式，请使用 $ 包围（例如 $E=mc^2$）。\n"
-        "2. 如果是大型公式、矩阵、多行公式、积分、求和等复杂结构，请使用 $$ 包围"
-        "（例如 $$\\int_0^1 x^2\\,dx$$；多行对齐用 $$\\begin{aligned} ... \\end{aligned}$$）。\n"
-        "3. 若图片中同时包含普通文字和公式，普通文字保持正文，仅将数学部分用 $ 或 $$ 包围，不要把中文或整句放进数学环境。\n"
-        "4. 严禁使用 \\[ \\] 、\\( \\) 或 equation 等环境包裹，不要输出 Markdown 代码块围栏，不要解释或添加任何多余文字。\n"
-        "5. 如果图片中没有数学公式，只输出：未检测到公式"
+        "1. 简单的单行公式使用 $...$ 包围（例如 $E=mc^2$）。\n"
+        "2. 独立公式、大型算式、矩阵、积分、求和、分段函数等使用 $$...$$ 包围（例如 $$\\int_0^1 x^2\\,dx$$）。\n"
+        "3. 多行公式、推导链、方程组或上下对齐的映射定义，必须合并在同一个 $$\\begin{aligned} ... \\end{aligned}$$ 环境中，用 & 指定纵向对齐点、用 \\\\ 换行，严禁拆成多个连续的 $$...$$（例如映射定义写作：\n"
+        "$$\\begin{aligned}\n"
+        "f : X &\\to Y \\\\\n"
+        "x &\\mapsto y\n"
+        "\\end{aligned}$$）。\n"
+        "4. 若图片包含交换图（节点与箭头组成的交换图表，含斜向/弯曲/双箭头或标签），直接输出标准的 \\begin{tikzcd} ... \\end{tikzcd} 代码（使用 \\arrow[r, \"f\"]、\\arrow[d, \"g\"'] 等标准 tikz-cd 语法，支持数学符号与中文标签）；若是其他几何/函数/框图等二维图形，直接输出 \\begin{tikzpicture} ... \\end{tikzpicture} 代码。TikZ 环境直接裸写，绝不要用 $ / $$ 包裹，绝不要写 \\documentclass、\\usepackage、\\begin{document} 等导言区。\n"
+        "5. 若图片中同时包含普通文字和公式，普通文字保持正文，仅将数学部分用 $ 或 $$ 包围，不要把中文或整句放进数学环境。\n"
+        "6. 严禁使用 \\[ \\]、\\( \\) 或 equation 环境包裹，不要输出 Markdown 代码块围栏，不要解释或添加任何多余文字。\n"
+        "7. 如果图片中没有可识别的公式或图形，只输出：未检测到公式"
     ),
     "proxy": "",
     "temperature": None,
@@ -277,27 +282,95 @@ def _is_overload(exc):
 _FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*[ \t]*\r?\n?([\s\S]*?)\r?\n?```$")
 _EQUATION_ENV_RE = re.compile(r"\\begin\{equation\*?\}([\s\S]*?)\\end\{equation\*?\}")
 _MATH_SPAN_RE = re.compile(r"\$\$[\s\S]+?\$\$|(?<!\\)\$(?!\s)(?:\\.|[^$\\\n])+?(?<!\\)\$")
+_TIKZ_ENV_PATTERN = r"tikzpicture|tikzcd|circuitikz|forest|smartdiagram"
+_TIKZ_BLOCK_RE = re.compile(rf"\\begin\{{({_TIKZ_ENV_PATTERN})\}}[\s\S]*?\\end\{{\1\}}")
+_FENCED_TIKZ_RE = re.compile(
+    rf"```(?:tikz|latex|tex)?[ \t]*\r?\n?([\s\S]*?\\begin\{{({_TIKZ_ENV_PATTERN})\}}[\s\S]*?\\end\{{\2\}}[\s\S]*?)\r?\n?```"
+)
+_WRAPPED_TIKZ_RE = re.compile(
+    rf"(?:\$\$|\$|\\\[|\\\()[ \t]*\r?\n?(\\begin\{{({_TIKZ_ENV_PATTERN})\}}[\s\S]*?\\end\{{\2\}})\r?\n?[ \t]*(?:\$\$|\$|\\\]|\\\))"
+)
+_DOC_WRAP_RE = re.compile(r"\\documentclass[\s\S]*?\\begin\{document\}\s*([\s\S]*?)\s*\\end\{document\}")
+_ALIGN_ENV_RE = re.compile(r"\\begin\{(align\*?|aligned|gather\*?|gathered|cases)\}([\s\S]*?)\\end\{\1\}")
+_ALIGN_INSIDE_MATH_RE = re.compile(r"\\begin\{(align\*?|gather\*?)\}([\s\S]*?)\\end\{\1\}")
+
+
+def has_tikz_block(text):
+    """判断文本中是否包含可由本地 LaTeX 引擎渲染的 TikZ 图形环境。"""
+    return bool(_TIKZ_BLOCK_RE.search(text or ""))
+
+
+def _unwrap_tikz_wrappers(text):
+    """移除模型偶尔附在 TikZ 图形外的代码块围栏、导言区或 $$/\\[\\] 数学定界符。"""
+    out = text
+    out = _FENCED_TIKZ_RE.sub(lambda m: m.group(1).strip(), out)
+    if _TIKZ_BLOCK_RE.search(out):
+        out = _DOC_WRAP_RE.sub(
+            lambda m: m.group(1).strip() if _TIKZ_BLOCK_RE.search(m.group(1)) else m.group(0),
+            out,
+        )
+        out = _WRAPPED_TIKZ_RE.sub(lambda m: m.group(1), out)
+    return out
+
+
+def _protect_tikz_blocks(text):
+    """将 TikZ 环境替换为占位符，避免后续数学定界符与正文清洗破坏其中的 \\\\ 和 $。"""
+    blocks = []
+
+    def _replace(match):
+        token = f"\x00TIKZBLOCK{len(blocks)}\x00"
+        blocks.append(match.group(0))
+        return token
+
+    return _TIKZ_BLOCK_RE.sub(_replace, text), blocks
+
+
+def _restore_tikz_blocks(text, blocks):
+    for i, block in enumerate(blocks):
+        text = text.replace(f"\x00TIKZBLOCK{i}\x00", block)
+    return text
 
 
 def clean_code(text):
-    """去掉模型偶尔附带的 ```latex 代码块围栏等多余内容。"""
+    """去掉模型偶尔附带的 ```latex / ```tikz 代码块围栏等多余内容。"""
     text = (text or "").strip()
     if not text:
         return ""
     m = _FENCE_RE.match(text)
     if m:
-        return m.group(1).strip()
-    if text.startswith("```"):
+        text = m.group(1).strip()
+    elif text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z0-9_-]*[ \t]*\r?\n?", "", text)
-        text = re.sub(r"\r?\n?```[ \t]*$", "", text)
-        return text.strip()
-    return text
+        text = re.sub(r"\r?\n?```[ \t]*$", "", text).strip()
+    return _unwrap_tikz_wrappers(text).strip()
+
+
+def _normalize_align_env(name, body):
+    target = "aligned" if name.startswith("align") else ("gathered" if name.startswith("gather") else name)
+    return f"\\begin{{{target}}}{body}\\end{{{target}}}"
 
 
 def _convert_brackets(text):
     out = _EQUATION_ENV_RE.sub(lambda m: "$$" + m.group(1).strip() + "$$", text)
     out = re.sub(r"\\\[(.*?)\\\]", lambda m: "$$" + m.group(1).strip() + "$$", out, flags=re.S)
-    return re.sub(r"\\\((.*?)\\\)", lambda m: "$" + m.group(1).strip() + "$", out, flags=re.S)
+    out = re.sub(r"\\\((.*?)\\\)", lambda m: "$" + m.group(1).strip() + "$", out, flags=re.S)
+    # 逐段处理：数学定界符内的 align/gather 规范为无编号的 aligned/gathered；
+    # 定界符外裸写的 align/aligned/gather/cases 自动补上 $$...$$，避免 KaTeX 漏渲染或被正文清洗删掉 \\。
+    parts = []
+    last = 0
+    for m in _MATH_SPAN_RE.finditer(out):
+        if m.start() > last:
+            plain = out[last:m.start()]
+            plain = _ALIGN_ENV_RE.sub(lambda am: "$$" + _normalize_align_env(am.group(1), am.group(2)) + "$$", plain)
+            parts.append(plain)
+        math_seg = _ALIGN_INSIDE_MATH_RE.sub(lambda am: _normalize_align_env(am.group(1), am.group(2)), m.group(0))
+        parts.append(math_seg)
+        last = m.end()
+    if last < len(out):
+        plain = out[last:]
+        plain = _ALIGN_ENV_RE.sub(lambda am: "$$" + _normalize_align_env(am.group(1), am.group(2)) + "$$", plain)
+        parts.append(plain)
+    return "".join(parts)
 
 
 def _clean_plain_segment(segment):
@@ -340,11 +413,12 @@ def _has_balanced_math(text):
 
 
 def normalize_paragraph(text):
-    """保留段落正文，规范 \\[...\\]/\\(...\\) 定界符，并清理正文里的裸 LaTeX 换行/间距命令。"""
-    raw = (text or "").strip()
+    """保留段落正文与 TikZ 图形块，规范 \\[...\\]/\\(...\\)/align 定界符，并清理正文里的裸 LaTeX 换行/间距命令。"""
+    raw = _unwrap_tikz_wrappers((text or "").strip())
     if not raw:
         return raw
-    converted = _convert_brackets(raw)
+    masked, tikz_blocks = _protect_tikz_blocks(raw)
+    converted = _convert_brackets(masked)
     parts = []
     last = 0
     for m in _MATH_SPAN_RE.finditer(converted):
@@ -354,7 +428,7 @@ def normalize_paragraph(text):
         last = m.end()
     if last < len(converted):
         parts.append(_clean_plain_segment(converted[last:]))
-    joined = "".join(parts)
+    joined = _restore_tikz_blocks("".join(parts), tikz_blocks)
     joined = re.sub(r"\n{3,}", "\n\n", joined)
     return joined.strip()
 
@@ -366,14 +440,17 @@ def is_empty_paragraph(raw):
 
 
 def normalize_delimiters(code):
-    """确保公式被 $...$ 或 $$...$$ 包裹：
-    - 先将 \\[...\\]、\\(...\\)、equation 环境规范为 $$...$$ / $...$
-    - 已包含完整配对的 $...$ / $$...$$（含图文混排或多段公式）时原样保留，绝不错误二次包裹
-    - 裸 LaTeX 源码统一包成 $$...$$
+    """确保公式被 $...$ 或 $$...$$ 包裹，同时完整保留裸写的 TikZ 图形环境：
+    - 先去掉 TikZ 外的误包围栏与数学定界符，并保护 TikZ 图形块不被二次包裹
+    - 将 \\[...\\]、\\(...\\)、equation、裸 align 环境规范为 $$...$$ / $...$
+    - 已包含完整配对的 $...$ / $$...$$ 或 TikZ 图形块时按段落规则规范并保留
+    - 纯裸 LaTeX 公式源码统一包成 $$...$$
     """
-    code = (code or "").strip()
+    code = _unwrap_tikz_wrappers((code or "").strip())
     if not code:
         return code
+    if has_tikz_block(code):
+        return normalize_paragraph(code)
     converted = _convert_brackets(code)
     if converted.startswith("$$") and converted.endswith("$$") and len(converted) >= 4 and _has_balanced_math(converted):
         return converted

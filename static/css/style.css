@@ -166,6 +166,7 @@ body.eye-protection-mode {
         body.eye-protection-mode #search-bar,
         body.eye-protection-mode #outline-panel,
         body.eye-protection-mode #outline-trigger-btn,
+        body.eye-protection-mode #dict-trigger-btn,
         body.eye-protection-mode #time-panel,
         body.eye-protection-mode #time-trigger-btn,
         body.eye-protection-mode #page-hud,
@@ -624,6 +625,152 @@ body.eye-protection-mode {
         .note-modal-resize-nw { top: 0; left: 0; }
         .dict-resize-se { bottom: 0; right: 0; }
         .dict-panel-body { flex: 1 1 auto; min-height: 0; }
+
+        /* 顶栏左侧单词查询下拉按钮（与右侧 #time-trigger-btn 对称） */
+        #dict-trigger-btn {
+            right: 50%;
+            margin-right: 34px;
+        }
+        #dict-trigger-btn.is-open svg {
+            color: #3b82f6;
+        }
+
+        /* 翻译历史页导航（仅存在多页时展示） */
+        .dict-header-left {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+        }
+        .dict-nav-group {
+            display: inline-flex;
+            align-items: center;
+            gap: 2px;
+            padding-right: 6px;
+            border-right: 1px solid #e2e8f0;
+            flex-shrink: 0;
+        }
+        .dict-nav-group[hidden] {
+            display: none !important;
+        }
+        .dict-nav-btn {
+            width: 22px;
+            height: 22px;
+            border-radius: 5px;
+            border: none;
+            background: transparent;
+            color: #475569;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 13px;
+            cursor: pointer;
+            transition: background-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+        }
+        .dict-nav-btn:hover:not(:disabled) {
+            background: #eff6ff;
+            color: #2563eb;
+        }
+        .dict-nav-btn:disabled {
+            opacity: 0.34;
+            cursor: default;
+        }
+        .dict-page-indicator {
+            font-size: 11px;
+            font-weight: 600;
+            color: #94a3b8;
+            font-variant-numeric: tabular-nums;
+            padding: 0 2px;
+            user-select: none;
+        }
+
+        /* 独立查词输入条（由顶栏下拉按钮进入时展示） */
+        .dict-search-bar {
+            padding: 8px 12px;
+            border-bottom: 1px solid #f1f5f9;
+            background: rgba(248, 250, 252, 0.72);
+            flex-shrink: 0;
+        }
+        .dict-search-bar[hidden] {
+            display: none !important;
+        }
+        .dict-search-input-wrap {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            background: #ffffff;
+            border: 1px solid #dbe2ea;
+            border-radius: 8px;
+            padding: 2px 4px 2px 10px;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+        .dict-search-input-wrap:focus-within {
+            border-color: #60a5fa;
+            box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.2);
+        }
+        .dict-search-input {
+            flex: 1 1 auto;
+            min-width: 0;
+            border: none;
+            outline: none;
+            background: transparent;
+            font-size: 13px;
+            line-height: 1.5;
+            color: #1e293b;
+            padding: 4px 0;
+        }
+        .dict-search-input::placeholder {
+            color: #94a3b8;
+        }
+        .dict-search-submit {
+            width: 26px;
+            height: 26px;
+            border-radius: 6px;
+            border: none;
+            background: transparent;
+            color: #64748b;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: background-color 0.14s ease, color 0.14s ease;
+        }
+        .dict-search-submit:hover {
+            background: #eff6ff;
+            color: #2563eb;
+        }
+        .dict-empty-hint {
+            padding: 16px 6px;
+            text-align: center;
+            color: #94a3b8;
+            font-size: 12.5px;
+            line-height: 1.6;
+            user-select: none;
+        }
+
+        /* 翻译结果内可点击英文单词（静默融入正文，悬停轻提示） */
+        .dict-clickable-word {
+            border-radius: 3px;
+            padding: 0 1px;
+            margin: 0 -1px;
+            cursor: pointer;
+            transition: background-color 0.12s ease, color 0.12s ease;
+        }
+        .dict-clickable-word:hover {
+            background: rgba(59, 130, 246, 0.11);
+            color: #2563eb;
+            text-decoration: underline;
+            text-decoration-color: rgba(37, 99, 235, 0.42);
+            text-underline-offset: 2px;
+        }
+        .dict-spoiler.is-hidden .dict-clickable-word,
+        .dict-spoiler.is-hidden .dict-clickable-word:hover {
+            background: transparent;
+            color: transparent;
+            text-decoration: none;
+        }
         @keyframes dictFadeIn {
             from { opacity: 0; transform: translateY(6px) scale(0.98); }
             to { opacity: 1; transform: none; }
@@ -730,6 +877,31 @@ body.eye-protection-mode {
         body.eye-protection-mode .dict-tag {
             color: #6D28D9;
             background: #EFE9FA;
+        }
+        body.eye-protection-mode .dict-nav-group {
+            border-right-color: var(--reader-border-subtle);
+        }
+        body.eye-protection-mode .dict-nav-btn {
+            color: #57534E;
+        }
+        body.eye-protection-mode .dict-nav-btn:hover:not(:disabled) {
+            background: var(--reader-bg-surface-hover);
+            color: #2563eb;
+        }
+        body.eye-protection-mode .dict-search-bar {
+            background: rgba(240, 235, 225, 0.42);
+            border-bottom-color: var(--reader-border-soft);
+        }
+        body.eye-protection-mode .dict-search-input-wrap {
+            background: #FDFCF9;
+            border-color: var(--reader-border-subtle);
+        }
+        body.eye-protection-mode .dict-search-input {
+            color: #292524;
+        }
+        body.eye-protection-mode .dict-clickable-word:hover {
+            background: rgba(59, 130, 246, 0.13);
+            color: #1d4ed8;
         }
 
         /* =========================================================================
@@ -2306,6 +2478,10 @@ body.show-sidecars .pdf-virtual-pages .annotation-layer { width: calc(var(--anno
 #formula-result { flex-shrink: 0; border-top: 1px solid #e2e8f0; margin-top: 7px; padding-top: 6px; }
 .formula-result-main { display: flex; align-items: center; gap: 6px; }
 #formula-preview { flex: 1; min-width: 0; min-height: 34px; max-height: 80px; overflow: auto; padding: 4px 8px; color: #1e293b; background: white; border: 1px solid #e2e8f0; border-radius: 5px; font-size: 14px; display: flex; align-items: center; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.02); }
+#formula-preview:has(.ignored-by-katex) { max-height: 168px; display: block; padding: 6px 8px; }
+#formula-preview .ignored-by-katex img,
+.wb-preview-box .ignored-by-katex img,
+#sidecar-hw-preview .ignored-by-katex img { max-width: 100% !important; height: auto !important; max-height: 220px; }
 #formula-result .formula-primary { margin-left: 0; }
 #formula-input-panel #formula-code-toggle { background: #ffffff; color: #475569; border: 1px solid #e2e8f0; }
 #formula-input-panel #formula-code-toggle:hover { background: #f1f5f9; color: #1e293b; }

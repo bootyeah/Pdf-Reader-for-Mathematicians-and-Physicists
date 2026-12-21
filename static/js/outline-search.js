@@ -177,6 +177,7 @@
                 if (state.isTimePanelOpen && typeof toggleTimePanel === 'function') {
                     toggleTimePanel(false);
                 }
+                window.ReaderDictionary?.closeStandalone?.();
                 // 丝滑展开：解除隐身，恢复原生尺寸与位置，允许点击
                 panel.classList.remove('opacity-0', 'invisible', 'scale-y-95', '-translate-y-2', '-translate-y-3', 'pointer-events-none');
                 panel.classList.add('opacity-100', 'visible', 'scale-y-100', 'translate-y-0', 'pointer-events-auto');
@@ -220,6 +221,7 @@
 
             if (state.isTimePanelOpen) {
                 if (state.isOutlineOpen) toggleOutline(false);
+                window.ReaderDictionary?.closeStandalone?.();
                 updateCurrentTimeDisplay();
                 if (currentTimeIntervalId === null) {
                     currentTimeIntervalId = setInterval(updateCurrentTimeDisplay, 1000);

@@ -264,6 +264,7 @@
             mindmapPanel: document.getElementById('mindmap-panel'),
             sidecarBtn: document.getElementById('sidecar-btn'),
             outlineTriggerBtn: document.getElementById('outline-trigger-btn'),
+            dictTriggerBtn: document.getElementById('dict-trigger-btn'),
             outlinePanel: document.getElementById('outline-panel'),
             outlineContent: document.getElementById('outline-content'),
             closeOutlineBtn: document.getElementById('close-outline-btn'),

@@ -21,13 +21,26 @@
     let bubble = null;
     let panel = null;
     let panelBody = null;
-    let panelTitle = null;
+    let panelTitleText = null;
+    let navGroup = null;
+    let backBtn = null;
+    let forwardBtn = null;
+    let pageInfoEl = null;
+    let searchBar = null;
+    let searchInput = null;
+    let triggerBtn = null;
 
     // 当前选中的上下文（鼠标松开时捕获，防止点击气泡导致浏览器清空选区）
     let current = null; // { raw, text, rect }
 
+    let standaloneMode = false; // 是否通过顶栏下拉按钮进入独立单词查询模式
     let panelDragged = false; // 记录面板是否被用户拖动过
+    let pointerDownInPanel = false; // 避免在输入框选字拖出边界松手时误关面板
     let translationRequest = null;
+
+    // 翻译历史页栈：支持点击结果中的英文单词进入新页，以及前进/后退
+    let history = []; // [{ query, mode, status, kind, content, error }]
+    let historyIndex = -1;
 
     // ---------- DOM 构建 ----------
     function ensureDom() {
@@ -57,41 +70,134 @@
         panel.style.display = 'none';
         panel.innerHTML =
             '<div class="dict-resize-nw" title="拖动调整大小"></div>' +
-            '<div class="dict-panel-header px-3 py-2 border-b border-gray-100 bg-gray-50/80 flex justify-between items-center shrink-0" style="cursor: move;">' +
-                '<span class="dict-panel-title text-xs font-bold text-gray-500 uppercase flex items-center gap-1.5" id="dict-panel-title"><i class="ph ph-translate text-blue-500 text-sm"></i> 翻译</span>' +
-                '<button type="button" class="text-gray-400 hover:text-red-500 hover:bg-red-50 rounded p-1 transition-colors cursor-pointer flex items-center justify-center" id="dict-panel-close" title="关闭">' +
+            '<div class="dict-panel-header px-3 py-2 border-b border-gray-100 bg-gray-50/80 flex justify-between items-center gap-2 shrink-0" style="cursor: move;">' +
+                '<div class="dict-header-left">' +
+                    '<div class="dict-nav-group" id="dict-nav-group" hidden>' +
+                        '<button type="button" class="dict-nav-btn" id="dict-panel-back" title="返回上一页 (Alt+←)" aria-label="返回上一页" disabled>' +
+                            '<i class="ph ph-arrow-left" aria-hidden="true"></i>' +
+                        '</button>' +
+                        '<button type="button" class="dict-nav-btn" id="dict-panel-forward" title="前进下一页 (Alt+→)" aria-label="前进下一页" disabled>' +
+                            '<i class="ph ph-arrow-right" aria-hidden="true"></i>' +
+                        '</button>' +
+                        '<span class="dict-page-indicator" id="dict-panel-page-info">1/1</span>' +
+                    '</div>' +
+                    '<span class="dict-panel-title text-xs font-bold text-gray-500 uppercase flex items-center gap-1.5 truncate" id="dict-panel-title">' +
+                        '<i class="ph ph-translate text-blue-500 text-sm shrink-0" aria-hidden="true"></i>' +
+                        '<span id="dict-panel-title-text" class="truncate">翻译</span>' +
+                    '</span>' +
+                '</div>' +
+                '<button type="button" class="text-gray-400 hover:text-red-500 hover:bg-red-50 rounded p-1 transition-colors cursor-pointer flex items-center justify-center shrink-0" id="dict-panel-close" title="关闭">' +
                     '<i class="ph ph-x"></i>' +
                 '</button>' +
             '</div>' +
+            '<form class="dict-search-bar" id="dict-search-bar" hidden>' +
+                '<div class="dict-search-input-wrap">' +
+                    '<input type="text" id="dict-search-input" class="dict-search-input" placeholder="输入单词或短语，回车查询…" autocomplete="off" spellcheck="false" aria-label="输入要查询的单词或短语" />' +
+                    '<button type="submit" id="dict-search-submit" class="dict-search-submit" title="查询" aria-label="查询">' +
+                        '<i class="ph ph-magnifying-glass" aria-hidden="true"></i>' +
+                    '</button>' +
+                '</div>' +
+            '</form>' +
             '<div class="dict-panel-body p-3 overflow-y-auto text-sm text-gray-700 custom-scrollbar flex-1 min-h-0" id="dict-panel-body"></div>' +
             '<div class="dict-resize-se" title="拖动调整大小"></div>';
         document.body.appendChild(panel);
 
         panelBody = panel.querySelector('.dict-panel-body');
-        panelTitle = panel.querySelector('.dict-panel-title');
+        panelTitleText = panel.querySelector('#dict-panel-title-text');
+        navGroup = panel.querySelector('#dict-nav-group');
+        backBtn = panel.querySelector('#dict-panel-back');
+        forwardBtn = panel.querySelector('#dict-panel-forward');
+        pageInfoEl = panel.querySelector('#dict-panel-page-info');
+        searchBar = panel.querySelector('#dict-search-bar');
+        searchInput = panel.querySelector('#dict-search-input');
 
-        // 阻止气泡/面板上的 mousedown 清空选区 & 冒泡干扰主流程
+        // 阻止气泡/面板上的 mousedown 清空选区 & 冒泡干扰主流程（允许输入框正常获取焦点和选字）
         [bubble, panel].forEach(function (el) {
             el.addEventListener('mousedown', function (e) {
-                // 允许面板 header 触发拖拽，但不清除选区
-                if (!e.target.closest('.dict-panel-header')) {
+                if (el === panel) pointerDownInPanel = true;
+                if (!e.target.closest('.dict-panel-header, .dict-search-bar, input, textarea, button')) {
                     e.preventDefault();
                 }
                 e.stopPropagation();
             });
             el.addEventListener('mouseup', function (e) {
+                pointerDownInPanel = false;
                 e.stopPropagation();
             });
         });
 
-        // 选项点击
+        // 阻止面板内部按键事件冒泡到阅读器全局快捷键
+        panel.addEventListener('keydown', function (e) {
+            e.stopPropagation();
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                hideAll();
+                return;
+            }
+            if (e.altKey && e.key === 'ArrowLeft') {
+                e.preventDefault();
+                goHistory(-1);
+            } else if (e.altKey && e.key === 'ArrowRight') {
+                e.preventDefault();
+                goHistory(1);
+            }
+        });
+
+        // 选项点击（框选气泡进入正常词典/句子翻译，关闭独立输入条并重置历史栈）
         bubble.querySelectorAll('.dict-opt').forEach(function (btn) {
             btn.addEventListener('click', function (e) {
                 e.preventDefault();
                 e.stopPropagation();
                 if (!current) return;
-                startTranslate(current.raw, btn.dataset.mode);
+                standaloneMode = false;
+                searchBar.hidden = true;
+                syncTriggerState();
+                startTranslate(current.raw, btn.dataset.mode, { resetHistory: true });
             });
+        });
+
+        // 独立单词查询表单提交
+        searchBar.addEventListener('submit', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            const q = String(searchInput.value || '').trim();
+            if (!q) {
+                searchInput.focus();
+                return;
+            }
+            startTranslate(q, 'word', { resetHistory: false });
+        });
+
+        // 历史页后退 / 前进按钮
+        backBtn.addEventListener('click', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            goHistory(-1);
+        });
+        forwardBtn.addEventListener('click', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            goHistory(1);
+        });
+
+        // 结果正文代理点击：优先展开遮罩，其次点击任意英文单词进入新的一页翻译
+        panelBody.addEventListener('click', function (e) {
+            const spoiler = e.target.closest('.dict-spoiler');
+            if (spoiler && spoiler.classList.contains('is-hidden')) {
+                e.preventDefault();
+                e.stopPropagation();
+                spoiler.classList.remove('is-hidden', 'bg-gray-300', 'text-transparent', 'hover:bg-gray-400', 'select-none');
+                return;
+            }
+            const wordEl = e.target.closest('.dict-clickable-word');
+            if (!wordEl) return;
+            const sel = window.getSelection();
+            if (sel && !sel.isCollapsed && panelBody.contains(sel.anchorNode)) return;
+            const rawWord = String(wordEl.dataset.word || wordEl.textContent || '').trim();
+            if (!rawWord) return;
+            e.preventDefault();
+            e.stopPropagation();
+            startTranslate(rawWord, 'word', { resetHistory: false, keepPosition: true });
         });
 
         // 关闭按钮
@@ -135,7 +241,7 @@
         window.FloatingWindowLayers?.bindViewportFullscreenSync(panel, syncDraggedPanelViewport);
 
         header.addEventListener('pointerdown', function (e) {
-            if (e.button !== 0 || e.target.closest('#dict-panel-close')) return;
+            if (e.button !== 0 || e.target.closest('button, input')) return;
             e.preventDefault();
             isDragging = true;
             dragPointerId = e.pointerId;
@@ -234,6 +340,7 @@
     function cleanSelection(raw, mode) {
         let t = String(raw || '')
             .replace(/[\u00ad\u200b\u200c\u200d\ufeff]/g, '') // 软连字符 / 零宽字符
+            .replace(/\u2019/g, "'")                           // 统一弯撇号为直撇号
             .replace(/\s+/g, ' ')                              // 所有空白(含换行)折叠为单个空格
             .trim();
 
@@ -397,10 +504,14 @@
 
     // ---------- 事件处理 ----------
     function onDocumentMouseUp(e) {
-        // 点击气泡/面板时不做选区处理
-        if (e.target && e.target.closest && e.target.closest('#dict-bubble, #dict-panel')) return;
+        if (pointerDownInPanel) {
+            pointerDownInPanel = false;
+            return;
+        }
+        // 点击气泡/面板/顶栏单词查询触发按钮时不做选区处理
+        if (e.target && e.target.closest && e.target.closest('#dict-bubble, #dict-panel, #dict-trigger-btn')) return;
 
-        // 仅在默认「光标」模式下启用词典；标注工具(高亮/下划线/括号)选中文本另有用处
+        // 仅在默认「光标」模式下启用框选词典；标注工具(高亮/下划线/括号)选中文本另有用处
         if (state.currentTool !== 'cursor') {
             hideAll();
             return;
@@ -432,6 +543,11 @@
 
     function syncSelectionOnScroll() {
         scrollSyncFrame = 0;
+        const bubbleOn = bubble && bubble.style.display !== 'none';
+        const panelOn = panel && panel.style.display !== 'none';
+        if (standaloneMode && panelOn && !bubbleOn) {
+            return;
+        }
         // 当用户滚动或缩放屏幕时，尝试重新获取选区位置以使浮窗“附着”在文本上
         const sel = window.getSelection();
         if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
@@ -439,14 +555,12 @@
             if (!current) return;
             current.rect = sel.getRangeAt(0).getBoundingClientRect();
             if (bubble && bubble.style.display !== 'none') showBubble(current.rect);
-            if (panel && panel.style.display !== 'none' && !panelDragged) showPanel();
+            if (panel && panel.style.display !== 'none' && !panelDragged && !standaloneMode) showPanel();
             return;
         }
 
         // 选区没了：若气泡/面板还开着，多半是缩放把文本层重建了 —— 等它重建好把选区还原，
         // 而不是直接 hideAll（那样气泡会在缩放时凭空消失）
-        const bubbleOn = bubble && bubble.style.display !== 'none';
-        const panelOn = panel && panel.style.display !== 'none';
         if (current && (bubbleOn || panelOn)) {
             scheduleSelectionRestore();
             return;
@@ -463,7 +577,12 @@
     function onScrollOrResize(e) {
         // 面板内部滚动不应触发关闭
         if (e && e.target && e.target.closest && e.target.closest('#dict-panel, #dict-bubble')) return;
-        if (e && e.type === 'resize') syncDraggedPanelViewport();
+        if (e && e.type === 'resize') {
+            syncDraggedPanelViewport();
+            if (standaloneMode && !panelDragged && panel && panel.style.display !== 'none') {
+                showPanel();
+            }
+        }
         const bubbleOn = !!(bubble && bubble.style.display !== 'none');
         const panelOn = !!(panel && panel.style.display !== 'none');
         if (!current && !bubbleOn && !panelOn) return;
@@ -526,12 +645,30 @@
 
         const vw = window.innerWidth;
         const vh = window.innerHeight;
+        const headerEl = panel.querySelector('.dict-panel-header');
+        const headerH = (headerEl && headerEl.offsetHeight) || 40;
+        const searchH = (searchBar && !searchBar.hidden) ? (searchBar.offsetHeight || 46) : 0;
+
+        if (standaloneMode || !current) {
+            const pw = Math.min(380, vw - 16);
+            panel.style.width = pw + 'px';
+            panel.style.height = '';
+            const toolbarBottom = typeof window.getReaderHeaderHeight === 'function'
+                ? window.getReaderHeaderHeight()
+                : (document.getElementById('main-toolbar')?.getBoundingClientRect().bottom || 72);
+            const left = Math.max(8, Math.round((vw - pw) / 2));
+            const top = Math.max(8, Math.round(toolbarBottom + 24));
+            const maxBody = Math.max(110, Math.min(Math.round(vh * 0.56), vh - top - headerH - searchH - 20));
+            panelBody.style.maxHeight = maxBody + 'px';
+            panel.style.left = left + 'px';
+            panel.style.top = top + 'px';
+            panel.style.visibility = 'visible';
+            return;
+        }
+
         const pw = Math.min(360, vw - 16);
         panel.style.width = pw + 'px';
         panel.style.height = '';
-
-        const headerEl = panel.querySelector('.dict-panel-header');
-        const headerH = (headerEl && headerEl.offsetHeight) || 42;
         const gap = 8;
 
         // 水平方向：左对齐选区，并保证不越界
@@ -539,12 +676,12 @@
 
         // 垂直方向：默认放在选区正下方；根据下方剩余空间动态限制面板高度，避免越界
         let top = current.rect.bottom + gap;
-        const maxBodyBelow = Math.max(64, vh - top - headerH - 16);
+        const maxBodyBelow = Math.max(64, vh - top - headerH - searchH - 16);
         let bodyMax = Math.min(maxBodyBelow, Math.round(vh * 0.5));
 
         // 若下方连最小高度都放不下，翻到选区上方
         if (maxBodyBelow < 90) {
-            top = current.rect.top - headerH - 90 - gap;
+            top = current.rect.top - headerH - searchH - 90 - gap;
             const maxBodyAbove = Math.max(64, top - 16);
             bodyMax = Math.min(maxBodyAbove, Math.round(vh * 0.5));
             top = Math.max(8, top);
@@ -556,52 +693,196 @@
         panel.style.visibility = 'visible';
     }
 
+    // ---------- 历史页导航与独立查询入口 ----------
+    function syncTriggerState() {
+        if (!triggerBtn) triggerBtn = document.getElementById('dict-trigger-btn');
+        if (!triggerBtn) return;
+        const isOpen = standaloneMode && !!panel && panel.style.display !== 'none';
+        triggerBtn.classList.toggle('is-open', isOpen);
+        triggerBtn.setAttribute('aria-expanded', String(isOpen));
+    }
+
+    function updateNavUi() {
+        if (!navGroup) return;
+        const multi = history.length > 1;
+        navGroup.hidden = !multi;
+        backBtn.disabled = historyIndex <= 0;
+        forwardBtn.disabled = historyIndex < 0 || historyIndex >= history.length - 1;
+        if (multi) {
+            pageInfoEl.textContent = (historyIndex + 1) + '/' + history.length;
+        }
+    }
+
+    function resetHistory() {
+        history = [];
+        historyIndex = -1;
+        updateNavUi();
+    }
+
+    function renderHistoryEntry(entry) {
+        if (!entry) {
+            applyTitle(null);
+            panelBody.innerHTML = '<div class="dict-empty-hint">输入英文或中文单词 / 短语，按回车查询</div>';
+            return;
+        }
+        if (standaloneMode && searchInput) {
+            searchInput.value = entry.query || '';
+        }
+        if (entry.status === 'loading') {
+            applyTitle(entry.mode === 'sentence' ? 'sentence' : null);
+            renderLoading(entry.mode === 'sentence' ? '正在翻译…' : ('正在查询「' + entry.query + '」…'));
+        } else if (entry.status === 'error') {
+            applyTitle(entry.mode === 'sentence' ? 'sentence' : null);
+            renderError(entry.error || '查询失败，请重试');
+        } else if (entry.mode === 'word') {
+            renderEntry(entry.content, entry.kind);
+        } else {
+            renderSentenceResult(entry.content);
+        }
+    }
+
+    function goHistory(delta) {
+        const nextIdx = historyIndex + delta;
+        if (nextIdx < 0 || nextIdx >= history.length) return;
+        translationRequest?.abort();
+        translationRequest = null;
+        historyIndex = nextIdx;
+        updateNavUi();
+        const entry = history[historyIndex];
+        panelBody.scrollTop = 0;
+        if (entry.status === 'loading') {
+            fetchHistoryEntry(entry);
+        } else {
+            renderHistoryEntry(entry);
+        }
+    }
+
+    function openStandalone() {
+        ensureDom();
+        if (typeof state !== 'undefined') {
+            if (state.isOutlineOpen && typeof toggleOutline === 'function') toggleOutline(false);
+            if (state.isTimePanelOpen && typeof toggleTimePanel === 'function') toggleTimePanel(false);
+        }
+        translationRequest?.abort();
+        translationRequest = null;
+        stopSelectionRestore();
+        hideBubble();
+        current = null;
+        panelDragged = false;
+        standaloneMode = true;
+        searchBar.hidden = false;
+        resetHistory();
+        searchInput.value = '';
+        renderHistoryEntry(null);
+        showPanel();
+        window.FloatingWindowLayers?.bringToFront(panel);
+        syncTriggerState();
+        requestAnimationFrame(function () {
+            if (standaloneMode && panel && panel.style.display !== 'none' && searchInput) {
+                searchInput.focus({ preventScroll: true });
+            }
+        });
+    }
+
+    function closeStandalone() {
+        if (standaloneMode) hideAll();
+    }
+
+    function toggleStandalone(forceState) {
+        ensureDom();
+        const isOpen = standaloneMode && panel && panel.style.display !== 'none';
+        const wantOpen = typeof forceState === 'boolean' ? forceState : !isOpen;
+        if (wantOpen) openStandalone();
+        else if (isOpen) hideAll();
+    }
+
     // ---------- 发起翻译 ----------
     function applyTitle(kind) {
-        panelTitle.textContent = kind === 'phrase' ? '短语解析'
+        if (!panelTitleText) return;
+        panelTitleText.textContent = kind === 'phrase' ? '短语解析'
             : (kind === 'sentence' ? '句子翻译'
             : (kind === 'word' ? '单词翻译' : '词典查询'));
     }
 
-    async function startTranslate(rawText, mode) {
-        const cleaned = cleanSelection(rawText, mode);
-        if (!cleaned) return;
+    async function fetchHistoryEntry(entry) {
         translationRequest?.abort();
         const request = translationRequest = new AbortController();
         const loadToken = state.loadToken;
         const isCurrent = () => translationRequest === request && state.loadToken === loadToken;
         const timeout = setTimeout(() => request.abort(), 135000);
 
-        hideBubble();
-        showPanel();
-        window.FloatingWindowLayers?.bringToFront(panel);
-        // 是单词还是短语由模型判断（框选常夹带空白，代码猜不可靠）：
-        // 查询期间先用中性的「词典查询」，等结果回来再按 kind 换成单词/短语标题
-        applyTitle(mode === 'sentence' ? 'sentence' : null);
-        renderLoading(mode === 'sentence' ? '正在翻译…' : '正在查询…');
+        entry.status = 'loading';
+        entry.error = '';
+        if (history[historyIndex] === entry) {
+            renderHistoryEntry(entry);
+        }
 
         try {
             const resp = await fetch(API_URL, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text: cleaned, mode: mode }), signal: request.signal
+                body: JSON.stringify({ text: entry.query, mode: entry.mode }), signal: request.signal
             });
             const data = await resp.json();
             if (!isCurrent()) return;
             if (!resp.ok || !data.ok) {
                 throw new Error(data.error || ('请求失败 (' + resp.status + ')'));
             }
-            if (mode === 'word') {
-                renderEntry(data.content, data.kind);
-            } else {
-                renderSentenceResult(data.content);
+            entry.status = 'done';
+            entry.content = data.content;
+            entry.kind = data.kind || null;
+            if (history[historyIndex] === entry && panel && panel.style.display !== 'none') {
+                panelBody.scrollTop = 0;
+                renderHistoryEntry(entry);
             }
         } catch (err) {
-            if (isCurrent()) renderError(err.name === 'AbortError' ? '查询超时，请重试' : err.message || String(err));
+            if (isCurrent()) {
+                entry.status = 'error';
+                entry.error = err.name === 'AbortError' ? '查询超时，请重试' : (err.message || String(err));
+                if (history[historyIndex] === entry && panel && panel.style.display !== 'none') {
+                    renderHistoryEntry(entry);
+                }
+            }
         } finally {
             clearTimeout(timeout);
             if (translationRequest === request) translationRequest = null;
         }
+    }
+
+    async function startTranslate(rawText, mode, opts) {
+        ensureDom();
+        const options = opts || {};
+        const cleaned = cleanSelection(rawText, mode);
+        if (!cleaned) return;
+
+        if (options.resetHistory) {
+            history = [];
+            historyIndex = -1;
+        } else if (historyIndex < history.length - 1) {
+            history = history.slice(0, historyIndex + 1);
+        }
+
+        const entry = {
+            query: cleaned,
+            mode: mode === 'sentence' ? 'sentence' : 'word',
+            status: 'loading',
+            kind: null,
+            content: '',
+            error: ''
+        };
+        history.push(entry);
+        historyIndex = history.length - 1;
+
+        hideBubble();
+        const alreadyOpen = panel.style.display !== 'none';
+        if (!alreadyOpen || (!options.keepPosition && !panelDragged && !standaloneMode)) {
+            showPanel();
+        }
+        window.FloatingWindowLayers?.bringToFront(panel);
+        updateNavUi();
+        syncTriggerState();
+        panelBody.scrollTop = 0;
+        await fetchHistoryEntry(entry);
     }
 
     // ---------- 渲染 ----------
@@ -614,11 +895,30 @@
             .replace(/'/g, '&#39;');
     }
 
+    // 将文本中的每个英文单词包成可点击查询的 span，其余标点与中文原样转义
+    const ENGLISH_WORD_RE = /[A-Za-z]+(?:['’-][A-Za-z]+)*/g;
+    function linkifyEnglishWords(text) {
+        const str = String(text == null ? '' : text);
+        if (!str) return '';
+        let out = '';
+        let last = 0;
+        let m;
+        ENGLISH_WORD_RE.lastIndex = 0;
+        while ((m = ENGLISH_WORD_RE.exec(str)) !== null) {
+            if (m.index > last) out += escapeHtml(str.slice(last, m.index));
+            const raw = m[0];
+            const queryWord = raw.replace(/\u2019/g, "'");
+            out += '<span class="dict-clickable-word" data-word="' + escapeHtml(queryWord) + '">' + escapeHtml(raw) + '</span>';
+            last = m.index + raw.length;
+        }
+        if (last < str.length) out += escapeHtml(str.slice(last));
+        return out;
+    }
+
     function wrapSpoiler(text) {
         if (!text) return '';
-        const escaped = escapeHtml(text);
-        // 使用 Tailwind 工具类实现实心方块遮挡，点击后移除隐藏类
-        return '<span class="bg-gray-300 text-transparent cursor-pointer rounded select-none hover:bg-gray-400 transition-colors" onclick="this.classList.remove(\'bg-gray-300\', \'text-transparent\', \'hover:bg-gray-400\');">' + escaped + '</span>';
+        // 使用实心方块遮挡，首次点击先展开遮罩；展开后文本中的英文单词同样支持点击查词
+        return '<span class="dict-spoiler is-hidden bg-gray-300 text-transparent cursor-pointer rounded select-none hover:bg-gray-400 transition-colors">' + linkifyEnglishWords(text) + '</span>';
     }
 
     function renderLoading(label) {
@@ -635,8 +935,8 @@
 
     function renderSentenceResult(content) {
         const text = String(content || '').trim();
-        panelTitle.textContent = '句子翻译';
-        panelBody.innerHTML = '<div class="dict-sentence">' + escapeHtml(text) + '</div>';
+        applyTitle('sentence');
+        panelBody.innerHTML = '<div class="dict-sentence">' + linkifyEnglishWords(text) + '</div>';
     }
 
     // 例句列表：兼容 {"en","zh"} 对象与纯字符串两种写法
@@ -647,7 +947,7 @@
             const zh = typeof e === 'string' ? '' : ((e && e.zh) || '');
             if (!en && !zh) return '';
             return '<li class="dict-example">' +
-                (en ? '<div class="dict-ex-en">' + escapeHtml(en) + '</div>' : '') +
+                (en ? '<div class="dict-ex-en">' + linkifyEnglishWords(en) + '</div>' : '') +
                 (zh ? '<div class="dict-ex-zh mt-1">' + wrapSpoiler(zh) + '</div>' : '') +
             '</li>';
         }).join('');
@@ -655,16 +955,16 @@
 
     // 单词条目：音标 + 词性 + 中英释义 + 例句
     function renderWordEntry(parsed) {
-        panelTitle.textContent = '单词翻译';
+        applyTitle('word');
         const exHtml = renderExamples(parsed.examples);
 
         panelBody.innerHTML =
             '<div class="dict-word-head">' +
-                '<span class="dict-word">' + escapeHtml(parsed.word) + '</span>' +
+                '<span class="dict-word">' + linkifyEnglishWords(parsed.word) + '</span>' +
                 (parsed.phonetic ? '<span class="dict-phonetic">' + escapeHtml(parsed.phonetic) + '</span>' : '') +
                 (parsed.pos ? '<span class="dict-pos">' + escapeHtml(parsed.pos) + '</span>' : '') +
             '</div>' +
-            (parsed.definition_en ? '<div class="dict-def-en">' + escapeHtml(parsed.definition_en) + '</div>' : '') +
+            (parsed.definition_en ? '<div class="dict-def-en">' + linkifyEnglishWords(parsed.definition_en) + '</div>' : '') +
             (parsed.definition_zh ? '<div class="dict-def-zh mt-1">' + wrapSpoiler(parsed.definition_zh) + '</div>' : '') +
             (exHtml ? '<ul class="dict-examples">' + exHtml + '</ul>' : '');
     }
@@ -672,14 +972,14 @@
     // 短语条目：意思 + 用法 + 例句（用法可能是一段话，也可能是若干条要点）
     // 三段并列、不带中文小标题，与单词版式保持一致的克制风格；角标写 phrase 不写中文
     function renderPhraseEntry(parsed) {
-        panelTitle.textContent = '短语解析';
+        applyTitle('phrase');
 
         const usageItems = (Array.isArray(parsed.usage) ? parsed.usage : [parsed.usage])
             .filter(function (u) { return u && String(u).trim(); });
         const usageHtml = usageItems.length
             ? '<div class="dict-usage">' +
                   usageItems.map(function (u) {
-                      return '<div class="dict-usage-item">' + escapeHtml(u) + '</div>';
+                      return '<div class="dict-usage-item">' + linkifyEnglishWords(u) + '</div>';
                   }).join('') +
               '</div>'
             : '';
@@ -690,10 +990,10 @@
 
         panelBody.innerHTML =
             '<div class="dict-word-head">' +
-                '<span class="dict-word">' + escapeHtml(parsed.phrase || parsed.word || '') + '</span>' +
+                '<span class="dict-word">' + linkifyEnglishWords(parsed.phrase || parsed.word || '') + '</span>' +
                 '<span class="dict-tag">phrase</span>' +
             '</div>' +
-            (meaningEn ? '<div class="dict-def-en">' + escapeHtml(meaningEn) + '</div>' : '') +
+            (meaningEn ? '<div class="dict-def-en">' + linkifyEnglishWords(meaningEn) + '</div>' : '') +
             (meaningZh ? '<div class="dict-def-zh mt-1">' + wrapSpoiler(meaningZh) + '</div>' : '') +
             usageHtml +
             (exHtml ? '<ul class="dict-examples">' + exHtml + '</ul>' : '');
@@ -715,7 +1015,7 @@
             // 模型没吐出合法 JSON（例如被中转截断）：退化成整段文本展示，不让面板空着
             applyTitle(fallbackKind);
             panelBody.innerHTML = '<div class="dict-sentence">' +
-                escapeHtml(String(content || '').trim()) + '</div>';
+                linkifyEnglishWords(String(content || '').trim()) + '</div>';
             return;
         }
         if (detectEntryKind(parsed, fallbackKind) === 'phrase') {
@@ -742,10 +1042,22 @@
         translationRequest?.abort();
         translationRequest = null;
         if (panel) panel.style.display = 'none';
+        standaloneMode = false;
+        if (searchBar) searchBar.hidden = true;
+        resetHistory();
+        syncTriggerState();
     }
-    window.ReaderDictionary = { reset() {
-        hidePanel(); hideBubble(); stopSelectionRestore(); current = null;
-    } };
+    window.ReaderDictionary = {
+        reset() {
+            hidePanel(); hideBubble(); stopSelectionRestore(); current = null; panelDragged = false;
+        },
+        openStandalone,
+        closeStandalone,
+        toggleStandalone,
+        isStandaloneOpen() {
+            return standaloneMode && !!panel && panel.style.display !== 'none';
+        }
+    };
     function hideAll() {
         if (scrollSyncFrame) {
             cancelAnimationFrame(scrollSyncFrame);
@@ -762,6 +1074,14 @@
     // ---------- 初始化 ----------
     function init() {
         ensureDom();
+        triggerBtn = document.getElementById('dict-trigger-btn');
+        if (triggerBtn) {
+            triggerBtn.addEventListener('click', function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                toggleStandalone();
+            });
+        }
         document.addEventListener('mouseup', onDocumentMouseUp);
         window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
         window.addEventListener('resize', onScrollOrResize);
@@ -776,7 +1096,7 @@
                 if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
                     current.rect = sel.getRangeAt(0).getBoundingClientRect();
                     if (bubble && bubble.style.display !== 'none') showBubble(current.rect);
-                    if (panel && panel.style.display !== 'none' && !panelDragged) showPanel();
+                    if (panel && panel.style.display !== 'none' && !panelDragged && !standaloneMode) showPanel();
                 } else if ((bubble && bubble.style.display !== 'none') ||
                            (panel && panel.style.display !== 'none')) {
                     scheduleSelectionRestore();

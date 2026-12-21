@@ -73,13 +73,19 @@ DEFAULT_CONFIG = {
     "debug_keep_png": False,  # 每次识别把上传的图另存到 debug/ 便于排查
 }
 
-_PLACEHOLDER_PROMPT = """你是一个精准的数学公式与文本 LaTeX 识别专家。{source}请准确识别图片中的内容并转换为可直接用 KaTeX 渲染的文本或 LaTeX 代码。
+_PLACEHOLDER_PROMPT = """你是一个精准的数学公式、交换图与文本 LaTeX/TikZ 识别专家。{source}请准确识别图片中的内容，并转换为可直接用 KaTeX 或本地 TikZ 渲染的代码。
 要求：
-1. 如果是简单的、单行的公式，请使用 $ 包围（例如 $E=mc^2$）。
-2. 如果是大型公式、矩阵、多行公式、积分、求和等复杂结构，请使用 $$ 包围（例如 $$\\int_0^1 x^2\\,dx$$；多行对齐用 $$\\begin{{aligned}} ... \\end{{aligned}}$$）。
-3. 若图片中同时包含普通文字和公式，普通文字保持正文，仅将数学部分用 $ 或 $$ 包围，不要把中文或整句放进数学环境。
-4. 严禁使用 \\[ \\] 、\\( \\) 或 equation 等环境包裹，不要输出 Markdown 代码块围栏，不要解释或添加任何多余文字。
-5. 如果图片中没有数学公式，只输出：未检测到公式"""
+1. 简单的单行公式使用 $...$ 包围（例如 $E=mc^2$）。
+2. 独立公式、大型算式、矩阵、积分、求和、分段函数等使用 $$...$$ 包围（例如 $$\\int_0^1 x^2\\,dx$$）。
+3. 多行公式、推导链、方程组或上下对齐的映射定义，必须合并在同一个 $$\\begin{{aligned}} ... \\end{{aligned}}$$ 环境中，用 & 指定纵向对齐点、用 \\\\ 换行，严禁拆成多个连续的 $$...$$（例如映射定义写作：
+$$\\begin{{aligned}}
+f : X &\\to Y \\\\
+x &\\mapsto y
+\\end{{aligned}}$$）。
+4. 若图片包含交换图（节点与箭头组成的交换图表，含斜向/弯曲/双箭头或标签），直接输出标准的 \\begin{{tikzcd}} ... \\end{{tikzcd}} 代码（使用 \\arrow[r, "f"]、\\arrow[d, "g"'] 等标准 tikz-cd 语法，支持数学符号与中文标签）；若是其他几何/函数/框图等二维图形，直接输出 \\begin{{tikzpicture}} ... \\end{{tikzpicture}} 代码。TikZ 环境直接裸写，绝不要用 $ / $$ 包裹，绝不要写 \\documentclass、\\usepackage、\\begin{{document}} 等导言区。
+5. 若图片中同时包含普通文字和公式，普通文字保持正文，仅将数学部分用 $ 或 $$ 包围，不要把中文或整句放进数学环境。
+6. 严禁使用 \\[ \\]、\\( \\) 或 equation 环境包裹，不要输出 Markdown 代码块围栏，不要解释或添加任何多余文字。
+7. 如果图片中没有可识别的公式或图形，只输出：未检测到公式"""
 
 # 提示词里对「笔迹来自哪种书写方式」的交代：手机手指写和鼠标写的手感差别很大，
 # 说清楚能让模型对笔画形态有正确预期（尤其是鼠标笔画更细、更规整）。
@@ -538,6 +544,8 @@ def is_empty_result(code):
         return True
     if NOT_FOUND_TEXT in c:
         return True
+    if _tex.has_tikz_block(c):
+        return False
     inner = latex_inner(c)
     compact = re.sub(r"\s+", "", inner)
     if not compact:

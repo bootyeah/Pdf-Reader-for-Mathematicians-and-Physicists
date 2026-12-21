@@ -749,6 +749,106 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
                 'reasoning': message.get('reasoning_content') or message.get('reasoning') or message.get('thought') or '',
                 'usage': payload.get('usage') or {}}
 
+    def _chat_once_streamed(self, messages, model, enable_thinking, temperature, max_tokens):
+        """使用流式传输收集完整文本（规避网关首字节/空闲超时，并兼容返回非流式 JSON 的上游）。"""
+        cfg = getattr(self, '_active_chat_config', None) or _api_config('chat')
+        total_timeout = max(15.0, float(cfg.get('timeout') or 120))
+        deadline = time.monotonic() + total_timeout
+        try:
+            resp = self._call_deepseek_stream(messages, model, True, enable_thinking, temperature, max_tokens)
+        except urllib.error.HTTPError as e:
+            detail = self._safe_read(e)
+            return {'ok': False, 'error': _friendly_api_error(e.code, detail)}
+        except urllib.error.URLError as e:
+            return {'ok': False, 'error': '无法连接模型 API（Gemini 需可用的系统代理）：%s' % e.reason}
+        except Exception as e:
+            return {'ok': False, 'error': '请求异常：%s' % e}
+
+        with resp:
+            ctype = (resp.headers.get('Content-Type') or '').lower()
+            if 'text/event-stream' not in ctype:
+                try:
+                    raw = resp.read().decode('utf-8', errors='replace')
+                    payload = json.loads(raw)
+                    content = api_settings.protocol.completion_text(payload)
+                    message = payload['choices'][0]['message']
+                    return {
+                        'ok': True,
+                        'content': content,
+                        'model': getattr(self, '_response_model', model),
+                        'reasoning': message.get('reasoning_content') or message.get('reasoning') or message.get('thought') or '',
+                        'usage': payload.get('usage') or {},
+                    }
+                except ValueError as exc:
+                    return {'ok': False, 'error': str(exc)}
+                except Exception as exc:
+                    return {'ok': False, 'error': '请求异常：%s' % exc}
+
+            chunks = []
+            reasoning_parts = []
+            usage = {}
+            terminal = False
+            try:
+                raw_sock = getattr(getattr(resp, 'fp', None), 'raw', None)
+                sock = getattr(raw_sock, '_sock', None)
+                idle_timeout = min(total_timeout, 45.0)
+                if sock and hasattr(sock, 'settimeout'):
+                    try:
+                        sock.settimeout(idle_timeout)
+                    except OSError:
+                        pass
+                for raw_line in resp:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError('页面分格识别超时（超过 %d 秒）' % int(total_timeout))
+                    line = raw_line.decode('utf-8', errors='replace').strip()
+                    if not line or not line.startswith('data:'):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == '[DONE]':
+                        terminal = True
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if chunk.get('error'):
+                        return {'ok': False, 'error': api_settings.redact(str(chunk['error'])[:400], cfg)}
+                    if chunk.get('usage'):
+                        usage = chunk['usage']
+                    choices = chunk.get('choices') or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get('delta') or {}
+                    text_part = api_settings.protocol.text_content(delta.get('content'))
+                    if text_part:
+                        chunks.append(text_part)
+                    r_part = delta.get('reasoning_content') or delta.get('reasoning') or delta.get('thought')
+                    if isinstance(r_part, str) and r_part:
+                        reasoning_parts.append(r_part)
+                    reason = choices[0].get('finish_reason')
+                    err_msg = api_settings.protocol.finish_error(reason, delta.get('refusal'), delta.get('tool_calls'))
+                    if err_msg:
+                        return {'ok': False, 'error': err_msg}
+                    if reason == 'stop':
+                        terminal = True
+            except TimeoutError as exc:
+                return {'ok': False, 'error': str(exc) or '识别请求超时'}
+            except Exception as exc:
+                return {'ok': False, 'error': '流式读取中断：%s' % exc}
+
+            content = ''.join(chunks)
+            if not content.strip():
+                return {'ok': False, 'error': '模型未返回正文，可能只有思考内容；请降低思考档位或检查输出上限后重试。'}
+            if not terminal:
+                return {'ok': False, 'error': '连接提前结束，识别未完成，请重试。'}
+            return {
+                'ok': True,
+                'content': content,
+                'model': getattr(self, '_response_model', model),
+                'reasoning': ''.join(reasoning_parts),
+                'usage': usage,
+            }
+
     def _safe_read(self, http_error):
         try:
             return api_settings.redact(http_error.read().decode('utf-8', errors='replace'),

@@ -11,9 +11,16 @@
 
     const API_URL = '/api/page-grid';
     const WORK_MAX_PX = 1400;
-    const GUIDE_MAX_PX = 1800;
+    const GUIDE_MAX_PX = 1560;
     const GUTTER_PX = 52;
+    const JPEG_QUALITY = 0.82;
+    const BAND_SPLIT_THRESHOLD = 20;
+    const BAND_TARGET_LINES = 16;
+    const BAND_CONCURRENCY = 2;
+    const MAX_ATTEMPTS = 2;
+    const RETRY_DELAY_MS = 500;
     const runningPages = new Set();
+    const runningAttempts = new Map();
 
     let measureCanvas = null;
     let measureCtx = null;
@@ -495,15 +502,114 @@
     }
 
     // =========================================================================
-    // 二、生成带左侧编号导引栏的 AI 识图位图（零遮挡原文墨迹）
+    // 二、长页水平分片 + 生成紧致裁剪且带左侧编号导引栏的 AI 识图位图（零遮挡原文墨迹）
     // =========================================================================
+    function splitLineBoxesIntoBands(lineBoxes) {
+        const n = Array.isArray(lineBoxes) ? lineBoxes.length : 0;
+        if (n === 0) return [{ indices: [], boxes: [] }];
+        if (n <= BAND_SPLIT_THRESHOLD) {
+            return [{ indices: lineBoxes.map((_, i) => i), boxes: lineBoxes }];
+        }
+
+        // 先将纵向上有重叠的多栏/同行碎片聚为同一行带，避免把同一行拆到不同分片
+        const rowGroups = [];
+        for (let i = 0; i < n; i++) {
+            const box = lineBoxes[i];
+            const y0 = box.y;
+            const y1 = box.y + box.h;
+            const last = rowGroups[rowGroups.length - 1];
+            if (last && y0 < last.maxY - Math.min(box.h, last.maxH) * 0.15) {
+                last.indices.push(i);
+                last.boxes.push(box);
+                last.minY = Math.min(last.minY, y0);
+                last.maxY = Math.max(last.maxY, y1);
+                last.maxH = Math.max(last.maxH, box.h);
+            } else {
+                rowGroups.push({ indices: [i], boxes: [box], minY: y0, maxY: y1, maxH: box.h });
+            }
+        }
+
+        const numBands = Math.min(4, Math.max(2, Math.ceil(n / BAND_TARGET_LINES)));
+        if (rowGroups.length < 2) {
+            return [{ indices: lineBoxes.map((_, i) => i), boxes: lineBoxes }];
+        }
+        const targetPerBand = Math.ceil(n / numBands);
+        const bands = [];
+        let curIndices = [];
+        let curBoxes = [];
+
+        for (let g = 0; g < rowGroups.length; g++) {
+            const grp = rowGroups[g];
+            const remainingGroups = rowGroups.length - g;
+            const remainingBandsNeeded = numBands - bands.length;
+            if (
+                curBoxes.length > 0 &&
+                bands.length < numBands - 1 &&
+                (curBoxes.length + grp.boxes.length > targetPerBand + 2 ||
+                    (curBoxes.length >= targetPerBand && remainingGroups >= remainingBandsNeeded - 1))
+            ) {
+                bands.push({ indices: curIndices, boxes: curBoxes });
+                curIndices = [];
+                curBoxes = [];
+            }
+            for (let k = 0; k < grp.indices.length; k++) {
+                curIndices.push(grp.indices[k]);
+                curBoxes.push(grp.boxes[k]);
+            }
+        }
+        if (curBoxes.length > 0) {
+            bands.push({ indices: curIndices, boxes: curBoxes });
+        }
+        return bands.length ? bands : [{ indices: lineBoxes.map((_, i) => i), boxes: lineBoxes }];
+    }
+
+    function rectsOverlap(a, b, pad = 1) {
+        return !(
+            a.x + a.w + pad <= b.x ||
+            b.x + b.w + pad <= a.x ||
+            a.y + a.h + pad <= b.y ||
+            b.y + b.h + pad <= a.y
+        );
+    }
+
     function renderGuideCanvas(sourceCanvas, lineBoxes) {
         const srcW = sourceCanvas.width;
         const srcH = sourceCanvas.height;
-        const scale = Math.min(1, GUIDE_MAX_PX / Math.max(srcW, srcH));
+        const hasBoxes = Array.isArray(lineBoxes) && lineBoxes.length > 0;
+
+        // 紧致裁剪当前分片/页面的纵向留白：既减少视觉 Token 与传输体积，又让每行字号更清晰
+        let cropY0 = 0;
+        let cropY1 = 1;
+        if (hasBoxes) {
+            let minY = 1;
+            let maxY = 0;
+            const heights = [];
+            for (let i = 0; i < lineBoxes.length; i++) {
+                const b = lineBoxes[i];
+                if (b.y < minY) minY = b.y;
+                if (b.y + b.h > maxY) maxY = b.y + b.h;
+                if (b.h > 0) heights.push(b.h);
+            }
+            heights.sort((a, b) => a - b);
+            const medianH = heights.length ? heights[Math.floor(heights.length * 0.5)] : 0.018;
+            const padY = Math.min(0.032, Math.max(0.014, medianH * 0.95));
+            cropY0 = Math.max(0, minY - padY);
+            cropY1 = Math.min(1, maxY + padY);
+            if (cropY1 - cropY0 < 0.04) {
+                cropY0 = 0;
+                cropY1 = 1;
+            }
+        }
+
+        const srcY0 = Math.floor(cropY0 * srcH);
+        const srcCropH = Math.max(16, Math.min(srcH - srcY0, Math.ceil((cropY1 - cropY0) * srcH)));
+        const normCropY0 = srcY0 / srcH;
+        const normCropH = srcCropH / srcH;
+
+        const scale = Math.min(1, GUIDE_MAX_PX / Math.max(srcW, srcCropH));
         const pageW = Math.max(64, Math.round(srcW * scale));
-        const pageH = Math.max(64, Math.round(srcH * scale));
-        const gutterW = lineBoxes.length > 0 ? GUTTER_PX : 0;
+        const pageH = Math.max(64, Math.round(srcCropH * scale));
+        const gutterW = hasBoxes ? GUTTER_PX : 0;
 
         const guideCanvas = document.createElement('canvas');
         guideCanvas.width = pageW + gutterW;
@@ -512,9 +618,9 @@
 
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, guideCanvas.width, guideCanvas.height);
-        ctx.drawImage(sourceCanvas, gutterW, 0, pageW, pageH);
+        ctx.drawImage(sourceCanvas, 0, srcY0, srcW, srcCropH, gutterW, 0, pageW, pageH);
 
-        if (lineBoxes.length > 0) {
+        if (hasBoxes) {
             // 导引栏分隔细线
             ctx.strokeStyle = 'rgba(203, 213, 225, 0.8)';
             ctx.lineWidth = 1;
@@ -523,37 +629,82 @@
             ctx.lineTo(gutterW - 1, pageH);
             ctx.stroke();
 
-            for (let i = 0; i < lineBoxes.length; i++) {
-                const box = lineBoxes[i];
-                const label = `[${i + 1}]`;
+            const boxRects = lineBoxes.map(box => {
                 const bx = gutterW + Math.round(box.x * pageW);
-                const by = Math.round(box.y * pageH);
+                const by = Math.round(((box.y - normCropY0) / normCropH) * pageH);
                 const bw = Math.max(4, Math.round(box.w * pageW));
-                const bh = Math.max(8, Math.round(box.h * pageH));
-                const cy = by + bh / 2;
+                const bh = Math.max(8, Math.round((box.h / normCropH) * pageH));
+                return { x: bx, y: by, w: bw, h: bh };
+            });
+
+            const placedPills = [];
+            for (let i = 0; i < boxRects.length; i++) {
+                const r = boxRects[i];
+                const label = `[${i + 1}]`;
+                const cy = r.y + r.h / 2;
 
                 // 行框淡红细边
                 ctx.strokeStyle = 'rgba(220, 38, 38, 0.42)';
                 ctx.lineWidth = 1;
-                ctx.strokeRect(bx - 1, by - 1, bw + 2, bh + 2);
+                ctx.strokeRect(r.x - 1, r.y - 1, r.w + 2, r.h + 2);
 
-                // 编号胶囊：优先放在行框紧左侧空白处；若紧贴左边缘则落入左侧 52px 导引栏，绝不遮挡文字
-                const fontSize = Math.max(10, Math.min(14, Math.round(bh * 0.72)));
+                // 编号胶囊：优先放在行框紧左侧，若会遮挡其他行框或相邻胶囊则自动避让
+                const fontSize = Math.max(10, Math.min(14, Math.round(r.h * 0.72)));
                 ctx.font = `bold ${fontSize}px Consolas, "Courier New", monospace`;
                 const textW = Math.ceil(ctx.measureText(label).width);
                 const pillW = textW + 6;
                 const pillH = fontSize + 4;
-                const pillX = Math.max(2, bx - pillW - 4);
-                const pillY = Math.max(1, Math.min(pageH - pillH - 1, Math.round(cy - pillH / 2)));
+                const clampY = y => Math.max(1, Math.min(pageH - pillH - 1, Math.round(y)));
+                const baseY = clampY(cy - pillH / 2);
+
+                const candidates = [
+                    { x: Math.max(2, r.x - pillW - 4), y: baseY },
+                    { x: Math.min(guideCanvas.width - pillW - 2, r.x + r.w + 4), y: baseY },
+                    { x: Math.max(2, r.x), y: clampY(r.y - pillH - 2) },
+                    { x: 2, y: baseY },
+                    { x: Math.max(2, r.x - pillW - 4), y: clampY(baseY + pillH + 1) },
+                    { x: Math.max(2, r.x - pillW - 4), y: clampY(baseY - pillH - 1) },
+                ];
+
+                const hitsOtherBox = cand => {
+                    for (let j = 0; j < boxRects.length; j++) {
+                        if (j !== i && rectsOverlap(cand, boxRects[j], 0)) return true;
+                    }
+                    return false;
+                };
+                const hitsPlacedPill = cand => placedPills.some(p => rectsOverlap(cand, p, 0));
+
+                let chosen = candidates[0];
+                let foundClean = false;
+                for (let c = 0; c < candidates.length; c++) {
+                    const cand = { x: candidates[c].x, y: candidates[c].y, w: pillW, h: pillH };
+                    if (cand.x < 1 || cand.x + cand.w > guideCanvas.width - 1) continue;
+                    if (!hitsOtherBox(cand) && !hitsPlacedPill(cand)) {
+                        chosen = cand;
+                        foundClean = true;
+                        break;
+                    }
+                }
+                if (!foundClean) {
+                    for (let c = 0; c < candidates.length; c++) {
+                        const cand = { x: candidates[c].x, y: candidates[c].y, w: pillW, h: pillH };
+                        if (cand.x < 1 || cand.x + cand.w > guideCanvas.width - 1) continue;
+                        if (!hitsOtherBox(cand)) {
+                            chosen = cand;
+                            break;
+                        }
+                    }
+                }
+                placedPills.push({ x: chosen.x, y: chosen.y, w: pillW, h: pillH });
 
                 ctx.fillStyle = '#fef2f2';
-                ctx.fillRect(pillX, pillY, pillW, pillH);
+                ctx.fillRect(chosen.x, chosen.y, pillW, pillH);
                 ctx.strokeStyle = 'rgba(220, 38, 38, 0.7)';
-                ctx.strokeRect(pillX, pillY, pillW, pillH);
+                ctx.strokeRect(chosen.x, chosen.y, pillW, pillH);
 
                 ctx.fillStyle = '#dc2626';
                 ctx.textBaseline = 'middle';
-                ctx.fillText(label, pillX + 3, pillY + pillH / 2);
+                ctx.fillText(label, chosen.x + 3, chosen.y + pillH / 2);
             }
         }
         return guideCanvas;
@@ -562,7 +713,7 @@
     function buildAnnotatedGuideImage(sourceCanvas, lineBoxes) {
         const guideCanvas = renderGuideCanvas(sourceCanvas, lineBoxes);
         try {
-            return guideCanvas.toDataURL('image/jpeg', 0.88);
+            return guideCanvas.toDataURL('image/jpeg', JPEG_QUALITY);
         } finally {
             guideCanvas.width = 0;
             guideCanvas.height = 0;
@@ -572,7 +723,7 @@
     async function buildAnnotatedGuideImageAsync(sourceCanvas, lineBoxes) {
         const guideCanvas = renderGuideCanvas(sourceCanvas, lineBoxes);
         try {
-            return await canvasToDataUrlAsync(guideCanvas, 'image/jpeg', 0.88);
+            return await canvasToDataUrlAsync(guideCanvas, 'image/jpeg', JPEG_QUALITY);
         } finally {
             guideCanvas.width = 0;
             guideCanvas.height = 0;
@@ -897,9 +1048,12 @@
         );
 
         if (isRunning) {
+            const attempt = runningAttempts.get(pageNum) || 1;
             btn.classList.add('text-blue-600', 'bg-blue-50');
             icon.className = 'ph ph-spinner animate-spin text-[16px]';
-            btn.title = `正在为第 ${pageNum} 页自动分格…`;
+            btn.title = attempt > 1
+                ? `第 ${pageNum} 页首次分格未成功，正在自动重试（第 ${attempt} 次）…`
+                : `正在为第 ${pageNum} 页自动分格…`;
         } else if (isDone) {
             const count = state.pageGrids[pageNum].items.filter(it => it.eol).length || state.pageGrids[pageNum].items.length;
             btn.classList.add('text-blue-600', 'bg-blue-50', 'hover:bg-blue-100');
@@ -910,6 +1064,65 @@
             icon.className = 'ph ph-grid-four text-[16px]';
             btn.title = '当前页自动分格（AI 识别图片文字并生成可框选文本层 · Shift+点击可指定页码）';
         }
+    }
+
+    async function requestBandOcr(band, pageWidth, pageHeight) {
+        const resp = await fetch(API_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                image: band.guideDataUrl,
+                lineCount: band.boxes.length,
+                pageWidth,
+                pageHeight
+            })
+        });
+        let data = null;
+        try {
+            data = await resp.json();
+        } catch (_) {
+            data = null;
+        }
+        if (!resp.ok || !data || !data.ok) {
+            const msg = (data && data.error) || `HTTP ${resp.status}`;
+            const err = new Error(msg);
+            if (resp.status === 400 && /API Key|密钥/.test(msg)) {
+                err.nonRetryable = true;
+            }
+            throw err;
+        }
+        const lines = data.lines && typeof data.lines === 'object' ? data.lines : {};
+        const boxes = Array.isArray(data.boxes) ? data.boxes : [];
+        if (band.boxes.length > 0 && Object.keys(lines).length === 0 && boxes.length === 0) {
+            throw new Error('模型未返回有效的编号行文本');
+        }
+        if (band.boxes.length === 0 && boxes.length === 0 && Object.keys(lines).length === 0) {
+            throw new Error('未识别到可分格的文字内容');
+        }
+        return { lines, boxes };
+    }
+
+    async function runBandsWithConcurrency(bands, concurrency, pageWidth, pageHeight, isStale) {
+        const results = new Array(bands.length);
+        let cursor = 0;
+        const workerCount = Math.max(1, Math.min(concurrency, bands.length));
+        const workers = [];
+        for (let w = 0; w < workerCount; w++) {
+            workers.push((async () => {
+                while (cursor < bands.length) {
+                    if (isStale()) return;
+                    const idx = cursor++;
+                    try {
+                        const res = await requestBandOcr(bands[idx], pageWidth, pageHeight);
+                        results[idx] = { ok: true, band: bands[idx], data: res };
+                    } catch (err) {
+                        results[idx] = { ok: false, band: bands[idx], error: err };
+                    }
+                }
+            })());
+        }
+        await Promise.all(workers);
+        return results;
     }
 
     async function runPage(pageNum) {
@@ -923,47 +1136,109 @@
 
         const doc = state.pdfDoc;
         const loadToken = state.loadToken;
+        const isStale = () => state.pdfDoc !== doc || state.loadToken !== loadToken;
         runningPages.add(pageNum);
+        runningAttempts.set(pageNum, 1);
         updateHudButton();
 
         let tempCanvas = null;
         try {
             // 让出一帧以便 HUD 旋转加载图标先上屏，不阻塞点击瞬间的视觉反馈
             await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
-            if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
+            if (isStale()) return false;
 
             const { canvas, pageWidth, pageHeight, ownedCanvas } = await renderHighResPageCanvas(doc, pageNum);
             if (ownedCanvas) tempCanvas = canvas;
-            if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
+            if (isStale()) return false;
 
             const lineBoxes = await extractCanvasTextLinesAsync(canvas);
-            const guideDataUrl = await buildAnnotatedGuideImageAsync(canvas, lineBoxes);
+            if (isStale()) return false;
+
+            const rawBands = splitLineBoxesIntoBands(lineBoxes);
+            const preparedBands = [];
+            for (let b = 0; b < rawBands.length; b++) {
+                const band = rawBands[b];
+                const guideDataUrl = await buildAnnotatedGuideImageAsync(canvas, band.boxes);
+                if (isStale()) return false;
+                preparedBands.push({
+                    indices: band.indices,
+                    boxes: band.boxes,
+                    guideDataUrl
+                });
+            }
             if (tempCanvas) {
                 tempCanvas.width = 0;
                 tempCanvas.height = 0;
                 tempCanvas = null;
             }
 
-            const resp = await fetch(API_URL, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    image: guideDataUrl,
-                    lineCount: lineBoxes.length,
-                    pageWidth,
-                    pageHeight
-                })
-            });
-            const data = await resp.json();
-            if (!resp.ok || !data.ok) {
-                throw new Error(data.error || `HTTP ${resp.status}`);
-            }
-            if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
+            const mergedLinesMap = {};
+            let fallbackBoxes = [];
+            let pendingBands = preparedBands;
+            let lastError = null;
+            let items = [];
 
-            const items = buildPageGridItems(lineBoxes, data.lines, data.boxes);
+            for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                if (isStale()) return false;
+                runningAttempts.set(pageNum, attempt);
+                updateHudButton();
+
+                const concurrency = attempt === 1 ? BAND_CONCURRENCY : 1;
+                const outcomes = await runBandsWithConcurrency(pendingBands, concurrency, pageWidth, pageHeight, isStale);
+                if (isStale()) return false;
+
+                const nextFailedBands = [];
+                let hitNonRetryable = false;
+                for (let k = 0; k < outcomes.length; k++) {
+                    const out = outcomes[k];
+                    if (!out) continue;
+                    if (out.ok) {
+                        const band = out.band;
+                        if (band.boxes.length > 0) {
+                            const localLines = out.data.lines || {};
+                            for (let j = 0; j < band.indices.length; j++) {
+                                const val = localLines[String(j + 1)];
+                                if (typeof val === 'string' && val.trim()) {
+                                    mergedLinesMap[String(band.indices[j] + 1)] = val;
+                                }
+                            }
+                            if (Object.keys(localLines).length === 0 && Array.isArray(out.data.boxes) && out.data.boxes.length > 0) {
+                                fallbackBoxes = fallbackBoxes.concat(out.data.boxes);
+                            }
+                        } else if (Array.isArray(out.data.boxes) && out.data.boxes.length > 0) {
+                            fallbackBoxes = out.data.boxes;
+                        }
+                    } else {
+                        lastError = out.error;
+                        if (out.error && out.error.nonRetryable) {
+                            hitNonRetryable = true;
+                        }
+                        nextFailedBands.push(out.band);
+                    }
+                }
+
+                if (nextFailedBands.length === 0) {
+                    items = buildPageGridItems(lineBoxes, mergedLinesMap, fallbackBoxes);
+                    if (items.length > 0) {
+                        lastError = null;
+                        break;
+                    }
+                    lastError = new Error(`第 ${pageNum} 页未识别到可分格的文字内容。`);
+                    pendingBands = preparedBands;
+                } else {
+                    pendingBands = nextFailedBands;
+                }
+
+                if (hitNonRetryable || attempt >= MAX_ATTEMPTS) {
+                    throw lastError || new Error('自动分格识别失败');
+                }
+                console.warn(`[自动分格] 第 ${pageNum} 页第 ${attempt} 次失败，自动重试 (${pendingBands.length} 个分片):`, lastError);
+                await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+            }
+
+            if (isStale()) return false;
             if (!items.length) {
-                alert(`第 ${pageNum} 页未识别到可分格的文字内容。`);
-                return false;
+                throw lastError || new Error(`第 ${pageNum} 页未识别到可分格的文字内容。`);
             }
 
             if (!state.pageGrids) state.pageGrids = {};
@@ -975,7 +1250,10 @@
             return true;
         } catch (err) {
             console.error('[自动分格] 失败:', err);
-            alert(`第 ${pageNum} 页自动分格失败：\n${err.message || err}`);
+            const prefix = err && err.nonRetryable
+                ? `第 ${pageNum} 页自动分格失败：`
+                : `第 ${pageNum} 页自动分格连续 ${MAX_ATTEMPTS} 次失败：`;
+            alert(`${prefix}\n${err.message || err}`);
             return false;
         } finally {
             if (tempCanvas) {
@@ -983,6 +1261,7 @@
                 tempCanvas.height = 0;
             }
             runningPages.delete(pageNum);
+            runningAttempts.delete(pageNum);
             updateHudButton();
         }
     }
@@ -1003,6 +1282,7 @@
 
     function reset() {
         runningPages.clear();
+        runningAttempts.clear();
         updateHudButton();
     }
 
@@ -1064,6 +1344,7 @@
         extractCanvasTextLinesAsync,
         buildAnnotatedGuideImage,
         buildAnnotatedGuideImageAsync,
+        splitLineBoxesIntoBands,
         buildPageGridItems,
         reset
     };
