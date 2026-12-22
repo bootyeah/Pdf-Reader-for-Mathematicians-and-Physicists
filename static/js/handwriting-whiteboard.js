@@ -23,11 +23,16 @@
         wbRecognizing = !!isRecognizing;
         const btn = $('recognize');
         if (!btn) return;
-        btn.disabled = !!otherRecognizing && !isRecognizing;
-        btn.title = isRecognizing ? '正在识别，点击取消 (Ctrl+Enter)' : '识别手写草稿为 LaTeX 段落 (Ctrl+Enter)';
-        btn.innerHTML = isRecognizing
-            ? `<i class="ph ph-spinner ph-spin"></i><span class="wb-btn-label"><span class="wb-label-full">取消识别</span><span class="wb-label-short">取消</span></span>`
-            : `<i class="ph ph-sparkle"></i><span class="wb-btn-label"><span class="wb-label-full">识别 LaTeX 段落</span><span class="wb-label-short">识别段落</span></span>`;
+        const nextDisabled = !!otherRecognizing && !isRecognizing;
+        if (btn.disabled !== nextDisabled) btn.disabled = nextDisabled;
+        const nextState = isRecognizing ? 'recognizing' : 'idle';
+        if (btn.dataset.recogState !== nextState) {
+            btn.dataset.recogState = nextState;
+            btn.title = isRecognizing ? '正在识别，点击取消 (Ctrl+Enter)' : '识别手写草稿为 LaTeX 段落 (Ctrl+Enter)';
+            btn.innerHTML = isRecognizing
+                ? `<i class="ph ph-spinner ph-spin"></i><span class="wb-btn-label"><span class="wb-label-full">取消识别</span><span class="wb-label-short">取消</span></span>`
+                : `<i class="ph ph-sparkle"></i><span class="wb-btn-label"><span class="wb-label-full">识别 LaTeX 段落</span><span class="wb-label-short">识别段落</span></span>`;
+        }
     }
     function status(message = '', type = 'info') {
         const el = $('status');
@@ -339,24 +344,40 @@
                     phonePageId = data.pageId;
                     clearResult(); status();
                 }
+                if (data.online) connected = true;
+                if (data.online && !wasOnline) { wasOnline = true; pairing(false); }
+                else if (!data.online) { wasOnline = false; }
+                if (data.scene !== 'sidecar' && data.doc && data.doc !== board) { board = data.doc; scheduleDraw(); }
+                if (panel.hidden) {
+                    // 白板隐藏时不执行无关 DOM 重排，展开时由 phone.start() 立即同步完整 UI
+                    const myResultHidden = data.myResult !== undefined
+                        ? data.myResult
+                        : (data.result?.latex && (!data.result.target || data.result.target === 'whiteboard') ? data.result : null);
+                    if (myResultHidden && JSON.stringify(myResultHidden) !== resultKey) {
+                        resultKey = JSON.stringify(myResultHidden);
+                        $('code').value = myResultHidden.latex;
+                        preview();
+                        setCodeVisible(false);
+                        showResult(true);
+                    }
+                    return;
+                }
                 PhoneHandwriting.renderPairing(phone, info, { qr: $('qr'), link: $('url'),
                     modes: $('phone-modes'), hint: $('connection-hint'), retry: $('tunnel-retry'),
                     placeholder: $('qr-placeholder') });
                 const myRecognizing = data.isMyRecognizing !== undefined
                     ? data.isMyRecognizing
                     : (!!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'whiteboard'));
-                const connText = $('connection')?.querySelector('.wb-status-text');
+                const connEl = $('connection');
+                const connText = connEl?.querySelector('.wb-status-text');
                 if (connText) {
                     const text = myRecognizing ? '正在识别…' : data.online ? '手机已连接' : connected ? '等待手机重连' : '等待手机扫码';
-                    connText.textContent = text;
-                    if ($('connection')) $('connection').title = text;
+                    if (connText.textContent !== text) connText.textContent = text;
+                    if (connEl && connEl.title !== text) connEl.title = text;
                 }
-                $('connection').dataset.online = String(!!data.online);
-                if (data.online) connected = true;
-                if (data.online && !wasOnline) { wasOnline = true; pairing(false); }
-                else if (!data.online) { wasOnline = false; }
+                const onlineStr = String(!!data.online);
+                if (connEl && connEl.dataset.online !== onlineStr) connEl.dataset.online = onlineStr;
                 updateRecognizeButton(myRecognizing, !!data.recognizing && !myRecognizing);
-                if (data.scene !== 'sidecar' && data.doc && data.doc !== board) { board = data.doc; scheduleDraw(); }
                 const myError = data.myError !== undefined
                     ? data.myError
                     : (data.error && (!data.errorTarget || data.errorTarget === 'whiteboard') ? data.error : '');
@@ -649,6 +670,7 @@
             window.ReaderModelLabels?.refresh();
         },
         hide,
+        redraw() { if (panel && !panel.hidden && !collapsed) scheduleDraw(); },
         setPureMode(enabled) { ensure(); setPureMode(enabled); },
         isPureMode() { return !!pureMode; }
     };

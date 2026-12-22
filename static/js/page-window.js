@@ -149,11 +149,14 @@ function removeDetachedArrowLayer(pageNum) {
     detachedArrowLayers.get(pageNum)?.layer.remove();
     detachedArrowLayers.delete(pageNum);
 }
-function refreshDetachedArrows() {
+function refreshDetachedArrows(knownMetrics = null) {
     if (!state.pdfDoc || !state.pageDimensions.length) return;
     if (!crossPageArrows.size && !detachedArrowLayers.size) return;
-    const rawViewTop = Math.max(0, els.container.scrollTop - els.pagesContainer.offsetTop);
-    const rawViewBottom = rawViewTop + els.container.clientHeight;
+    const scrollTop = knownMetrics ? knownMetrics.scrollTop : els.container.scrollTop;
+    const offsetTop = knownMetrics ? knownMetrics.offsetTop : els.pagesContainer.offsetTop;
+    const clientHeight = knownMetrics ? knownMetrics.clientHeight : els.container.clientHeight;
+    const rawViewTop = Math.max(0, scrollTop - offsetTop);
+    const rawViewBottom = rawViewTop + clientHeight;
     const firstViewPage = pdfPageAtOffset(rawViewTop);
     const lastViewPage = pdfPageAtOffset(Math.max(rawViewTop, rawViewBottom));
     const minRetainPage = Math.max(1, firstViewPage - CROSS_PAGE_RETAIN_PAGES);
@@ -261,16 +264,16 @@ function layoutPdfPage(pageNum, wrapper) {
     setPdfStyle(wrapper, 'left', Math.max(0, (pdfWindowWidth - width) / 2) + 'px');
     setPdfStyle(wrapper, 'width', width + 'px');
     setPdfStyle(wrapper, 'height', height + 'px');
-    const canvas = wrapper.querySelector('canvas.block');
+    const canvas = wrapper._pdfCanvas?.isConnected ? wrapper._pdfCanvas : (wrapper._pdfCanvas = wrapper.querySelector('canvas.block'));
     setPdfStyle(canvas, 'width', width + 'px');
     setPdfStyle(canvas, 'height', height + 'px');
     // 基于首次排版比例做绝对变换，避免连续缩放累积误差或逐字更新字体。
-    const textLayer = wrapper.querySelector(`#text-layer-${pageNum}`);
+    const textLayer = wrapper._textLayer?.isConnected ? wrapper._textLayer : (wrapper._textLayer = wrapper.querySelector(`#text-layer-${pageNum}`));
     if (textLayer?._pdfScale) {
         const ratio = state.scale / textLayer._pdfScale;
         setPdfStyle(textLayer, 'transform', ratio === 1 ? '' : `scale(${ratio})`);
     }
-    const linkLayer = wrapper.querySelector(`#link-layer-${pageNum}`);
+    const linkLayer = wrapper._linkLayer?.isConnected ? wrapper._linkLayer : (wrapper._linkLayer = wrapper.querySelector(`#link-layer-${pageNum}`));
     if (linkLayer && linkLayer._pdfScale && linkLayer._linkCount !== 0) {
         const ratio = state.scale / linkLayer._pdfScale;
         setPdfStyle(linkLayer, 'transform', ratio === 1 ? '' : `scale(${ratio})`);
@@ -335,6 +338,9 @@ function ensurePdfPage(pageNum) {
             <div class="pdf-text-viewport"><div id="text-layer-${pageNum}" class="textLayer"></div></div>
             <div id="link-layer-${pageNum}" class="link-layer"></div>
             <div id="annotation-layer-${pageNum}" class="annotation-layer"></div>`;
+        wrapper._pdfCanvas = wrapper.querySelector('canvas.block');
+        wrapper._textLayer = wrapper.querySelector(`#text-layer-${pageNum}`);
+        wrapper._linkLayer = wrapper.querySelector(`#link-layer-${pageNum}`);
     }
     pageWrappers.set(pageNum, wrapper);
     layoutPdfPage(pageNum, wrapper);
@@ -377,9 +383,12 @@ function evictCachedPdfPage(pageNum) {
 function disposePdfWrapper(wrapper) {
     window.SidecarHandwriting?.unmountWrapper?.(wrapper);
     for (const node of wrapper.querySelectorAll('.text-annotation')) globalTextResizeObserver.unobserve(node);
-    pdfBitmapBudget.release(wrapper.querySelector('canvas.block'));
+    pdfBitmapBudget.release(wrapper._pdfCanvas || wrapper.querySelector('canvas.block'));
     wrapper.replaceChildren();
     wrapper._annotationView = null;
+    wrapper._pdfCanvas = null;
+    wrapper._textLayer = null;
+    wrapper._linkLayer = null;
 }
 function detachPdfPage(pageNum, allowCache = true) {
     const wrapper = pageWrappers.get(pageNum);
@@ -393,11 +402,14 @@ function detachPdfPage(pageNum, allowCache = true) {
         node.style.backgroundColor = '';
         node.classList.remove('fallback-highlight');
     }
+    // 离屏进入 LRU 缓存前释放草稿笔迹画布及其静态离线缓存的显存，重新入窗时由 mountPage 自动重绘。
+    window.SidecarHandwriting?.releasePageInkCanvas?.(wrapper);
     wrapper.remove();
     pageWrappers.delete(pageNum);
-    const canvas = wrapper.querySelector('canvas.block');
+    const canvas = wrapper._pdfCanvas || wrapper.querySelector('canvas.block');
     const bytes = canvas ? canvas.width * canvas.height * 4 : 0;
-    if (allowCache && wrapper._pdfCompleteScale === state.scale && bytes > 0 && bytes <= PDF_CACHE_BYTES) {
+    const canvasHealthy = Boolean(canvas && !canvas._pdfContextLost && !canvas._ctx2d?.isContextLost?.());
+    if (allowCache && canvasHealthy && wrapper._pdfCompleteScale === state.scale && bytes > 0 && bytes <= PDF_CACHE_BYTES) {
         evictCachedPdfPage(pageNum);
         cachedPdfPages.set(pageNum, { wrapper, bytes, scale: state.scale });
         cachedPdfBytes += bytes;

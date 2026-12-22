@@ -1,12 +1,31 @@
         let wheelZoomRafId = 0;
-        let pendingWheelZoomDelta = 0;
+        let pendingWheelZoomSteps = 0;
         let wheelPoint = null;
 
         function cancelPendingWheelZoom() {
             if (wheelZoomRafId) cancelAnimationFrame(wheelZoomRafId);
             wheelZoomRafId = 0;
-            pendingWheelZoomDelta = 0;
+            pendingWheelZoomSteps = 0;
             wheelPoint = null;
+        }
+
+        function computeWheelZoomNextScale(currentScale, stepUnits) {
+            if (!stepUnits) return currentScale;
+            let next = currentScale;
+            const dir = stepUnits > 0 ? 1 : -1;
+            let rem = Math.abs(stepUnits);
+            while (rem > 1e-6) {
+                const frac = Math.min(1, rem);
+                // 100% 附近保持 0.10 精确步进，高倍率下按当前比例约 12% 等比缩放（5% 对齐），避免 200%~500% 滚轮缩放极慢。
+                const step = (next <= 1.15 && dir > 0) || (next <= 1.25 && dir < 0)
+                    ? 0.1
+                    : Math.max(0.1, Math.round(next * 0.12 * 20) / 20);
+                next = Math.round((next + dir * step * frac) * 1000) / 1000;
+                if (next >= 5.0) { next = 5.0; break; }
+                if (next <= 0.5) { next = 0.5; break; }
+                rem -= frac;
+            }
+            return next;
         }
 
         // 仅在主阅读容器上挂载非被动滚轮拦截，彻底释放侧栏、导图、对话等全站面板的合成器原生丝滑滚动
@@ -14,14 +33,23 @@
             if (e.ctrlKey) { 
                 e.preventDefault(); 
                 if (!e.deltaY) return;
-                pendingWheelZoomDelta += (e.deltaY > 0 ? -0.1 : 0.1);
+                let units;
+                if (e.deltaMode === 1) {
+                    units = Math.max(1, Math.min(3, Math.round(Math.abs(e.deltaY) / 3)));
+                } else if (e.deltaMode === 2) {
+                    units = 2;
+                } else {
+                    const absY = Math.abs(e.deltaY);
+                    units = absY < 50 ? (absY / 100) : Math.max(1, Math.min(3, Math.round(absY / 100)));
+                }
+                pendingWheelZoomSteps += (e.deltaY > 0 ? -units : units);
                 wheelPoint = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null;
                 if (!wheelZoomRafId) {
                     wheelZoomRafId = requestAnimationFrame(() => {
                         wheelZoomRafId = 0;
-                        const delta = pendingWheelZoomDelta;
-                        pendingWheelZoomDelta = 0;
-                        if (delta) changeZoom(delta, wheelPoint);
+                        const steps = pendingWheelZoomSteps;
+                        pendingWheelZoomSteps = 0;
+                        if (steps) updateZoom(computeWheelZoomNextScale(state.scale, steps), wheelPoint);
                         wheelPoint = null;
                     });
                 }
@@ -1273,7 +1301,7 @@
 
             state.scale = newScale;
             els.zoomLevel.textContent = Math.round(state.scale * 100) + '%';
-            if (typeof updateSliderUI === 'function') updateSliderUI(state.scale);
+            if (typeof updateSliderUI === 'function') updateSliderUI(state.scale, false);
 
             // 只更新 DOM 骨架尺寸（下方 refreshPdfRenderWindow 会统一刷新跨页箭头）
             generatePageSkeletons(false, true, pagesClientWidth);

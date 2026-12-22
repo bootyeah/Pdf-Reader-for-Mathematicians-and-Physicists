@@ -174,6 +174,9 @@ function releasePage(pageNum, allowCache = true) {
 }
 function resetPdfRendering() { if (typeof hideLinkPreview === 'function') hideLinkPreview(true);
     renderGeneration++;
+    clearTimeout(contextRecoveryTimer);
+    contextRecoveryTimer = 0;
+    gpuContextLostPending = false;
     clearTimeout(repaintPumpTimer);
     cancelPdfDetail();
     els.pagesContainer.classList.remove('pdf-interacting');
@@ -252,6 +255,9 @@ const observer = new IntersectionObserver(() => {
 
 function refreshPdfRenderWindow(reclaim = false, knownMetrics = null) {
     if (!state.pdfDoc || !state.pageDimensions.length) return;
+    if (!state.isZooming && (gpuContextLostPending || isAnyVisiblePdfCanvasLost())) {
+        schedulePdfContextRecovery(0);
+    }
     const scrollTop = knownMetrics ? knownMetrics.scrollTop : els.container.scrollTop;
     const offsetTop = knownMetrics ? knownMetrics.offsetTop : els.pagesContainer.offsetTop;
     const clientHeight = knownMetrics ? knownMetrics.clientHeight : els.container.clientHeight;
@@ -269,7 +275,7 @@ function refreshPdfRenderWindow(reclaim = false, knownMetrics = null) {
         if (!wrapper) continue;
         if (dragging || zooming) {
             if (dragging && !pageRenderJobs.has(pageNum) && isPageInViewport(pageNum, viewTop, viewBottom)
-                && !wrapper.querySelector('canvas.block')?.width) renderPageHighQuality(pageNum, false, true);
+                && !(wrapper._pdfCanvas || wrapper.querySelector('canvas.block'))?.width) renderPageHighQuality(pageNum, false, true);
             continue;
         }
         const visible = isPageInViewport(pageNum, viewTop, viewBottom);
@@ -280,7 +286,7 @@ function refreshPdfRenderWindow(reclaim = false, knownMetrics = null) {
             if (!near.has(pageNum) && (!(dragging || zooming) || pageNum < first - 1 || pageNum > last + 1)) releasePage(pageNum);
         }
     }
-    refreshDetachedArrows();
+    refreshDetachedArrows({ scrollTop, offsetTop, clientHeight });
 }
 function beginPdfZoom() {
     cancelPdfDetail();
@@ -347,8 +353,9 @@ async function drawPdfPage(job) {
         const viewport = page.getViewport({ scale: job.scale });
         const { wrapper, pageNum } = job;
 
-        const oldCanvas = document.getElementById(`canvas-${pageNum}`);
-        detached = oldCanvas.width > 0 && oldCanvas.height > 0;
+        const oldCanvas = wrapper._pdfCanvas?.isConnected ? wrapper._pdfCanvas : document.getElementById(`canvas-${pageNum}`);
+        const oldLost = Boolean(oldCanvas._pdfForceReplace || oldCanvas._pdfContextLost || oldCanvas._ctx2d?.isContextLost?.());
+        detached = (oldCanvas.width > 0 && oldCanvas.height > 0) || oldLost;
         const acquired = await new Promise(resolve => {
             repaintQueue.push({ job, resolve });
             pumpRepaints();
@@ -361,8 +368,8 @@ async function drawPdfPage(job) {
         setPdfStyle(oldCanvas, 'width', viewport.width + 'px');
         setPdfStyle(oldCanvas, 'height', viewport.height + 'px');
         // 抓手可能只取消了文字或链接的构建。复用同一轮已完成的清晰位图，
-        // 不复用预览、失败任务、旧缩放或显式要求重绘的页面。
-        const resumeLayers = detached && !job.forceRender && !job.preview &&
+        // 不复用预览、失败任务、旧缩放、丢失上下文或显式要求重绘的页面。
+        const resumeLayers = detached && !oldLost && !job.forceRender && !job.preview &&
             oldCanvas._pdfPaintGeneration === job.generation && renderedPageScales.get(pageNum) === job.scale;
         if (!resumeLayers) {
             targetCanvas = detached ? document.createElement('canvas') : oldCanvas;
@@ -374,17 +381,34 @@ async function drawPdfPage(job) {
             repaintBytes += job.repaintBytes;
             targetCanvas.style.width = viewport.width + 'px';
             targetCanvas.style.height = viewport.height + 'px';
-            const task = page.render({ canvasContext: targetCanvas.getContext('2d'), viewport,
+            const targetCtx = targetCanvas.getContext('2d');
+            targetCanvas._ctx2d = targetCtx;
+            if (!targetCtx || targetCtx.isContextLost?.()) {
+                targetCanvas._pdfContextLost = true;
+                schedulePdfContextRecovery(160);
+                return false;
+            }
+            const task = page.render({ canvasContext: targetCtx, viewport,
                 transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null });
             job.task = task;
             await task.promise;
             if (!isCurrentRender(job)) return false;
+            if (targetCtx.isContextLost?.()) {
+                targetCanvas._pdfContextLost = true;
+                schedulePdfContextRecovery(160);
+                return false;
+            }
+            targetCanvas._pdfContextLost = false;
+            targetCanvas._pdfForceReplace = false;
             if (detached) {
                 // 同一次 JS 执行内交换完整位图。旧画布直到这一刻都保持可见。
                 targetCanvas.id = oldCanvas.id;
                 targetCanvas.className = oldCanvas.className;
                 oldCanvas.replaceWith(targetCanvas);
+                wrapper._pdfCanvas = targetCanvas;
                 pdfBitmapBudget.release(oldCanvas);
+            } else {
+                wrapper._pdfCanvas = targetCanvas;
             }
             if (job.preview) renderedPageScales.delete(pageNum);
             else {
@@ -508,7 +532,8 @@ function schedulePdfDetail() {
         if (!wrapper || !page || wrapper._pdfCompleteScale !== state.scale) return;
         const rect = wrapper.getBoundingClientRect();
         const dpr = Math.max(2, devicePixelRatio || 1);
-        const base = wrapper.querySelector('canvas.block');
+        const base = wrapper._pdfCanvas || wrapper.querySelector('canvas.block');
+        if (!base || base._pdfContextLost || base._ctx2d?.isContextLost?.()) return;
         if (base.width >= rect.width * dpr - 1) return;
         const x = Math.max(0, Math.floor(view.left - rect.left - 48));
         const y = Math.max(0, Math.floor(view.top - rect.top - 48));
@@ -525,12 +550,15 @@ function schedulePdfDetail() {
         canvas.className = 'pdf-page-detail';
         canvas.style.cssText = 'left:' + x + 'px;top:' + y + 'px;width:' + width + 'px;height:' + height + 'px';
         try {
-            detail.task = page.render({ canvasContext: canvas.getContext('2d'),
+            const detailCtx = canvas.getContext('2d');
+            canvas._ctx2d = detailCtx;
+            if (!detailCtx || detailCtx.isContextLost?.()) return;
+            detail.task = page.render({ canvasContext: detailCtx,
                 viewport: page.getViewport({ scale: state.scale }),
                 transform: [ratio, 0, 0, ratio, -x * ratio, -y * ratio] });
             await detail.task.promise;
             detail.task = null;
-            if (pdfDetail === detail && base.isConnected) base.after(canvas);
+            if (pdfDetail === detail && base.isConnected && !detailCtx.isContextLost?.()) base.after(canvas);
         } catch (error) {
             if (pdfDetail === detail) console.warn('视口高清补绘失败', error);
         } finally {
@@ -542,8 +570,112 @@ function schedulePdfDetail() {
     }, 135);
 }
 els.container.addEventListener('scroll', schedulePdfDetail, { passive: true });
+
+// GPU 进程崩溃/重启（如显存压力、驱动 TDR、休眠唤醒）会清空全部硬件加速 2D Canvas 的位图，
+// 但 DOM/SVG 批注仍可见，导致页面出现“黑屏闪一下后 PDF 正文变白直到缩放才恢复”。
+// 这里统一捕获 contextlost / contextrestored 及静默上下文失效并自动无感重绘。
+let contextRecoveryTimer = 0;
+let contextRecoveryAttempts = 0;
+let gpuContextLostPending = false;
+
+function invalidatePdfCanvasesAfterContextLoss(markUnhandled = false) {
+    cancelPdfDetail();
+    for (const n of [...cachedPdfPages.keys()]) evictCachedPdfPage(n);
+    for (const [pageNum, wrapper] of pageWrappers) {
+        const canvas = wrapper._pdfCanvas || wrapper.querySelector('canvas.block');
+        if (canvas) {
+            canvas._pdfPaintGeneration = 0;
+            canvas._pdfForceReplace = true;
+            canvas._pdfContextLost = markUnhandled;
+            pdfBitmapBudget.release(canvas);
+        }
+        wrapper._pdfCompleteScale = 0;
+        state.pagesRendered.delete(pageNum);
+        renderedPageScales.delete(pageNum);
+        pageRenderFailures.delete(pageNum);
+    }
+    for (const pageNum of [...renderTimers.keys()]) clearPageTimer(pageNum);
+    for (const pageNum of [...pageRenderJobs.keys()]) cancelPageRendering(pageNum);
+}
+
+function isAnyVisiblePdfCanvasLost() {
+    for (const wrapper of pageWrappers.values()) {
+        const canvas = wrapper._pdfCanvas || wrapper.querySelector('canvas.block');
+        if (!canvas || canvas._pdfForceReplace) continue;
+        if (canvas._pdfContextLost) return true;
+        if (canvas.width > 0 && canvas.height > 0 && canvas._ctx2d?.isContextLost?.()) return true;
+    }
+    return false;
+}
+
+function recoverCanvasesAfterContextLoss() {
+    contextRecoveryTimer = 0;
+    if (document.hidden) return;
+    // 若 GPU 进程仍在重启中，新建 1x1 探针画布仍会报告上下文丢失；短退避重试直到恢复。
+    const probe = document.createElement('canvas');
+    probe.width = probe.height = 1;
+    const probeCtx = probe.getContext('2d');
+    const stillLost = !probeCtx || Boolean(probeCtx.isContextLost?.());
+    probe.width = probe.height = 0;
+    if (stillLost) {
+        if (contextRecoveryAttempts < 12) {
+            contextRecoveryAttempts++;
+            schedulePdfContextRecovery(Math.min(1000, 140 * contextRecoveryAttempts));
+        }
+        return;
+    }
+    gpuContextLostPending = false;
+    contextRecoveryAttempts = 0;
+    window.PhoneHandwriting?.invalidateAllCaches?.();
+    if (state.pdfDoc && state.pageDimensions.length) {
+        renderGeneration++;
+        invalidatePdfCanvasesAfterContextLoss(false);
+        if (state.isZooming && !isHandDragBusy()) {
+            window.settleZoomNowIfReady?.();
+        } else {
+            pumpRepaints();
+            refreshPdfRenderWindow(true);
+            schedulePdfDetail();
+        }
+    }
+    window.SidecarHandwriting?.redrawAllVisible?.();
+    window.HandwritingWhiteboard?.redraw?.();
+    window.CompanionPdf?.recoverCanvases?.();
+}
+
+function schedulePdfContextRecovery(delay = 120) {
+    gpuContextLostPending = true;
+    clearTimeout(contextRecoveryTimer);
+    contextRecoveryTimer = setTimeout(recoverCanvasesAfterContextLoss, delay);
+}
+
+document.addEventListener('contextlost', (e) => {
+    if (!(e.target instanceof HTMLCanvasElement)) return;
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    e.target._pdfContextLost = true;
+    contextRecoveryAttempts = 0;
+    window.PhoneHandwriting?.invalidateAllCaches?.();
+    if (state.pdfDoc && state.pageDimensions.length) {
+        invalidatePdfCanvasesAfterContextLoss(true);
+    }
+    schedulePdfContextRecovery(180);
+}, true);
+
+document.addEventListener('contextrestored', (e) => {
+    if (!(e.target instanceof HTMLCanvasElement)) return;
+    e.target._pdfContextLost = false;
+    contextRecoveryAttempts = 0;
+    schedulePdfContextRecovery(40);
+}, true);
+
+window.recoverPdfCanvases = recoverCanvasesAfterContextLoss;
+
 function resumeVisiblePdf() {
     if (!state.pdfDoc || document.hidden || !state.pageDimensions.length) return;
+    if (gpuContextLostPending || isAnyVisiblePdfCanvasLost()) {
+        recoverCanvasesAfterContextLoss();
+        return;
+    }
     if (state.isZooming && !isHandDragBusy()) window.settleZoomNowIfReady?.();
     pumpRepaints();
     refreshPdfRenderWindow(true);

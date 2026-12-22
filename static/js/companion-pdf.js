@@ -2162,6 +2162,20 @@
             handBtn?.classList.toggle('active', isHandToolActive);
             if (!isHandToolActive && handDrag.isDragging) endHandDrag();
             updateHandCursor();
+        },
+        recoverCanvases: () => {
+            if (!companionDoc || !pageWrappers.size) return;
+            for (const info of pageWrappers.values()) {
+                info.version++;
+                if (info.renderTask) {
+                    try { info.renderTask.cancel(); } catch (_) {}
+                    info.renderTask = null;
+                }
+                info.rendered = false;
+                info.rendering = false;
+                delete info.wrapper.dataset.renderedScale;
+            }
+            if (isOpen && !isCollapsed) scheduleVisiblePages();
         }
     };
 

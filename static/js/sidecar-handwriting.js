@@ -7,6 +7,7 @@
     const livePages = new Set();     // 当前或刚刚有实时笔迹的页码，确保取消/清空时能及时擦净
     const inkResizeObserver = typeof ResizeObserver === 'function'
         ? new ResizeObserver(entries => {
+            if (typeof state !== 'undefined' && state.isZooming) return;
             for (const entry of entries) {
                 const p = Number(entry.target.closest?.('.sidecar-hw-layer')?.dataset.pageNum);
                 if (p > 0 && (pageDocs.has(p) || livePages.has(p))) scheduleDrawPageInk(p);
@@ -192,10 +193,29 @@
         });
     }
 
+    async function loadSvgMarkupImage(svgMarkup) {
+        // Chromium 规定含 foreignObject 的 SVG 必须通过 data: URL 载入才不会污染 2D Canvas（blob: URL 会导致 toBlob/toDataURL 报 SecurityError）。
+        // 用 FileReader 原生转 data:image/svg+xml;base64 避免大段内联字体 CSS 在主线程做 encodeURIComponent 膨胀。
+        if (typeof Blob === 'function' && typeof FileReader === 'function') {
+            try {
+                const dataUrl = await blobToDataUrl(new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' }));
+                if (dataUrl) return await loadImage(dataUrl);
+            } catch (_) {}
+        }
+        return loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgMarkup));
+    }
+
     // 优先复用已完成的页面位图。手机翻到尚未渲染的页时，单独绘制快照，不改变桌面视口。
     async function drawPdfBackground(ctx, pageNum, wrapper, width, height) {
-        const source = wrapper?.querySelector('canvas.block');
-        if (state.pagesRendered.has(pageNum) && source?.width >= width && source.height) {
+        const source = wrapper?._pdfCanvas || wrapper?.querySelector('canvas.block');
+        const hasPaintedBitmap = Boolean(
+            source && source.width >= width && source.height > 0 &&
+            !source._pdfContextLost && !source._ctx2d?.isContextLost?.() &&
+            (state.pagesRendered.has(pageNum) ||
+                (typeof renderedPageScales !== 'undefined' && renderedPageScales.has(pageNum)) ||
+                source._pdfPaintGeneration > 0)
+        );
+        if (hasPaintedBitmap) {
             ctx.drawImage(source, 0, 0, width, height);
             return;
         }
@@ -246,8 +266,13 @@
         canvas.width = snapW;
         canvas.height = snapH;
         const ctx = canvas.getContext('2d');
-        if (!ctx) return '';
+        if (!ctx) {
+            canvas.width = canvas.height = 0;
+            return '';
+        }
 
+        let out = '';
+        try {
         const eyeMode = document.body.classList.contains('eye-protection-mode');
         if (includePdf) {
             await drawPdfBackground(ctx, pageNum, wrapper, paperW, snapH);
@@ -286,21 +311,45 @@
         ctx.restore();
 
         if (annoLayer && !document.body.classList.contains('hide-annotations')) {
-            // 1. 矢量图形与跨区箭头（含从左页正文指向草稿纸的箭头）
+            // 1. 矢量图形与跨区箭头合并为单张 SVG 一次解码绘制，避免逐个批注串行解码卡顿
             const vectorSvgs = [...annoLayer.querySelectorAll('svg.vector-svg')];
-            for (const svgEl of vectorSvgs) {
+            if (vectorSvgs.length > 0) {
                 try {
-                    const clone = svgEl.cloneNode(true);
-                    const svgStyle = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+                    const svgNS = 'http://www.w3.org/2000/svg';
+                    const composite = document.createElementNS(svgNS, 'svg');
+                    composite.setAttribute('xmlns', svgNS);
+                    composite.setAttribute('width', String(snapW));
+                    composite.setAttribute('height', String(snapH));
+                    composite.setAttribute('viewBox', `${originX} 0 ${cssW} ${cssH}`);
+                    const svgStyle = document.createElementNS(svgNS, 'style');
                     svgStyle.textContent = '.vector-path{fill:none;stroke-linecap:round;stroke-linejoin:round;}';
-                    clone.insertBefore(svgStyle, clone.firstChild);
-                    clone.setAttribute('width', String(snapW));
-                    clone.setAttribute('height', String(snapH));
-                    clone.setAttribute('viewBox', `${originX} 0 ${cssW} ${cssH}`);
-                    const xml = new XMLSerializer().serializeToString(clone);
-                    const img = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml));
+                    composite.appendChild(svgStyle);
+                    for (const svgEl of vectorSvgs) {
+                        const group = document.createElementNS(svgNS, 'g');
+                        for (const child of svgEl.childNodes) {
+                            group.appendChild(child.cloneNode(true));
+                        }
+                        composite.appendChild(group);
+                    }
+                    const xml = new XMLSerializer().serializeToString(composite);
+                    const img = await loadSvgMarkupImage(xml);
                     ctx.drawImage(img, 0, 0, snapW, snapH);
-                } catch (_) {}
+                } catch (_) {
+                    for (const svgEl of vectorSvgs) {
+                        try {
+                            const clone = svgEl.cloneNode(true);
+                            const svgStyle = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+                            svgStyle.textContent = '.vector-path{fill:none;stroke-linecap:round;stroke-linejoin:round;}';
+                            clone.insertBefore(svgStyle, clone.firstChild);
+                            clone.setAttribute('width', String(snapW));
+                            clone.setAttribute('height', String(snapH));
+                            clone.setAttribute('viewBox', `${originX} 0 ${cssW} ${cssH}`);
+                            const xml = new XMLSerializer().serializeToString(clone);
+                            const img = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml));
+                            ctx.drawImage(img, 0, 0, snapW, snapH);
+                        } catch (__) {}
+                    }
+                }
             }
 
             // 2. 视野内的文本块（含 KaTeX 公式、TikZ 图）、高亮、标记与气泡锚点
@@ -384,7 +433,7 @@
                     }
 
                     const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" width="${snapW}" height="${snapH}" viewBox="0 0 ${cssW} ${cssH}"><foreignObject x="0" y="0" width="${cssW}" height="${cssH}">${new XMLSerializer().serializeToString(host)}</foreignObject></svg>`;
-                    const img = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgMarkup));
+                    const img = await loadSvgMarkupImage(svgMarkup);
                     ctx.drawImage(img, 0, 0, snapW, snapH);
                     drawnByForeignObject = true;
                 } catch (_) {}
@@ -422,7 +471,6 @@
         ctx.restore();
 
         const webpQuality = isRemote ? 0.72 : 0.85;
-        let out = '';
         try {
             if (typeof canvas.toBlob === 'function') {
                 let blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', webpQuality));
@@ -447,7 +495,9 @@
                 try { out = canvas.toDataURL('image/png'); } catch (__) {}
             }
         }
-        canvas.width = canvas.height = 0;
+        } finally {
+            canvas.width = canvas.height = 0;
+        }
         if (out) {
             lastSnapshotLayout = { page: pageNum, pageW, cssH, scale, withPdf: includePdf };
         }
@@ -459,11 +509,20 @@
         const wrapper = document.getElementById(`page-wrapper-${pageNum}`);
         const canvas = wrapper?.querySelector('.sidecar-ink-canvas');
         if (!canvas) return;
+        if (!isSidecarShown()) {
+            PhoneHandwriting.releaseCanvasCache?.(canvas);
+            if (canvas.width > 0 || canvas.height > 0) {
+                canvas.width = 0;
+                canvas.height = 0;
+            }
+            return;
+        }
         const board = pageDocs.get(pageNum);
         const liveStrokes = phone?.getLiveStrokes?.({ scene: 'sidecar', sidecarPage: pageNum }) || [];
         if (liveStrokes.length > 0) livePages.add(pageNum);
         else livePages.delete(pageNum);
         if (!board?.strokes?.length && !liveStrokes.length) {
+            PhoneHandwriting.releaseCanvasCache?.(canvas);
             if (canvas.width > 0 || canvas.height > 0) {
                 canvas.width = 0;
                 canvas.height = 0;
@@ -484,7 +543,8 @@
                 }
             }
         }
-        PhoneHandwriting.drawMapped(canvas, effectiveBoard, { ...options, withPdf, liveStrokes });
+        const preserveSize = Boolean(typeof state !== 'undefined' && state.isZooming && canvas.width > 0 && canvas.height > 0);
+        PhoneHandwriting.drawMapped(canvas, effectiveBoard, { ...options, withPdf, liveStrokes, preserveSize });
     }
 
     function scheduleDrawPageInk(pageNum) {
@@ -558,10 +618,13 @@
         }
         if (metaEl) {
             const isSel = entry.scope === 'selection';
-            metaEl.hidden = !isSel;
+            if (metaEl.hidden !== !isSel) metaEl.hidden = !isSel;
             if (isSel) {
                 const countTxt = entry.strokeCount > 0 ? `（${entry.strokeCount} 笔）` : '';
-                metaEl.innerHTML = `<i class="ph ph-selection"></i><span>框选识别${countTxt} · 置入仅替换所选笔迹</span>`;
+                if (metaEl.dataset.metaKey !== countTxt) {
+                    metaEl.dataset.metaKey = countTxt;
+                    metaEl.innerHTML = `<i class="ph ph-selection"></i><span>框选识别${countTxt} · 置入仅替换所选笔迹</span>`;
+                }
             }
         }
         if (stampBtn) {
@@ -836,54 +899,77 @@
 
         const pairBtn = $('pair');
         if (pairBtn) {
-            pairBtn.dataset.online = String(phoneOnline);
+            const onlineStr = String(phoneOnline);
+            if (pairBtn.dataset.online !== onlineStr) pairBtn.dataset.online = onlineStr;
             const txt = pairBtn.querySelector('.sidecar-hw-pair-text');
-            if (txt) txt.textContent = phoneOnline ? `已连 · P${activePage}` : `扫码 · P${activePage}`;
-            pairBtn.title = phoneOnline ? '手机已连接（点击查看二维码或切换网络）' : '点击显示配对二维码';
+            const nextPairTxt = phoneOnline ? `已连 · P${activePage}` : `扫码 · P${activePage}`;
+            if (txt && txt.textContent !== nextPairTxt) txt.textContent = nextPairTxt;
+            const nextPairTitle = phoneOnline ? '手机已连接（点击查看二维码或切换网络）' : '点击显示配对二维码';
+            if (pairBtn.title !== nextPairTitle) pairBtn.title = nextPairTitle;
         }
 
         const pdfBtn = $('pdf');
         if (pdfBtn) {
-            pdfBtn.setAttribute('aria-pressed', String(withPdf));
-            pdfBtn.title = withPdf ? '关闭 PDF 同步，仅显示草稿' : '在手机上并排显示 PDF 和草稿';
+            const pdfPressed = String(withPdf);
+            if (pdfBtn.getAttribute('aria-pressed') !== pdfPressed) pdfBtn.setAttribute('aria-pressed', pdfPressed);
+            const nextPdfTitle = withPdf ? '关闭 PDF 同步，仅显示草稿' : '在手机上并排显示 PDF 和草稿';
+            if (pdfBtn.title !== nextPdfTitle) pdfBtn.title = nextPdfTitle;
         }
 
         const followBtn = $('follow');
         if (followBtn) {
-            followBtn.setAttribute('aria-pressed', String(autoFollow));
+            const followStr = String(autoFollow);
+            if (followBtn.getAttribute('aria-pressed') !== followStr) followBtn.setAttribute('aria-pressed', followStr);
             followBtn.classList.toggle('is-pinned', !autoFollow);
-            followBtn.innerHTML = `<i class="ph ${autoFollow ? 'ph-arrows-down-up' : 'ph-push-pin'}"></i>`;
-            followBtn.title = autoFollow
+            if (followBtn.dataset.iconState !== followStr) {
+                followBtn.dataset.iconState = followStr;
+                followBtn.innerHTML = `<i class="ph ${autoFollow ? 'ph-arrows-down-up' : 'ph-push-pin'}"></i>`;
+            }
+            const nextFollowTitle = autoFollow
                 ? '跟随翻页已开启：滚动阅读器时手机自动跟到当前页草稿纸（点击锁定本页）'
                 : `已锁定第 ${activePage} 页草稿纸：滚动查阅其他页时手机保持在本页（点击恢复跟随）`;
+            if (followBtn.title !== nextFollowTitle) followBtn.title = nextFollowTitle;
         }
 
         const strokesExist = hasStrokes(activePage);
         const recognizing = !!phone?.state?.recognizing;
         const myRecognizing = recognizing && (!phone?.state?.recognizingTarget || phone.state.recognizingTarget === 'sidecar');
         const clearBtn = $('clear');
-        if (clearBtn) clearBtn.disabled = !strokesExist || recognizing;
+        if (clearBtn) {
+            const nextClearDisabled = !strokesExist || recognizing;
+            if (clearBtn.disabled !== nextClearDisabled) clearBtn.disabled = nextClearDisabled;
+        }
         const recogBtn = $('recognize');
         if (recogBtn) {
-            recogBtn.disabled = myRecognizing ? false : (!strokesExist || recognizing);
-            recogBtn.classList.toggle('is-selecting', regionSelectMode && !recognizing);
-            recogBtn.setAttribute('aria-pressed', String(regionSelectMode && !recognizing));
-            const modelName = window.ReaderModelLabels?.name('whiteboard', false);
-            if (myRecognizing) {
-                recogBtn.title = '正在识别手写草稿（再点一次取消）';
-                recogBtn.setAttribute('aria-label', '取消识别');
-                recogBtn.innerHTML = `<i class="ph ph-spinner ph-spin"></i>`;
-            } else if (regionSelectMode) {
-                recogBtn.title = '手动框选识别中：拖动矩形框选范围，或在手机上自由圈选（点击或按 Esc 退出）';
-                recogBtn.setAttribute('aria-label', '退出手动框选识别模式');
-                recogBtn.innerHTML = `<i class="ph ph-selection"></i>`;
-            } else {
-                recogBtn.title = modelName
-                    ? `左键识别整页手写为 LaTeX 段落，右键进入手动框选识别（模型：${modelName}）`
-                    : '左键识别整页手写为 LaTeX 段落，右键进入手动框选识别';
-                recogBtn.setAttribute('aria-label', '手写转 LaTeX（右键框选识别）');
-                recogBtn.innerHTML = `<i class="ph ph-sparkle"></i>`;
+            const nextRecogDisabled = myRecognizing ? false : (!strokesExist || recognizing);
+            if (recogBtn.disabled !== nextRecogDisabled) recogBtn.disabled = nextRecogDisabled;
+            const isSel = regionSelectMode && !recognizing;
+            recogBtn.classList.toggle('is-selecting', isSel);
+            const selStr = String(isSel);
+            if (recogBtn.getAttribute('aria-pressed') !== selStr) recogBtn.setAttribute('aria-pressed', selStr);
+            const modelName = window.ReaderModelLabels?.name('whiteboard', false) || '';
+            const recogVisualState = myRecognizing ? 'spin' : (regionSelectMode ? 'select' : 'idle');
+            if (recogBtn.dataset.recogState !== recogVisualState) {
+                recogBtn.dataset.recogState = recogVisualState;
+                if (recogVisualState === 'spin') {
+                    recogBtn.setAttribute('aria-label', '取消识别');
+                    recogBtn.innerHTML = `<i class="ph ph-spinner ph-spin"></i>`;
+                } else if (recogVisualState === 'select') {
+                    recogBtn.setAttribute('aria-label', '退出手动框选识别模式');
+                    recogBtn.innerHTML = `<i class="ph ph-selection"></i>`;
+                } else {
+                    recogBtn.setAttribute('aria-label', '手写转 LaTeX（右键框选识别）');
+                    recogBtn.innerHTML = `<i class="ph ph-sparkle"></i>`;
+                }
             }
+            const nextRecogTitle = myRecognizing
+                ? '正在识别手写草稿（再点一次取消）'
+                : (regionSelectMode
+                    ? '手动框选识别中：拖动矩形框选范围，或在手机上自由圈选（点击或按 Esc 退出）'
+                    : (modelName
+                        ? `左键识别整页手写为 LaTeX 段落，右键进入手动框选识别（模型：${modelName}）`
+                        : '左键识别整页手写为 LaTeX 段落，右键进入手动框选识别'));
+            if (recogBtn.title !== nextRecogTitle) recogBtn.title = nextRecogTitle;
         }
         updateResultUI();
     }
@@ -1353,6 +1439,14 @@
         const { w, h } = worldSizeForPage(targetPage);
         const existing = pageDocs.get(targetPage);
         if (existing) { existing.w = w; existing.h = h; }
+        // 若主阅读器正在为目标页渲染高清 PDF 位图，先短暂让路等其落盘后再复用位图，避免并行二次渲染抢占主线程。
+        if (withPdf && typeof pageRenderJobs !== 'undefined') {
+            const activeJob = pageRenderJobs.get(targetPage);
+            if (activeJob?.promise) {
+                await Promise.race([activeJob.promise.catch(() => {}), new Promise(r => setTimeout(r, 320))]);
+                if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id) return;
+            }
+        }
         let bgImage;
         try {
             bgImage = await captureSidecarSnapshot(targetPage);
@@ -1511,34 +1605,67 @@
     }
 
     function onPageLayout(pageNum, wrapper) {
+        // 缩放手势期间直接由 GPU 合成器拉伸现有笔迹位图，避免逐帧销毁/重建大画布与重绘全页笔迹。
+        if (typeof state !== 'undefined' && state.isZooming) return;
         if (pageDocs.has(pageNum) || livePages.has(pageNum)) {
             scheduleDrawPageInk(pageNum);
         }
-        if (sidecarActive && pageNum === activePage && !state.isZooming && lastSnapshotLayout?.page === pageNum) {
+        if (sidecarActive && pageNum === activePage && lastSnapshotLayout?.page === pageNum) {
             const pageW = parseFloat(wrapper?.style.width) || 0;
             const cssH = parseFloat(wrapper?.style.height) || 0;
             if (pageW > 0 && cssH > 0 && (Math.abs(pageW - lastSnapshotLayout.pageW) > 1 || Math.abs(cssH - lastSnapshotLayout.cssH) > 1)) {
-                notifyAnnotationsChanged(pageNum);
+                const hasAnnos = Array.isArray(state.annotations?.[pageNum]) && state.annotations[pageNum].length > 0;
+                if (withPdf || hasAnnos || lastSnapshotLayout.withPdf !== withPdf) {
+                    notifyAnnotationsChanged(pageNum);
+                }
             }
         }
     }
 
+    function redrawAllVisible() {
+        if (!isSidecarShown()) return;
+        const targets = new Set();
+        if (typeof pageWrappers !== 'undefined') {
+            for (const p of pageWrappers.keys()) {
+                if (pageDocs.has(p) || livePages.has(p)) targets.add(p);
+            }
+        } else {
+            for (const p of pageDocs.keys()) targets.add(p);
+            for (const p of livePages) targets.add(p);
+        }
+        for (const p of targets) scheduleDrawPageInk(p);
+    }
+
     function onZoomSettled() {
+        redrawAllVisible();
         if (!sidecarActive || !activePage || !currentDocLoaded()) return;
         const wrapper = document.getElementById(`page-wrapper-${activePage}`);
         const pageW = parseFloat(wrapper?.style.width) || 0;
         const cssH = parseFloat(wrapper?.style.height) || 0;
-        if (!lastSnapshotLayout || lastSnapshotLayout.page !== activePage
+        const layoutChanged = !lastSnapshotLayout || lastSnapshotLayout.page !== activePage
             || Math.abs(pageW - lastSnapshotLayout.pageW) > 1
-            || Math.abs(cssH - lastSnapshotLayout.cssH) > 1) {
-            notifyAnnotationsChanged(activePage);
+            || Math.abs(cssH - lastSnapshotLayout.cssH) > 1;
+        if (layoutChanged) {
+            const hasAnnos = Array.isArray(state.annotations?.[activePage]) && state.annotations[activePage].length > 0;
+            if (withPdf || hasAnnos || !lastSnapshotLayout || lastSnapshotLayout.page !== activePage || lastSnapshotLayout.withPdf !== withPdf) {
+                notifyAnnotationsChanged(activePage);
+            }
         }
+    }
+
+    function releasePageInkCanvas(wrapper) {
+        const canvas = wrapper?.querySelector?.('.sidecar-ink-canvas');
+        if (!canvas) return;
+        PhoneHandwriting.releaseCanvasCache?.(canvas);
+        if (canvas.width !== 0) canvas.width = 0;
+        if (canvas.height !== 0) canvas.height = 0;
     }
 
     function unmountWrapper(wrapper) {
         const canvas = wrapper?.querySelector?.('.sidecar-ink-canvas');
         if (canvas) {
             inkResizeObserver?.unobserve(canvas);
+            PhoneHandwriting.releaseCanvasCache?.(canvas);
             canvas.width = 0;
             canvas.height = 0;
         }
@@ -1552,10 +1679,11 @@
 
     function notifyAnnotationsChanged(pageNum) {
         if (!sidecarActive || Number(pageNum) !== activePage) return;
+        if (typeof state !== 'undefined' && state.isZooming) return;
         clearTimeout(bgRefreshTimer);
         bgRefreshTimer = setTimeout(() => {
             bgRefreshTimer = 0;
-            if (sidecarActive && Number(pageNum) === activePage) {
+            if (sidecarActive && Number(pageNum) === activePage && !(typeof state !== 'undefined' && state.isZooming)) {
                 syncActivePageToPhone(false);
             }
         }, 180);
@@ -1583,16 +1711,19 @@
                 pausedByFold = lastPage > 0;
                 deactivate(true);
             }
+            if (typeof pageWrappers !== 'undefined') {
+                for (const wrapper of pageWrappers.values()) releasePageInkCanvas(wrapper);
+            }
         } else if (pausedByFold && currentDocLoaded()) {
             pausedByFold = false;
             const target = (state.currentPhysicalPage >= 1 && state.currentPhysicalPage <= state.pdfDoc.numPages)
                 ? state.currentPhysicalPage
                 : 1;
             activatePage(target);
+            redrawAllVisible();
         } else {
-            // 展开时重绘已存在的各页笔迹（隐藏期间 getBoundingClientRect 可能未刷新）
-            const pagesToRedraw = new Set([...pageDocs.keys(), ...livePages]);
-            for (const p of pagesToRedraw) scheduleDrawPageInk(p);
+            // 展开时重绘已存在的各页笔迹（隐藏期间已释放位图以节省显存）
+            redrawAllVisible();
             updateTriggersAndDock();
         }
     }
@@ -1654,6 +1785,8 @@
         mountPage,
         onPageLayout,
         onZoomSettled,
+        redrawAllVisible,
+        releasePageInkCanvas,
         unmountWrapper,
         notifyAnnotationsChanged,
         onCurrentPageChanged,

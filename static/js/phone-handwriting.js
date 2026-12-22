@@ -483,11 +483,16 @@
         }
         refresh() {
             if (this.pollGeneration === this.generation) { this.refreshPending = true; return; }
-            this.poll(this.generation);
+            this.poll(this.generation, true);
         }
-        async poll(generation) {
+        async poll(generation, force = false) {
             if (generation !== this.generation || !this.id) return;
             if (this.pollGeneration === generation) return;
+            if (!force && !this.refreshPending && typeof state !== 'undefined' && (state.isZooming || window.isHandDragBusy?.())) {
+                clearTimeout(this.timer);
+                this.timer = setTimeout(() => this.poll(generation, false), 160);
+                return;
+            }
             clearTimeout(this.timer); this.timer = null; this.pollGeneration = generation;
             try {
                 const payload = { action: 'state', session: this.id, engine: this.engine(), rev: this.state.rev,
@@ -648,34 +653,158 @@
             }
         };
     }
+    const pairingRenderCache = new WeakMap();
     function renderPairing(session, info, { qr, link, modes, hint, retry, placeholder }) {
         info ||= { connection: session.connection, status: 'starting', urls: [], qr: '', message: '正在生成配对码…' };
-        qr.hidden = !info.qr;
-        if (info.qr && qr.getAttribute('src') !== info.qr) qr.src = info.qr;
-        if (info.urls?.[0]) link.href = info.urls[0];
-        else link.removeAttribute('href');
-        link.setAttribute('aria-disabled', String(!info.urls?.[0]));
+        const qrSrc = info.qr || '';
+        const url = info.urls?.[0] || '';
+        const conn = info.connection || session.connection;
+        const switching = !!session.switching;
+        const status = info.status || 'ready';
+        const message = info.message || '手机与电脑连接同一 Wi-Fi 后扫码';
+        const prev = qr ? pairingRenderCache.get(qr) : null;
+        if (prev && prev.qrSrc === qrSrc && prev.url === url && prev.conn === conn
+            && prev.switching === switching && prev.status === status && prev.message === message) {
+            return;
+        }
+        if (qr) pairingRenderCache.set(qr, { qrSrc, url, conn, switching, status, message });
+        if (qr.hidden !== !qrSrc) qr.hidden = !qrSrc;
+        if (qrSrc && qr.getAttribute('src') !== qrSrc) qr.src = qrSrc;
+        if (url) {
+            if (link.getAttribute('href') !== url) link.href = url;
+        } else if (link.hasAttribute('href')) {
+            link.removeAttribute('href');
+        }
+        const disabledStr = String(!url);
+        if (link.getAttribute('aria-disabled') !== disabledStr) link.setAttribute('aria-disabled', disabledStr);
         modes.querySelectorAll('[data-connection]').forEach(button => {
-            button.setAttribute('aria-pressed', String(button.dataset.connection === (info.connection || session.connection)));
-            button.disabled = session.switching;
+            const pressedStr = String(button.dataset.connection === conn);
+            if (button.getAttribute('aria-pressed') !== pressedStr) button.setAttribute('aria-pressed', pressedStr);
+            if (button.disabled !== switching) button.disabled = switching;
         });
-        hint.textContent = info.message || '手机与电脑连接同一 Wi-Fi 后扫码';
-        hint.dataset.status = info.status || 'ready';
-        retry.hidden = info.status !== 'error'; retry.disabled = session.switching;
+        if (hint.textContent !== message) hint.textContent = message;
+        if (hint.dataset.status !== status) hint.dataset.status = status;
+        const retryHidden = status !== 'error';
+        if (retry.hidden !== retryHidden) retry.hidden = retryHidden;
+        if (retry.disabled !== switching) retry.disabled = switching;
         if (placeholder) {
-            placeholder.hidden = !!info.qr;
+            const phHidden = !!qrSrc;
+            if (placeholder.hidden !== phHidden) placeholder.hidden = phHidden;
             const label = placeholder.querySelector('span');
             if (label) {
-                label.textContent = info.status === 'error'
+                const nextText = status === 'error'
                     ? '连接未就绪'
-                    : info.status === 'verifying'
+                    : status === 'verifying'
                         ? '校验连通性…'
                         : '生成配对码…';
+                if (label.textContent !== nextText) label.textContent = nextText;
             }
         }
     }
+    // 严格限制每张手写预览/草稿笔迹画布的 GPU 纹理体积，并限制全局离线静态缓存层数量（LRU），
+    // 防止高倍率缩放或长时连续手写耗尽显存并触发浏览器 GPU 进程重启（黑屏闪动 + 画布清空）。
+    const INK_MAX_SIDE = 3072;
+    const INK_MAX_BYTES = 16 * 1024 * 1024;
+    const INK_SPREAD_MAX_BYTES = 20 * 1024 * 1024;
+    const MAX_STATIC_CACHE_LAYERS = 2;
     const drawStaticCache = new WeakMap();
     const mappedStaticCache = new WeakMap();
+    const mappedLiveOnlyState = new WeakMap();
+    const staticCacheLru = new Set();
+    let staticCacheGeneration = 1;
+
+    function computeBoundedCanvasSize(cssW, cssH, dpr, maxSide = INK_MAX_SIDE, maxBytes = INK_MAX_BYTES) {
+        if (!(cssW > 0 && cssH > 0) || !Number.isFinite(cssW * cssH)) return null;
+        const safeDpr = Math.max(1, Number(dpr) || 1);
+        const idealW = cssW * safeDpr;
+        const idealH = cssH * safeDpr;
+        let ratio = 1;
+        const maxDim = Math.max(idealW, idealH);
+        if (maxDim > maxSide) ratio = Math.min(ratio, maxSide / maxDim);
+        const idealBytes = idealW * idealH * 4;
+        if (idealBytes > maxBytes) ratio = Math.min(ratio, Math.sqrt(maxBytes / idealBytes));
+        const w = Math.max(1, Math.round(idealW * ratio));
+        const h = Math.max(1, Math.round(idealH * ratio));
+        return { w, h, scaleX: w / cssW, scaleY: h / cssH };
+    }
+
+    function clearStaticCacheEntry(cache) {
+        if (!cache) return;
+        staticCacheLru.delete(cache);
+        if (cache.layer) {
+            if (cache.layer.width !== 0) cache.layer.width = 0;
+            if (cache.layer.height !== 0) cache.layer.height = 0;
+        }
+        cache.geomKey = '';
+        cache.count = 0;
+        cache.hash = 0;
+        cache.canvasSynced = false;
+        cache.prevDynamicRect = null;
+        cache.gen = 0;
+    }
+
+    function touchStaticCache(cache) {
+        staticCacheLru.delete(cache);
+        staticCacheLru.add(cache);
+        while (staticCacheLru.size > MAX_STATIC_CACHE_LAYERS) {
+            const oldest = staticCacheLru.values().next().value;
+            if (oldest === cache) break;
+            clearStaticCacheEntry(oldest);
+        }
+    }
+
+    function releaseCanvasCache(canvas) {
+        if (!canvas) return;
+        clearStaticCacheEntry(mappedStaticCache.get(canvas));
+        clearStaticCacheEntry(drawStaticCache.get(canvas));
+        mappedLiveOnlyState.delete(canvas);
+    }
+
+    function invalidateAllCaches() {
+        staticCacheGeneration++;
+        for (const cache of [...staticCacheLru]) {
+            clearStaticCacheEntry(cache);
+        }
+        staticCacheLru.clear();
+    }
+
+    function computeStrokesPxRect(list, originPx, worldToPxX, worldToPxY, targetW, targetH) {
+        if (!Array.isArray(list) || !list.length) return null;
+        let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+        for (let i = 0; i < list.length; i++) {
+            const st = list[i];
+            const b = getStrokeBBox(st);
+            if (!b) continue;
+            const lw = Math.max(0.35, (Number(st.w) || 3) * worldToPxX);
+            const padX = Math.max(8, Math.ceil(lw * 0.75 + 6));
+            const padY = Math.max(8, Math.ceil(Math.max(0.35, (Number(st.w) || 3) * worldToPxY) * 0.75 + 6));
+            const x0 = originPx + b.left * worldToPxX - padX;
+            const y0 = b.top * worldToPxY - padY;
+            const x1 = originPx + b.right * worldToPxX + padX;
+            const y1 = b.bottom * worldToPxY + padY;
+            if (x0 < left) left = x0;
+            if (y0 < top) top = y0;
+            if (x1 > right) right = x1;
+            if (y1 > bottom) bottom = y1;
+        }
+        if (!Number.isFinite(left)) return null;
+        const cx0 = Math.max(0, Math.floor(left));
+        const cy0 = Math.max(0, Math.floor(top));
+        const cx1 = Math.min(targetW, Math.ceil(right));
+        const cy1 = Math.min(targetH, Math.ceil(bottom));
+        if (cx1 <= cx0 || cy1 <= cy0) return null;
+        return { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 };
+    }
+
+    function unionPxRects(a, b) {
+        if (!a) return b;
+        if (!b) return a;
+        const x0 = Math.min(a.x, b.x);
+        const y0 = Math.min(a.y, b.y);
+        const x1 = Math.max(a.x + a.w, b.x + b.w);
+        const y1 = Math.max(a.y + a.h, b.y + b.h);
+        return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    }
 
     function getStrokeBBox(st) {
         const pts = st?.p;
@@ -845,19 +974,26 @@
         // Tight-fit padding is measured in CSS pixels so it stays small at every zoom level.
         padding = Math.min(padding, Math.min(r.width, r.height) / 4);
         const dpr = devicePixelRatio || 1;
+        const sized = computeBoundedCanvasSize(r.width, r.height, dpr, INK_MAX_SIDE, INK_MAX_BYTES);
+        if (!sized) return;
         const rawScale = Math.min((r.width - padding * 2) / Math.max(1, frame.w), (r.height - padding * 2) / Math.max(1, frame.h));
         const scale = Math.max(0.01, Math.min(4, Number.isFinite(rawScale) ? rawScale : 1));
-        const targetW = Math.round(r.width * dpr), targetH = Math.round(r.height * dpr);
+        const targetW = sized.w, targetH = sized.h;
+        const scaleX = sized.scaleX, scaleY = sized.scaleY;
         if (canvas.width !== targetW) canvas.width = targetW;
         if (canvas.height !== targetH) canvas.height = targetH;
         const ctx = canvas.getContext('2d');
+        if (!ctx || ctx.isContextLost?.()) {
+            clearStaticCacheEntry(drawStaticCache.get(canvas));
+            return;
+        }
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         const tx = (r.width - frame.w * scale) / 2;
         const ty = (r.height - frame.h * scale) / 2;
         const bgOuter = whole && !board.infinite ? '#f1f5f9' : 'white';
 
         const applyBoardTransform = (targetCtx) => {
-            targetCtx.scale(dpr, dpr);
+            targetCtx.scale(scaleX, scaleY);
             targetCtx.translate(tx, ty);
             targetCtx.scale(scale, scale);
             targetCtx.translate(-frame.x, -frame.y);
@@ -870,7 +1006,7 @@
 
         const paintBaseBackground = (targetCtx) => {
             targetCtx.save();
-            targetCtx.scale(dpr, dpr);
+            targetCtx.scale(scaleX, scaleY);
             targetCtx.fillStyle = bgOuter;
             targetCtx.fillRect(0, 0, r.width, r.height);
             targetCtx.translate(tx, ty);
@@ -884,24 +1020,30 @@
         const useStaticCache = liveList ? (strokes.length > 0) : (strokes.length > 1);
         if (useStaticCache) {
             const completedCount = liveList ? strokes.length : (strokes.length - 1);
-            const geomKey = `${targetW}x${targetH}|${dpr}|${bgOuter}|${board.infinite ? 1 : 0}|${boardW}x${boardH}|${tx.toFixed(2)},${ty.toFixed(2)},${frame.x.toFixed(2)},${frame.y.toFixed(2)},${scale.toFixed(5)}`;
+            const geomKey = `${targetW}x${targetH}|${scaleX.toFixed(4)}x${scaleY.toFixed(4)}|${bgOuter}|${board.infinite ? 1 : 0}|${boardW}x${boardH}|${tx.toFixed(2)},${ty.toFixed(2)},${frame.x.toFixed(2)},${frame.y.toFixed(2)},${scale.toFixed(5)}`;
             let prevHash = 2166136261;
             for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
             const fullHash = hashStrokeStep(prevHash, strokes[completedCount - 1]);
 
             let cache = drawStaticCache.get(canvas);
             if (!cache) {
-                cache = { layer: document.createElement('canvas'), geomKey: '', count: 0, hash: 0 };
+                cache = { layer: document.createElement('canvas'), geomKey: '', count: 0, hash: 0, gen: 0 };
                 drawStaticCache.set(canvas, cache);
             }
             const layer = cache.layer;
+            const layerRealloc = layer.width !== targetW || layer.height !== targetH || cache.gen !== staticCacheGeneration;
             if (layer.width !== targetW) layer.width = targetW;
             if (layer.height !== targetH) layer.height = targetH;
             const lctx = layer.getContext('2d');
+            if (!lctx || lctx.isContextLost?.()) {
+                clearStaticCacheEntry(cache);
+                return;
+            }
+            touchStaticCache(cache);
 
-            if (cache.geomKey === geomKey && cache.count === completedCount && cache.hash === fullHash) {
+            if (!layerRealloc && cache.geomKey === geomKey && cache.count === completedCount && cache.hash === fullHash) {
                 // Static completed strokes unchanged
-            } else if (cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.hash === prevHash) {
+            } else if (!layerRealloc && cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.hash === prevHash) {
                 lctx.save();
                 lctx.setTransform(1, 0, 0, 1, 0, 0);
                 applyBoardTransform(lctx);
@@ -920,6 +1062,7 @@
                 cache.geomKey = geomKey;
                 cache.count = completedCount;
                 cache.hash = fullHash;
+                cache.gen = staticCacheGeneration;
             }
 
             ctx.clearRect(0, 0, targetW, targetH);
@@ -935,6 +1078,7 @@
             return;
         }
 
+        if (drawStaticCache.has(canvas)) clearStaticCacheEntry(drawStaticCache.get(canvas));
         ctx.clearRect(0, 0, targetW, targetH);
         paintBaseBackground(ctx);
         if (strokes.length === 1 || liveList) {
@@ -1016,17 +1160,23 @@
     async function copyBoardImage(board, options = {}) {
         const canvas = renderCroppedCanvas(board, options);
         if (!canvas) return { ok: false, empty: true, error: '画板暂无手写笔迹可复制' };
+        const width = canvas.width;
+        const height = canvas.height;
+        try {
+            const blob = await new Promise((resolve, reject) => {
+                canvas.toBlob(b => (b ? resolve(b) : reject(new Error('生成图片数据失败'))), 'image/png');
+            });
 
-        const blob = await new Promise((resolve, reject) => {
-            canvas.toBlob(b => (b ? resolve(b) : reject(new Error('生成图片数据失败'))), 'image/png');
-        });
+            if (!navigator.clipboard?.write || !window.ClipboardItem) {
+                throw new Error('当前环境不支持直接写入图片到剪贴板');
+            }
 
-        if (!navigator.clipboard?.write || !window.ClipboardItem) {
-            throw new Error('当前环境不支持直接写入图片到剪贴板');
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+            return { ok: true, width, height };
+        } finally {
+            canvas.width = 0;
+            canvas.height = 0;
         }
-
-        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-        return { ok: true, width: canvas.width, height: canvas.height };
     }
     function drawSingleMappedStroke(ctx, st, sx, sy, highlightSet, idx) {
         drawStroke(ctx, st, { sx, sy, eraserMode: 'destination-out', highlightSet, index: idx });
@@ -1034,52 +1184,95 @@
 
     function drawMapped(canvas, board, options = null) {
         if (!canvas) return;
-        const r = canvas.getBoundingClientRect();
-        if (!r.width || !r.height) return;
-        const dpr = devicePixelRatio || 1;
-        const targetW = Math.round(r.width * dpr), targetH = Math.round(r.height * dpr);
+        const strokes = board?.strokes || [];
+        const liveList = Array.isArray(options?.liveStrokes) && options.liveStrokes.length ? options.liveStrokes : null;
+        if (!strokes.length && !liveList) {
+            releaseCanvasCache(canvas);
+            if (canvas.width !== 0) canvas.width = 0;
+            if (canvas.height !== 0) canvas.height = 0;
+            return;
+        }
+
+        let cssW, cssH, targetW, targetH, scaleX, scaleY;
+        if (options?.preserveSize && canvas.width > 0 && canvas.height > 0) {
+            // 缩放手势进行中收到实时笔迹：复用现有位图尺寸与 GPU 纹理，零布局读取、零纹理重建。
+            targetW = canvas.width;
+            targetH = canvas.height;
+            cssW = targetW;
+            cssH = targetH;
+            scaleX = 1;
+            scaleY = 1;
+        } else {
+            const r = canvas.getBoundingClientRect();
+            if (!r.width || !r.height) return;
+            cssW = r.width;
+            cssH = r.height;
+            const dpr = devicePixelRatio || 1;
+            const maxBytes = options?.withPdf ? INK_SPREAD_MAX_BYTES : INK_MAX_BYTES;
+            const sized = computeBoundedCanvasSize(cssW, cssH, dpr, INK_MAX_SIDE, maxBytes);
+            if (!sized) return;
+            targetW = sized.w;
+            targetH = sized.h;
+            scaleX = sized.scaleX;
+            scaleY = sized.scaleY;
+        }
+
+        const resized = canvas.width !== targetW || canvas.height !== targetH;
         if (canvas.width !== targetW) canvas.width = targetW;
         if (canvas.height !== targetH) canvas.height = targetH;
         const ctx = canvas.getContext('2d');
+        if (!ctx || ctx.isContextLost?.()) {
+            releaseCanvasCache(canvas);
+            return;
+        }
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, targetW, targetH);
-        const strokes = board?.strokes || [];
-        const liveList = Array.isArray(options?.liveStrokes) && options.liveStrokes.length ? options.liveStrokes : null;
-        if (!strokes.length && !liveList) return;
+
         const bw = board?.w || liveList?.[0]?.docSize?.[0] || 1000;
         const bh = board?.h || liveList?.[0]?.docSize?.[1] || 1414;
-        const origin = options?.withPdf ? r.width / 2 : 0;
-        const sx = (r.width - origin) / bw, sy = r.height / bh;
-        const mapInk = context => context.setTransform(dpr, 0, 0, dpr, origin * dpr, 0);
+        const origin = options?.withPdf ? cssW / 2 : 0;
+        const sx = (cssW - origin) / bw, sy = cssH / bh;
+        const originPx = origin * scaleX;
+        const worldToPxX = sx * scaleX;
+        const worldToPxY = sy * scaleY;
+        const mapInk = context => context.setTransform(scaleX, 0, 0, scaleY, originPx, 0);
         const highlightSet = options?.highlightIndices instanceof Set ? options.highlightIndices : null;
 
         const useStaticCache = !highlightSet && !options?.highlightBounds && (liveList ? strokes.length > 0 : strokes.length > 1);
         if (useStaticCache) {
+            mappedLiveOnlyState.delete(canvas);
             const completedCount = liveList ? strokes.length : (strokes.length - 1);
-            const geomKey = `${targetW}x${targetH}|${dpr}|${bw}x${bh}|${origin}`;
+            const geomKey = `${targetW}x${targetH}|${options?.withPdf ? 1 : 0}|${bw}x${bh}`;
             let prevHash = 2166136261;
             for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
             const fullHash = hashStrokeStep(prevHash, strokes[completedCount - 1]);
 
             let cache = mappedStaticCache.get(canvas);
             if (!cache) {
-                cache = { layer: document.createElement('canvas'), geomKey: '', count: 0, hash: 0 };
+                cache = { layer: document.createElement('canvas'), geomKey: '', count: 0, hash: 0, gen: 0, canvasSynced: false, prevDynamicRect: null };
                 mappedStaticCache.set(canvas, cache);
             }
             const layer = cache.layer;
+            const layerRealloc = layer.width !== targetW || layer.height !== targetH || cache.gen !== staticCacheGeneration;
             if (layer.width !== targetW) layer.width = targetW;
             if (layer.height !== targetH) layer.height = targetH;
             const lctx = layer.getContext('2d');
+            if (!lctx || lctx.isContextLost?.()) {
+                clearStaticCacheEntry(cache);
+                return;
+            }
+            touchStaticCache(cache);
 
-            if (cache.geomKey === geomKey && cache.count === completedCount && cache.hash === fullHash) {
-                // Static completed strokes unchanged
-            } else if (cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.hash === prevHash) {
+            let staticUnchanged = false;
+            if (!layerRealloc && cache.geomKey === geomKey && cache.count === completedCount && cache.hash === fullHash) {
+                staticUnchanged = true;
+            } else if (!layerRealloc && cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.hash === prevHash) {
                 lctx.save();
                 mapInk(lctx);
                 drawSingleMappedStroke(lctx, strokes[completedCount - 1], sx, sy, null, completedCount - 1);
                 lctx.restore();
                 cache.count = completedCount;
                 cache.hash = fullHash;
+                cache.canvasSynced = false;
             } else {
                 lctx.setTransform(1, 0, 0, 1, 0, 0);
                 lctx.clearRect(0, 0, targetW, targetH);
@@ -1092,22 +1285,88 @@
                 cache.geomKey = geomKey;
                 cache.count = completedCount;
                 cache.hash = fullHash;
+                cache.gen = staticCacheGeneration;
+                cache.canvasSynced = false;
+                cache.prevDynamicRect = null;
             }
 
+            const dynamicList = liveList ? liveList : [strokes[completedCount]];
+            const currRect = computeStrokesPxRect(dynamicList, originPx, worldToPxX, worldToPxY, targetW, targetH);
+
+            // 实时笔迹高频增量更新：仅重绘脏矩形区域，避免 60fps 全画布大纹理拷贝打满 GPU 带宽。
+            if (!resized && staticUnchanged && cache.canvasSynced && cache.gen === staticCacheGeneration) {
+                const dirty = unionPxRects(cache.prevDynamicRect, currRect);
+                if (!dirty) return;
+                if (dirty.w * dirty.h < targetW * targetH * 0.55) {
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.rect(dirty.x, dirty.y, dirty.w, dirty.h);
+                    ctx.clip();
+                    ctx.clearRect(dirty.x, dirty.y, dirty.w, dirty.h);
+                    ctx.drawImage(layer, dirty.x, dirty.y, dirty.w, dirty.h, dirty.x, dirty.y, dirty.w, dirty.h);
+                    mapInk(ctx);
+                    for (let i = 0; i < dynamicList.length; i++) {
+                        drawSingleMappedStroke(ctx, dynamicList[i], sx, sy, null, completedCount + i);
+                    }
+                    ctx.restore();
+                    cache.prevDynamicRect = currRect;
+                    return;
+                }
+            }
+
+            ctx.clearRect(0, 0, targetW, targetH);
             ctx.drawImage(layer, 0, 0);
             ctx.save();
             mapInk(ctx);
-            if (liveList) {
-                for (let i = 0; i < liveList.length; i++) {
-                    drawSingleMappedStroke(ctx, liveList[i], sx, sy, null, completedCount + i);
-                }
-            } else {
-                drawSingleMappedStroke(ctx, strokes[completedCount], sx, sy, null, completedCount);
+            for (let i = 0; i < dynamicList.length; i++) {
+                drawSingleMappedStroke(ctx, dynamicList[i], sx, sy, null, completedCount + i);
             }
             ctx.restore();
+            cache.canvasSynced = true;
+            cache.gen = staticCacheGeneration;
+            cache.prevDynamicRect = currRect;
             return;
         }
 
+        const existingCache = mappedStaticCache.get(canvas);
+        if (existingCache) existingCache.canvasSynced = false;
+
+        // 空白页首笔实时书写同样走脏矩形局部清除，避免每帧清空整张画布。
+        if (!highlightSet && !options?.highlightBounds && strokes.length === 0 && liveList) {
+            const liveKey = `${targetW}x${targetH}|${options?.withPdf ? 1 : 0}|${bw}x${bh}`;
+            const prevState = mappedLiveOnlyState.get(canvas);
+            const currRect = computeStrokesPxRect(liveList, originPx, worldToPxX, worldToPxY, targetW, targetH);
+            if (!resized && prevState && prevState.gen === staticCacheGeneration && prevState.geomKey === liveKey) {
+                const dirty = unionPxRects(prevState.prevRect, currRect);
+                if (!dirty) return;
+                if (dirty.w * dirty.h < targetW * targetH * 0.55) {
+                    ctx.save();
+                    ctx.beginPath();
+                    ctx.rect(dirty.x, dirty.y, dirty.w, dirty.h);
+                    ctx.clip();
+                    ctx.clearRect(dirty.x, dirty.y, dirty.w, dirty.h);
+                    mapInk(ctx);
+                    for (let i = 0; i < liveList.length; i++) {
+                        drawSingleMappedStroke(ctx, liveList[i], sx, sy, null, i);
+                    }
+                    ctx.restore();
+                    prevState.prevRect = currRect;
+                    return;
+                }
+            }
+            ctx.clearRect(0, 0, targetW, targetH);
+            ctx.save();
+            mapInk(ctx);
+            for (let i = 0; i < liveList.length; i++) {
+                drawSingleMappedStroke(ctx, liveList[i], sx, sy, null, i);
+            }
+            ctx.restore();
+            mappedLiveOnlyState.set(canvas, { gen: staticCacheGeneration, geomKey: liveKey, prevRect: currRect });
+            return;
+        }
+
+        mappedLiveOnlyState.delete(canvas);
+        ctx.clearRect(0, 0, targetW, targetH);
         ctx.save();
         mapInk(ctx);
         for (let idx = 0; idx < strokes.length; idx++) {
@@ -1138,6 +1397,7 @@
     }
     function stop() {
         for (const s of sessions) s.close();
+        invalidateAllCaches();
     }
-    window.PhoneHandwriting = { Session, connect, drawStroke, draw, drawMapped, renderPairing, getStrokeBBox, getContentBounds, renderCroppedCanvas, copyBoardImage, stop };
+    window.PhoneHandwriting = { Session, connect, drawStroke, draw, drawMapped, renderPairing, getStrokeBBox, getContentBounds, renderCroppedCanvas, copyBoardImage, releaseCanvasCache, invalidateAllCaches, stop };
 })();
