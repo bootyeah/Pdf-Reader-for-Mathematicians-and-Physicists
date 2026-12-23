@@ -3428,48 +3428,81 @@
     function renderNodeTikz(targetEl, code) {
         const figure = document.createElement('div');
         figure.className = 'mm-tikz ignored-by-katex';
-        figure.textContent = '图形渲染中…';
         figure.setAttribute('role', 'status');
-        figure.setAttribute('aria-busy', 'true');
         targetEl.appendChild(figure);
 
         const loadToken = state.loadToken;
+        let attemptSeq = 0;
         // 编辑、撤销、重建树或切换文档后，旧编译结果不能改写当前节点。
-        const isCurrent = () => state.loadToken === loadToken && targetEl.contains(figure);
-        const showError = message => {
-            if (!isCurrent()) return;
-            figure.classList.add('mm-tikz-error');
-            figure.setAttribute('aria-busy', 'false');
-            figure.textContent = '图形渲染失败：' + message;
-            scheduleContentLayout();
-        };
-        const showResult = entry => {
-            if (!isCurrent() || entry.status === 'pending') return;
-            if (entry.status === 'error') {
-                showError(entry.error || '请检查 LaTeX 语法或本地引擎日志');
-                return;
-            }
-            const img = document.createElement('img');
-            img.alt = 'TikZ 图形';
-            img.draggable = false;
-            img.onload = () => {
-                if (!isCurrent() || !targetEl.isConnected) return;
-                // 沿用文本块的图形字号比例，由 CSS 限制在卡片宽度内。
-                img.style.width = (img.naturalWidth / 8) + 'em';
+        const isCurrent = seq => state.loadToken === loadToken && targetEl.contains(figure) && seq === attemptSeq;
+
+        const startCompile = (forceRefresh = false) => {
+            const seq = ++attemptSeq;
+            figure.classList.remove('mm-tikz-error');
+            figure.setAttribute('aria-busy', 'true');
+            figure.textContent = '图形渲染中…';
+
+            const showError = message => {
+                if (!isCurrent(seq)) return;
+                figure.classList.add('mm-tikz-error');
+                figure.setAttribute('aria-busy', 'false');
+                const msgSpan = document.createElement('span');
+                msgSpan.className = 'mm-tikz-error-text';
+                msgSpan.textContent = '图形渲染失败：' + message;
+                const retryBtn = document.createElement('button');
+                retryBtn.type = 'button';
+                retryBtn.className = 'tikz-retry-btn mm-tikz-retry-btn';
+                retryBtn.title = '重新渲染该 TikZ 图形';
+                retryBtn.setAttribute('aria-label', '刷新重新渲染 TikZ 图形');
+                retryBtn.innerHTML = '<i class="ph ph-arrows-clockwise" aria-hidden="true"></i><span>刷新</span>';
+                const stopBubble = ev => { ev.stopPropagation(); ev.preventDefault(); };
+                retryBtn.addEventListener('mousedown', stopBubble);
+                retryBtn.addEventListener('pointerdown', ev => ev.stopPropagation());
+                retryBtn.addEventListener('dblclick', stopBubble);
+                retryBtn.addEventListener('click', ev => {
+                    ev.stopPropagation();
+                    ev.preventDefault();
+                    startCompile(true);
+                });
+                figure.replaceChildren(msgSpan, retryBtn);
                 scheduleContentLayout();
             };
-            img.onerror = () => showError('图形加载失败，请检查本地引擎输出');
-            figure.setAttribute('aria-busy', 'false');
-            figure.replaceChildren(img);
-            img.src = entry.dataUrl;
-            scheduleContentLayout();
+
+            const showResult = entry => {
+                if (!isCurrent(seq) || entry.status === 'pending') return;
+                if (entry.status === 'error') {
+                    showError(entry.error || '请检查 LaTeX 语法或本地引擎日志');
+                    return;
+                }
+                const img = document.createElement('img');
+                img.alt = 'TikZ 图形';
+                img.draggable = false;
+                img.onload = () => {
+                    if (!isCurrent(seq) || !targetEl.isConnected) return;
+                    // 沿用文本块的图形字号比例，由 CSS 限制在卡片宽度内。
+                    img.style.width = (img.naturalWidth / 8) + 'em';
+                    scheduleContentLayout();
+                };
+                img.onerror = () => showError('图形加载失败，请点击刷新重试');
+                figure.classList.remove('mm-tikz-error');
+                figure.setAttribute('aria-busy', 'false');
+                figure.replaceChildren(img);
+                img.src = entry.dataUrl;
+                scheduleContentLayout();
+            };
+
+            // 与文本块共用环境配置、宏包、编译接口和缓存；重复节点合并编译请求。
+            const reqOpts = { extractBody: false, consumerEl: figure };
+            const onSettled = settled => {
+                if (targetEl.isConnected) showResult(settled);
+            };
+            const entry = (forceRefresh && typeof window.TikzRender.retryTikzSvg === 'function')
+                ? window.TikzRender.retryTikzSvg(code, reqOpts, onSettled)
+                : window.TikzRender.requestTikzSvg(code, reqOpts, onSettled);
+            showResult(entry);
         };
 
-        // 与文本块共用环境配置、宏包、编译接口和缓存；重复节点合并编译请求。
-        const entry = window.TikzRender.requestTikzSvg(code, { extractBody: false }, settled => {
-            if (targetEl.isConnected) showResult(settled);
-        });
-        showResult(entry);
+        startCompile(false);
     }
 
     function renderNodeContent(targetEl, text) {

@@ -11,6 +11,7 @@ import urllib.parse
 from app.services import (
     cloud_sync,
     formula_service,
+    tikz_compiler,
     video_service,
     online_video_service,
     bilibili_service,
@@ -423,7 +424,15 @@ def handle_render_tikz(handler):
         handler.wfile.write(body)
         return
 
-    svg_base64, error = handler.render_tikz_cached(tex_code)
+    parsed_query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
+    force_refresh = (
+        str(handler.headers.get('X-Tikz-Refresh') or '').strip().lower() in ('1', 'true', 'yes')
+        or parsed_query.get('refresh', [''])[0].strip().lower() in ('1', 'true', 'yes')
+    )
+    try:
+        svg_base64, error = handler.render_tikz_cached(tex_code, force_refresh=force_refresh)
+    except TypeError:
+        svg_base64, error = handler.render_tikz_cached(tex_code)
     if svg_base64:
         body = svg_base64.encode('utf-8')
         handler.send_response(200)
@@ -433,8 +442,10 @@ def handle_render_tikz(handler):
         handler.wfile.write(body)
     else:
         body = (error or 'LaTeX 编译失败').encode('utf-8')
+        retryable = tikz_compiler.is_retryable_error(error)
         handler.send_response(500)
         handler.send_header('Content-type', 'text/plain; charset=utf-8')
+        handler.send_header('X-Tikz-Retryable', '1' if retryable else '0')
         handler.send_header('Content-Length', str(len(body)))
         handler.end_headers()
         handler.wfile.write(body)

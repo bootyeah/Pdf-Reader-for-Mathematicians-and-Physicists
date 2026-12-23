@@ -7,15 +7,27 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 
 _TIKZ_CACHE = {}
 _TIKZ_CACHE_LOCK = threading.Lock()
 _TIKZ_INFLIGHT = {}
-_TIKZ_CACHE_MAX = 120
+_TIKZ_CACHE_MAX = 400
 _TIKZ_COMPILE_SLOTS = threading.Semaphore(2)
 _TIKZ_DISK_CACHE_VERSION = 'v1'
-_TIKZ_DISK_CACHE_MAX = 300
+_TIKZ_DISK_CACHE_MAX = 2000
 _TIKZ_DISK_CACHE_DIR = Path(__file__).resolve().parents[2] / '.latex-manager' / 'tikz_cache'
+_TIKZ_XELATEX_TIMEOUT = 45
+_TIKZ_DVISVGM_TIMEOUT = 30
+_TIKZ_TRANSIENT_RETRY_DELAY = 0.25
+
+_RETRYABLE_ERROR_PREFIXES = (
+    '编译超时',
+    '渲染异常',
+    'SVG 转换失败',
+    'LaTeX 引擎临时异常',
+    'LaTeX 编译未完成',
+)
 
 _ANCHOR_RE = re.compile(
     r'(?<![A-Za-z0-9_\\])\(\s*([A-Za-z][A-Za-z0-9_@-]*)(?:'
@@ -27,13 +39,33 @@ _PATH_CMD_RE = re.compile(r'\\(?:draw|path|fill|filldraw|clip|shade|shadedraw|no
 _BEGIN_END_RE = re.compile(r'\\(?:begin|end)\s*$')
 
 
+def is_retryable_error(error_text):
+    """区分可重试的瞬时/引擎异常与确定性的 LaTeX 语法错误。"""
+    msg = str(error_text or '').strip()
+    return any(msg.startswith(prefix) for prefix in _RETRYABLE_ERROR_PREFIXES)
+
+
+def _is_valid_svg_b64(svg_b64):
+    if not svg_b64 or not isinstance(svg_b64, str):
+        return False
+    try:
+        raw = base64.b64decode(svg_b64.encode('ascii'), validate=True)
+    except Exception:
+        return False
+    return b'<svg' in raw[:1024].lower() or b'<svg' in raw.lower()
+
+
 def _read_tikz_disk_cache(key):
     try:
         p = _TIKZ_DISK_CACHE_DIR / f'{key}.b64'
         if not p.is_file():
             return None
         data = p.read_text(encoding='ascii').strip()
-        if not data:
+        if not _is_valid_svg_b64(data):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
             return None
         try:
             os.utime(p, None)
@@ -45,14 +77,16 @@ def _read_tikz_disk_cache(key):
 
 
 def _write_tikz_disk_cache(key, svg_b64):
-    if not svg_b64:
+    if not _is_valid_svg_b64(svg_b64):
         return
+    tmp = None
     try:
         _TIKZ_DISK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         target = _TIKZ_DISK_CACHE_DIR / f'{key}.b64'
         tmp = _TIKZ_DISK_CACHE_DIR / f'{key}.{os.getpid()}.{threading.get_ident()}.tmp'
         tmp.write_text(svg_b64, encoding='ascii')
         os.replace(tmp, target)
+        tmp = None
         entries = list(_TIKZ_DISK_CACHE_DIR.glob('*.b64'))
         if len(entries) > _TIKZ_DISK_CACHE_MAX:
             entries.sort(key=lambda item: item.stat().st_mtime_ns if item.exists() else 0)
@@ -62,28 +96,91 @@ def _write_tikz_disk_cache(key, svg_b64):
                 except OSError:
                     pass
     except Exception:
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
-def _tikz_error_detail(log_path, limit=300):
-    """从 xelatex 的 .log 里挑出真正的报错行，给前端一句能看懂的提示。"""
+def _analyze_xelatex_log(log_path, limit=300):
+    """解析 xelatex 的 .log：返回 (是否为确定的 TeX/LaTeX 语法错误, 摘要文本)。"""
     try:
         with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
             text = f.read()
     except Exception:
-        return ''
+        return False, ''
     picked = []
     for raw in text.splitlines():
         line = raw.strip()
         if (line.startswith('!')
                 or 'Undefined control sequence' in line
-                or ('Package' in line and 'Error' in line)):
+                or ('Package' in line and 'Error' in line)
+                or 'LaTeX Error' in line
+                or 'Runaway argument' in line
+                or ('File `' in line and 'not found' in line)):
             picked.append(line)
         if len(picked) >= 3:
             break
-    if not picked:
-        picked = [l.strip() for l in text.strip().splitlines()[-3:] if l.strip()]
-    return ' '.join(' '.join(picked).split())[:limit]
+    if picked:
+        return True, ' '.join(' '.join(picked).split())[:limit]
+    tail = [l.strip() for l in text.strip().splitlines()[-3:] if l.strip()]
+    return False, ' '.join(' '.join(tail).split())[:limit]
+
+
+def _tikz_error_detail(log_path, limit=300):
+    """从 xelatex 的 .log 里挑出真正的报错行，给前端一句能看懂的提示。"""
+    _, detail = _analyze_xelatex_log(log_path, limit=limit)
+    return detail
+
+
+def _kill_process_tree(proc):
+    if proc is None:
+        return
+    try:
+        if os.name == 'nt':
+            subprocess.run(
+                ['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.communicate(timeout=2)
+    except Exception:
+        pass
+
+
+def _run_tool(cmd, cwd, timeout):
+    """运行外部 TeX/SVG 工具，捕获 stderr 并在超时时连同子进程树一起清理。"""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
+    try:
+        _, stderr_bytes = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        raise
+    stderr_text = (stderr_bytes or b'').decode('utf-8', errors='replace').strip()
+    return proc.returncode, stderr_text
+
+
+def _clean_stderr_excerpt(stderr_text, limit=240):
+    lines = [l.strip() for l in str(stderr_text or '').splitlines() if l.strip()]
+    if not lines:
+        return ''
+    return ' '.join(' '.join(lines[-2:]).split())[:limit]
 
 
 def _clean_tikz_segment(seg):
@@ -144,6 +241,7 @@ def render_latex_to_svg(tex_code):
     tex_code = normalize_tikz_anchors(tex_code)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tempdir:
         tex_path = os.path.join(tempdir, 'temp.tex')
+        pdf_path = os.path.join(tempdir, 'temp.pdf')
         svg_path = os.path.join(tempdir, 'temp.svg')
         log_path = os.path.join(tempdir, 'temp.log')
 
@@ -151,37 +249,44 @@ def render_latex_to_svg(tex_code):
             f.write(tex_code)
 
         try:
-            # 1. 调用 xelatex
-            subprocess.run(
-                ['xelatex', '-no-shell-escape', '-halt-on-error', '-interaction=nonstopmode', 'temp.tex'],
-                cwd=tempdir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                timeout=20,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-            )
+            # 1. 调用 xelatex：确定的 TeX 语法错误立即返回；非语法类瞬时异常自动重试一次
+            xelatex_cmd = ['xelatex', '-no-shell-escape', '-halt-on-error', '-interaction=nonstopmode', 'temp.tex']
+            for attempt in range(2):
+                rc, stderr_text = _run_tool(xelatex_cmd, cwd=tempdir, timeout=_TIKZ_XELATEX_TIMEOUT)
+                if rc == 0 and os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 0:
+                    break
+                has_syntax_err, detail = _analyze_xelatex_log(log_path)
+                if has_syntax_err:
+                    print("❌ LaTeX 编译失败：%s" % (detail or '请检查语法'))
+                    return None, detail or 'LaTeX 编译失败（请检查 TikZ 语法）'
+                if attempt == 0:
+                    time.sleep(_TIKZ_TRANSIENT_RETRY_DELAY)
+                    continue
+                err_hint = detail or _clean_stderr_excerpt(stderr_text) or '请点击刷新重试'
+                print("❌ LaTeX 引擎临时异常：%s" % err_hint)
+                return None, 'LaTeX 引擎临时异常：%s' % err_hint
 
-            # 2. 调用 dvisvgm
-            subprocess.run(
-                ['dvisvgm', '--pdf', 'temp.pdf', '--no-fonts', '-o', 'temp.svg'],
-                cwd=tempdir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                timeout=20,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-            )
+            # 2. 调用 dvisvgm：若文件锁或转换器瞬时失败，复用已生成的 temp.pdf 自动重试一次
+            dvisvgm_cmd = ['dvisvgm', '--pdf', 'temp.pdf', '--no-fonts', '-o', 'temp.svg']
+            last_svg_err = ''
+            for attempt in range(2):
+                rc, stderr_text = _run_tool(dvisvgm_cmd, cwd=tempdir, timeout=_TIKZ_DVISVGM_TIMEOUT)
+                if rc == 0 and os.path.isfile(svg_path) and os.path.getsize(svg_path) > 0:
+                    with open(svg_path, 'rb') as f:
+                        svg_data = f.read()
+                    if b'<svg' in svg_data[:1024].lower() or b'<svg' in svg_data.lower():
+                        return base64.b64encode(svg_data).decode('ascii'), ''
+                    last_svg_err = '生成的 SVG 内容为空或格式异常'
+                else:
+                    last_svg_err = _clean_stderr_excerpt(stderr_text) or ('dvisvgm 退出码 %s' % rc)
+                if attempt == 0:
+                    time.sleep(_TIKZ_TRANSIENT_RETRY_DELAY)
+                    continue
+                print("❌ SVG 转换失败：%s" % last_svg_err)
+                return None, 'SVG 转换失败：%s' % last_svg_err
 
-            # 3. 读取 SVG 并转为 Base64 发给前端
-            with open(svg_path, 'rb') as f:
-                svg_data = f.read()
-                return base64.b64encode(svg_data).decode('ascii'), ''
+            return None, 'SVG 转换失败：未生成有效 SVG'
 
-        except subprocess.CalledProcessError:
-            detail = _tikz_error_detail(log_path)
-            print("❌ LaTeX 编译失败：%s" % (detail or '请检查语法'))
-            return None, detail or 'LaTeX 编译失败（请检查 TikZ 语法）'
         except subprocess.TimeoutExpired:
             print("⏳ LaTeX 编译超时，已强行熔断")
             return None, '编译超时（图形过于复杂，或引擎被占用）'
@@ -190,7 +295,7 @@ def render_latex_to_svg(tex_code):
             return None, '渲染异常：%s' % e
 
 
-def render_tikz_cached(tex_code, compiler=None):
+def render_tikz_cached(tex_code, compiler=None, force_refresh=False):
     """带内存与磁盘二级缓存的 TikZ 编译：同一段源码跨进程重启也只编译一次。"""
     use_disk_cache = (compiler is None or compiler is render_latex_to_svg)
     if use_disk_cache:
@@ -200,9 +305,12 @@ def render_tikz_cached(tex_code, compiler=None):
     key_material = f'{_TIKZ_DISK_CACHE_VERSION}:{tex_code}' if use_disk_cache else tex_code
     key = hashlib.sha256(key_material.encode('utf-8')).hexdigest()
     with _TIKZ_CACHE_LOCK:
-        hit = _TIKZ_CACHE.get(key)
-        if hit is not None:
-            return hit
+        if not force_refresh:
+            hit = _TIKZ_CACHE.get(key)
+            if hit is not None:
+                _TIKZ_CACHE.pop(key, None)
+                _TIKZ_CACHE[key] = hit
+                return hit
         pending = _TIKZ_INFLIGHT.get(key)
         owner = pending is None
         if owner:
@@ -214,7 +322,7 @@ def render_tikz_cached(tex_code, compiler=None):
     result = (None, 'LaTeX 编译未完成')
     from_disk = False
     try:
-        if use_disk_cache:
+        if use_disk_cache and not force_refresh:
             disk_hit = _read_tikz_disk_cache(key)
             if disk_hit is not None:
                 result = disk_hit
@@ -228,7 +336,8 @@ def render_tikz_cached(tex_code, compiler=None):
             _write_tikz_disk_cache(key, result[0])
         with _TIKZ_CACHE_LOCK:
             if result[0]:
-                if len(_TIKZ_CACHE) >= _TIKZ_CACHE_MAX:
+                _TIKZ_CACHE.pop(key, None)
+                while len(_TIKZ_CACHE) >= _TIKZ_CACHE_MAX:
                     _TIKZ_CACHE.pop(next(iter(_TIKZ_CACHE)))
                 _TIKZ_CACHE[key] = result
             pending['result'] = result

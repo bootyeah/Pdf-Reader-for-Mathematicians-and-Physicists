@@ -393,6 +393,61 @@ body.eye-protection-mode {
         .text-annotation .katex { font-size: 1.0em; }
         .text-annotation.text-placeholder { color: #9ca3af !important; }
 
+        /* TikZ 渲染失败提示与按需出现的刷新按钮 */
+        .tikz-error-wrap {
+            display: inline-flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: center;
+            max-width: 100%;
+            line-height: 1.4;
+            white-space: normal;
+        }
+        .tikz-error-text {
+            color: #dc2626;
+            font-weight: 700;
+            overflow-wrap: anywhere;
+        }
+        button.tikz-retry-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 3px;
+            flex: none;
+            padding: 2px 8px;
+            border: 1px solid #fca5a5;
+            border-radius: 5px;
+            background: #ffffff;
+            color: #b91c1c;
+            font-size: 11px;
+            font-weight: 600;
+            line-height: 1.3;
+            cursor: pointer;
+            pointer-events: auto;
+            white-space: nowrap;
+            transition: background-color 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s;
+        }
+        button.tikz-retry-btn:hover {
+            background: #fee2e2;
+            border-color: #f87171;
+            color: #991b1b;
+            box-shadow: 0 1px 2px rgba(185, 28, 28, 0.12);
+        }
+        button.tikz-retry-btn:active {
+            background: #fecaca;
+        }
+        button.tikz-retry-btn i {
+            font-size: 1.05em;
+            line-height: 1;
+        }
+        body.eye-protection-mode button.tikz-retry-btn {
+            background: #FBF9F5;
+            border-color: #e6a8a8;
+        }
+        body.eye-protection-mode button.tikz-retry-btn:hover {
+            background: #fae8e8;
+        }
+
         /* [搜索升级方案二] 矢量引擎搜索高亮遮罩 (彻底抛弃原生的背景色修改，防破坏 DOM) */
         .search-vector-highlight {
             position: absolute;
@@ -1798,7 +1853,7 @@ body.eye-protection-mode {
         }
         .ds-tikz-error {
             display: flex;
-            align-items: flex-start;
+            align-items: center;
             gap: 6px;
             width: 100%;
             padding: 7px 9px;
@@ -1809,7 +1864,9 @@ body.eye-protection-mode {
             border: 1px dashed #fecaca;
             border-radius: 7px;
         }
-        .ds-tikz-error i { margin-top: 2px; flex: none; }
+        .ds-tikz-error > i { flex: none; }
+        .ds-tikz-error-msg { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+        .ds-tikz-retry-btn { margin-left: auto; }
         .ds-tikz-bar {
             display: flex;
             align-items: center;
@@ -5532,8 +5589,21 @@ body.eye-protection-mode .mm-page-tab.is-active {
 }
 
 .mm-card-body .mm-tikz-error {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: #fef2f2;
+    border: 1px dashed #fca5a5;
     color: #dc2626;
     overflow-wrap: anywhere;
+}
+
+.mm-card-body .mm-tikz-error-text {
+    flex: 1 1 auto;
+    min-width: 0;
 }
 
 /* 节点内 KaTeX 数学公式自适应排版，防止超长公式溢出右边框 */

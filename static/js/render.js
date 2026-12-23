@@ -516,10 +516,12 @@
         //   · requestTikzSvg()     : 编译 + 按内容缓存，同一段代码全应用只编译一次
         // scanTikzBlocks / requestTikzSvg 都不依赖 DOM，chat.js 拿它们直接做 Markdown 级渲染。
         // ==============================================================================
-        const TIKZ_CACHE_LIMIT = 60;          // 最多缓存多少张矢量图（每张几十 KB 量级）
-        const TIKZ_CACHE = new Map();         // key -> {status, dataUrl, error, settleHandlers}
-        const TIKZ_MAX_CONCURRENT_FETCH = 2;  // 限制前端并发编译请求数，避免占满同源 HTTP 连接池
+        const TIKZ_CACHE_LIMIT = 200;         // 最多缓存多少张矢量图（LRU 淘汰，每张几十 KB 量级）
+        const TIKZ_CACHE = new Map();         // key -> {status, dataUrl, error, retryable, forceRefresh, settleHandlers, consumers}
+        const TIKZ_MAX_CONCURRENT_FETCH = 3;  // 前端最多并发 3 个请求：即使 2 个新图在编译，第 3 个槽也能秒取后端磁盘缓存
+        const TIKZ_AUTO_RETRY_DELAYS = [400, 1000]; // 瞬时失败（超时/断连/引擎临时忙）自动退避重试
         let tikzActiveFetches = 0;
+        let tikzBoxSeq = 0;
         const tikzFetchQueue = [];
 
         function tikzEnvPattern() {
@@ -615,54 +617,180 @@
             }
         }
 
+        function touchTikzCache(key, entry) {
+            if (!entry || TIKZ_CACHE.get(key) !== entry) return;
+            TIKZ_CACHE.delete(key);
+            TIKZ_CACHE.set(key, entry);
+        }
+
+        function clearFailedTikzCache() {
+            for (const [key, entry] of TIKZ_CACHE) {
+                if (entry && entry.status === 'error') {
+                    TIKZ_CACHE.delete(key);
+                }
+            }
+        }
+
+        function invalidateTikzCacheEntry(key, expectedEntry) {
+            if (!key) return;
+            const current = TIKZ_CACHE.get(key);
+            if (!expectedEntry || current === expectedEntry) {
+                TIKZ_CACHE.delete(key);
+            }
+        }
+
+        function hasConnectedTikzConsumer(entry) {
+            if (!entry || !entry.consumers || entry.consumers.size === 0) return true;
+            for (const el of entry.consumers) {
+                if (el && el.isConnected) return true;
+            }
+            return false;
+        }
+
+        function takeNextTikzTask() {
+            if (tikzFetchQueue.length === 0) return null;
+            // 1. 用户手动点击「刷新」的紧急任务最优先
+            let idx = tikzFetchQueue.findIndex(function (t) { return t.urgent; });
+            // 2. 其次优先编译当前仍在 DOM 中的可见图，避免翻页/恢复上次页码时被离屏旧页阻塞
+            if (idx === -1) {
+                idx = tikzFetchQueue.findIndex(function (t) { return hasConnectedTikzConsumer(t.entry); });
+            }
+            if (idx === -1) idx = 0;
+            return tikzFetchQueue.splice(idx, 1)[0];
+        }
+
+        function settleTikzEntry(entry) {
+            const handlers = entry.settleHandlers.slice();
+            entry.settleHandlers.length = 0;
+            if (entry.consumers) entry.consumers.clear();
+            handlers.forEach(function (fn) {
+                try { fn(entry); } catch (err) { console.warn(err); }
+            });
+        }
+
         function pumpTikzFetchQueue() {
             while (tikzActiveFetches < TIKZ_MAX_CONCURRENT_FETCH && tikzFetchQueue.length > 0) {
-                const task = tikzFetchQueue.shift();
+                const task = takeNextTikzTask();
+                if (!task) break;
                 const entry = task.entry;
+                if (entry.status !== 'pending') continue;
                 tikzActiveFetches++;
-                fetch('/api/render-tikz', { method: 'POST', body: task.tex })
+                const fetchInit = { method: 'POST', body: task.tex };
+                if (task.forceRefresh) {
+                    fetchInit.headers = { 'X-Tikz-Refresh': '1' };
+                }
+                let scheduledRetry = false;
+                fetch('/api/render-tikz', fetchInit)
                     .then(function (response) {
-                        if (response.ok) return response.text();
+                        if (response.ok) {
+                            return response.text().then(function (base64) {
+                                const trimmed = String(base64 || '').trim();
+                                if (!trimmed) {
+                                    const emptyErr = new Error('后端返回了空的 SVG 数据');
+                                    emptyErr.retryable = true;
+                                    throw emptyErr;
+                                }
+                                return trimmed;
+                            });
+                        }
+                        const retryHeader = response.headers ? response.headers.get('X-Tikz-Retryable') : null;
+                        const retryableStatus = response.status === 408 || response.status === 429
+                            || response.status === 502 || response.status === 503 || response.status === 504;
                         return response.text().then(function (detail) {
-                            throw new Error((detail || '').trim() || ('编译失败（HTTP ' + response.status + '）'));
+                            const err = new Error((detail || '').trim() || ('编译失败（HTTP ' + response.status + '）'));
+                            err.retryable = retryHeader === '1' || retryableStatus;
+                            throw err;
                         });
                     })
                     .then(function (base64) {
                         entry.status = 'done';
-                        entry.dataUrl = 'data:image/svg+xml;base64,' + String(base64).trim();
+                        entry.dataUrl = 'data:image/svg+xml;base64,' + base64;
+                        entry.error = '';
+                        entry.retryable = false;
                     })
                     .catch(function (e) {
+                        // 网络抖动 / 连接复用断开（TypeError）与后端标记的瞬时异常，自动退避重试，避免打开 PDF 时误报失败
+                        const isNetworkErr = !e || (e.retryable === undefined && e.name === 'TypeError');
+                        const retryable = Boolean((e && e.retryable) || isNetworkErr);
+                        const attempt = task.attempt || 0;
+                        if (retryable && attempt < TIKZ_AUTO_RETRY_DELAYS.length && TIKZ_CACHE.get(entry.key) === entry) {
+                            scheduledRetry = true;
+                            const delay = TIKZ_AUTO_RETRY_DELAYS[attempt];
+                            setTimeout(function () {
+                                if (entry.status !== 'pending' || TIKZ_CACHE.get(entry.key) !== entry) return;
+                                tikzFetchQueue.push({
+                                    tex: task.tex,
+                                    entry: entry,
+                                    forceRefresh: task.forceRefresh,
+                                    urgent: task.urgent,
+                                    attempt: attempt + 1
+                                });
+                                pumpTikzFetchQueue();
+                            }, delay);
+                            return;
+                        }
                         entry.status = 'error';
                         entry.error = (e && e.message) || String(e);
+                        entry.retryable = retryable;
                         console.error('Local TikZ Render Error:', e);
                     })
                     .then(function () {
                         tikzActiveFetches = Math.max(0, tikzActiveFetches - 1);
                         pumpTikzFetchQueue();
-                        const handlers = entry.settleHandlers.slice();
-                        entry.settleHandlers.length = 0;
-                        handlers.forEach(function (fn) {
-                            try { fn(entry); } catch (err) { console.warn(err); }
-                        });
+                        if (!scheduledRetry) {
+                            settleTikzEntry(entry);
+                        }
                     });
             }
         }
 
-        // 编译一段 TikZ（带按内容缓存 + 进行中请求合并 + 客户端并发排队）。
-        // 返回 entry：{status:'pending'|'done'|'error', dataUrl, error, key}；
+        // 编译一段 TikZ（带按内容 LRU 缓存 + 进行中请求合并 + 可见优先排队 + 瞬时自动重试）。
+        // 返回 entry：{status:'pending'|'done'|'error', dataUrl, error, retryable, key}；
         // onSettle 只在这次编译真正出结果时回调一次（重复传入同一个函数会被忽略）。
+        // opts.forceRefresh=true 时清除旧的失败/过期缓存，强迫重新编译（无需修改源码加空格）。
         function requestTikzSvg(tikzCode, opts, onSettle) {
-            const tex = buildStandaloneTex(tikzCode, opts);
-            if (!tex) return { status: 'error', error: '空的 TikZ 代码', key: '' };
+            const options = opts || {};
+            const tex = buildStandaloneTex(tikzCode, options);
+            if (!tex) return { status: 'error', error: '空的 TikZ 代码', retryable: false, key: '' };
 
             const key = tikzCacheKey(tex);
+            const forceRefresh = Boolean(options.forceRefresh);
+            const urgent = options.priority === 'urgent' || forceRefresh;
+            const consumerEl = options.consumerEl || null;
             let entry = TIKZ_CACHE.get(key);
+
+            if (forceRefresh && entry && !(entry.status === 'pending' && entry.forceRefresh)) {
+                TIKZ_CACHE.delete(key);
+                entry = null;
+            }
+
             if (!entry) {
-                entry = { key: key, status: 'pending', dataUrl: '', error: '', settleHandlers: [] };
+                entry = {
+                    key: key,
+                    status: 'pending',
+                    dataUrl: '',
+                    error: '',
+                    retryable: false,
+                    forceRefresh: forceRefresh,
+                    settleHandlers: [],
+                    consumers: new Set()
+                };
+                if (consumerEl) entry.consumers.add(consumerEl);
                 TIKZ_CACHE.set(key, entry);
                 trimTikzCache();
-                tikzFetchQueue.push({ tex: tex, entry: entry });
+                tikzFetchQueue.push({
+                    tex: tex,
+                    entry: entry,
+                    forceRefresh: forceRefresh,
+                    urgent: urgent,
+                    attempt: 0
+                });
                 pumpTikzFetchQueue();
+            } else {
+                touchTikzCache(key, entry);
+                if (consumerEl && entry.consumers && entry.status === 'pending') {
+                    entry.consumers.add(consumerEl);
+                }
             }
             if (onSettle && entry.status === 'pending' && entry.settleHandlers.indexOf(onSettle) === -1) {
                 entry.settleHandlers.push(onSettle);
@@ -670,16 +798,105 @@
             return entry;
         }
 
-        // 供 chat.js 使用（对话面板是独立模块，统一从这个出口取能力）
+        function retryTikzSvg(tikzCode, opts, onSettle) {
+            return requestTikzSvg(tikzCode, Object.assign({}, opts || {}, {
+                forceRefresh: true,
+                priority: 'urgent'
+            }), onSettle);
+        }
+
+        // 供 chat.js / mindmap.js / document.js 使用（统一从这个出口取能力）
         window.TikzRender = {
             buildStandaloneTex: buildStandaloneTex,
             scanTikzBlocks: scanTikzBlocks,
             requestTikzSvg: requestTikzSvg,
+            retryTikzSvg: retryTikzSvg,
+            clearFailedCache: clearFailedTikzCache,
             envPattern: tikzEnvPattern
         };
 
-        async function renderTikzToImg(tikzCode, containerNode, anno, pageNum) {
+        function getTikzBoxScale(containerNode, opts) {
+            if (opts && Number.isFinite(opts.graphicScale) && opts.graphicScale > 0) return opts.graphicScale;
+            const raw = containerNode && containerNode.dataset ? Number(containerNode.dataset.graphicScale) : NaN;
+            if (Number.isFinite(raw) && raw > 0) return raw;
+            const textAnno = containerNode && containerNode.closest ? containerNode.closest('.text-annotation') : null;
+            const scale = textAnno ? textResizeDataMap.get(textAnno)?.scale : 1;
+            return (Number.isFinite(scale) && scale > 0) ? scale : 1;
+        }
+
+        function setTikzBoxPending(containerNode, graphicScale) {
+            containerNode.classList.remove('tikz-render-failed');
+            containerNode.style.display = 'flex';
+            containerNode.style.justifyContent = 'center';
+            containerNode.style.alignItems = 'center';
+            containerNode.style.minHeight = `${40 * graphicScale}px`;
+            containerNode.style.background = 'rgba(0,0,0,0.02)';
+            containerNode.style.borderRadius = `${4 * graphicScale}px`;
+            containerNode.style.border = `${graphicScale}px dashed #cbd5e1`;
+            containerNode.style.padding = '';
+            containerNode.innerHTML = `<span class="animate-pulse text-blue-500 font-bold" style="font-size: ${12 * graphicScale}px;">[ 渲染图形中... ]</span>`;
+        }
+
+        function renderTikzBoxError(containerNode, errorMessage, graphicScale, onRetry) {
+            const detail = String(errorMessage || '').trim();
+            const shortReason = (detail && detail.length <= 42 && !detail.includes('\n')) ? detail : '';
+            const labelText = shortReason
+                ? `[ 图形渲染失败：${shortReason} ]`
+                : '[ 图形渲染失败，请检查 LaTeX 语法或本地引擎日志 ]';
+
+            containerNode.classList.add('tikz-render-failed');
+            containerNode.style.display = 'flex';
+            containerNode.style.justifyContent = 'center';
+            containerNode.style.alignItems = 'center';
+            containerNode.style.minHeight = `${40 * graphicScale}px`;
+            containerNode.style.background = 'rgba(254, 242, 242, 0.92)';
+            containerNode.style.borderRadius = `${6 * graphicScale}px`;
+            containerNode.style.border = `${graphicScale}px dashed #fca5a5`;
+            containerNode.style.padding = `${6 * graphicScale}px ${8 * graphicScale}px`;
+
+            const wrap = document.createElement('div');
+            wrap.className = 'tikz-error-wrap';
+            wrap.style.gap = `${6 * graphicScale}px`;
+            wrap.style.fontSize = `${12 * graphicScale}px`;
+
+            const textSpan = document.createElement('span');
+            textSpan.className = 'tikz-error-text text-red-600 font-bold';
+            textSpan.textContent = labelText;
+            if (detail) textSpan.title = detail;
+
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'tikz-retry-btn';
+            retryBtn.title = '重新渲染该 TikZ 图形';
+            retryBtn.setAttribute('aria-label', '刷新重新渲染 TikZ 图形');
+            retryBtn.style.fontSize = `${11 * graphicScale}px`;
+            retryBtn.style.padding = `${2 * graphicScale}px ${7 * graphicScale}px`;
+            retryBtn.style.gap = `${3 * graphicScale}px`;
+            retryBtn.style.borderRadius = `${4 * graphicScale}px`;
+            retryBtn.innerHTML = '<i class="ph ph-arrows-clockwise" aria-hidden="true"></i><span>刷新</span>';
+
+            const stopBubble = (ev) => {
+                ev.stopPropagation();
+                ev.preventDefault();
+            };
+            retryBtn.addEventListener('mousedown', stopBubble);
+            retryBtn.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+            retryBtn.addEventListener('dblclick', stopBubble);
+            retryBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                ev.preventDefault();
+                if (typeof onRetry === 'function') onRetry();
+            });
+
+            wrap.appendChild(textSpan);
+            wrap.appendChild(retryBtn);
+            containerNode.replaceChildren(wrap);
+        }
+
+        async function renderTikzToImg(tikzCode, containerNode, anno, pageNum, opts = null) {
             if (!containerNode) return;
+            const options = opts || {};
+            const graphicScale = getTikzBoxScale(containerNode, options);
             const loadToken = state.loadToken;
             const request = {};
             tikzNodeRequests.set(containerNode, request);
@@ -687,8 +904,31 @@
             const isCurrent = () => state.loadToken === loadToken &&
                 tikzNodeRequests.get(containerNode) === request &&
                 (!anno || (state.annotations[pageNum]?.includes(anno) && (anno.text ?? anno.note) === source));
+
+            const showFailure = (errMsg) => {
+                if (!isCurrent()) return;
+                renderTikzBoxError(containerNode, errMsg, graphicScale, () => {
+                    if (!isCurrent()) return;
+                    setTikzBoxPending(containerNode, graphicScale);
+                    renderTikzToImg(tikzCode, containerNode, anno, pageNum, {
+                        forceRefresh: true,
+                        graphicScale: graphicScale
+                    });
+                });
+            };
+
+            if (options.forceRefresh) {
+                setTikzBoxPending(containerNode, graphicScale);
+            }
+
             try {
-                const entry = requestTikzSvg(tikzCode, { extractBody: false });
+                const reqOpts = {
+                    extractBody: false,
+                    forceRefresh: Boolean(options.forceRefresh),
+                    priority: options.forceRefresh ? 'urgent' : 'normal',
+                    consumerEl: containerNode
+                };
+                const entry = requestTikzSvg(tikzCode, reqOpts);
                 if (entry.status === 'error') throw new Error(entry.error || '编译失败');
                 const imgSrc = entry.status === 'done' ? entry.dataUrl : await new Promise(function (resolve, reject) {
                     entry.settleHandlers.push(function (settled) {
@@ -704,37 +944,45 @@
                 }
 
                 const img = document.createElement('img');
-                img.src = imgSrc;
-                img.style.pointerEvents = 'none'; 
-                
+                img.style.pointerEvents = 'none';
                 img.onload = () => {
                     if (!isCurrent()) return;
                     entry.imgH = img.naturalHeight;
+                    containerNode.classList.remove('tikz-render-failed');
                     containerNode.innerHTML = '';
                     img.style.height = (img.naturalHeight / 8) + 'em';
                     img.style.width = 'auto';
                     img.style.maxWidth = 'none';
                     img.style.display = 'block';
                     img.style.margin = '0 auto';
-                    
+
                     containerNode.style.display = 'block';
                     containerNode.style.minHeight = '0';
                     containerNode.style.border = 'none';
                     containerNode.style.background = 'transparent';
+                    containerNode.style.padding = '';
                     containerNode.appendChild(img);
 
                     if (anno) {
+                        const prevH = anno.imgH;
                         anno.imgH = img.naturalHeight;
-                        saveAnnotationsToStorage();
+                        if (prevH !== img.naturalHeight) {
+                            saveAnnotationsToStorage();
+                        }
                     }
                     if (pageNum) {
                         window.SidecarHandwriting?.notifyAnnotationsChanged?.(pageNum);
                     }
                 };
+                img.onerror = () => {
+                    invalidateTikzCacheEntry(entry.key, entry);
+                    showFailure('图形解码失败，请点击刷新重试');
+                };
+                img.src = imgSrc;
             } catch (e) {
                 if (!isCurrent()) return;
                 console.error('Local TikZ Render Error:', e);
-                containerNode.innerHTML = '<span class="text-red-500 text-xs font-bold">[ 图形渲染失败，请检查 LaTeX 语法或本地引擎日志 ]</span>';
+                showFailure((e && e.message) || '请检查 LaTeX 语法或本地引擎日志');
             }
         }
         async function resolvePdfDestinationPage(pdfDoc, dest) {
@@ -945,7 +1193,11 @@
                                            .replace(/&#0?39;/g, "'")
                                            .replace(/&nbsp;/g, ' ');
                     const cachedAnno = tikzMatches.length === 1 ? anno : null;
-                    const cachedEntry = TIKZ_CACHE.get(tikzCacheKey(buildStandaloneTex(cleanTikz, { extractBody: false })));
+                    const cacheKey = tikzCacheKey(buildStandaloneTex(cleanTikz, { extractBody: false }));
+                    const cachedEntry = TIKZ_CACHE.get(cacheKey);
+                    if (cachedEntry && cachedEntry.status === 'done') {
+                        touchTikzCache(cacheKey, cachedEntry);
+                    }
                     const cachedSrc = cachedEntry?.status === 'done' ? cachedEntry.dataUrl : '';
                     const cachedHeight = cachedEntry?.imgH;
                     if (cachedSrc) {
@@ -954,15 +1206,15 @@
                         return `<div class="ignored-by-katex" style="margin: ${8 * graphicScale}px 0;"><img src="${cachedSrc}" ${cachedHeight ? '' : 'data-tikz-auto-height'} style="height: ${h}; width: auto; max-width: none; display: block; margin: 0 auto; pointer-events: none;"></div>`;
                     }
 
-                    const id = 'tikz-' + Math.random().toString(36).substr(2, 9);
+                    const id = 'tikz-' + (++tikzBoxSeq);
                     
                     setTimeout(() => {
                         const targetBox = element.querySelector('#' + id);
-                        renderTikzToImg(cleanTikz, targetBox, cachedAnno, pageNum);
+                        renderTikzToImg(cleanTikz, targetBox, cachedAnno, pageNum, { graphicScale });
                     }, 20);
 
                     // 🌟 占位提示符同样压平为一行
-                    return `<div id="${id}" class="ignored-by-katex" style="margin: ${8 * graphicScale}px 0; text-align: center; min-height: ${40 * graphicScale}px; display: flex; justify-content: center; align-items: center; background: rgba(0,0,0,0.02); border-radius: ${4 * graphicScale}px; border: ${graphicScale}px dashed #cbd5e1;"><span class="animate-pulse text-blue-500 font-bold" style="font-size: ${12 * graphicScale}px;">[ 渲染图形中... ]</span></div>`;
+                    return `<div id="${id}" class="ignored-by-katex" data-graphic-scale="${graphicScale}" style="margin: ${8 * graphicScale}px 0; text-align: center; min-height: ${40 * graphicScale}px; display: flex; justify-content: center; align-items: center; background: rgba(0,0,0,0.02); border-radius: ${4 * graphicScale}px; border: ${graphicScale}px dashed #cbd5e1;"><span class="animate-pulse text-blue-500 font-bold" style="font-size: ${12 * graphicScale}px;">[ 渲染图形中... ]</span></div>`;
                 });
                 // 缓存可能先由对话或导图生成，尚无文本块的自然高度记录。
                 for (const img of element.querySelectorAll('img[data-tikz-auto-height]')) {
@@ -1317,6 +1569,7 @@
                     }
 
                     div.addEventListener('mousedown', (e) => {
+                        if (e.target?.closest?.('.tikz-retry-btn')) return;
                         if (e.button === 2) {
                             e.preventDefault();
                             e.stopPropagation();
@@ -1348,7 +1601,7 @@
 
                     // 只在右下角给出缩放指针提示，不显示任何图形
                     div.addEventListener('mousemove', (e) => {
-                        div.classList.toggle('resize-hover', isTextResizeCorner(div, e));
+                        div.classList.toggle('resize-hover', !e.target?.closest?.('.tikz-retry-btn') && isTextResizeCorner(div, e));
                     });
                     div.addEventListener('mouseleave', () => div.classList.remove('resize-hover'));
 
@@ -1359,6 +1612,10 @@
                     });
 
                     div.addEventListener('click', (e) => {
+                        if (e.target?.closest?.('.tikz-retry-btn')) {
+                            e.stopPropagation();
+                            return;
+                        }
                         // 缩放收尾或右下角区域：都不算"点击编辑"
                         if (performance.now() < suppressTextClickUntil || isTextResizeCorner(div, e)) {
                             e.stopPropagation();

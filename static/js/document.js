@@ -1472,6 +1472,7 @@
             state.annotationsReady = null;
             state.annotationsLoading = true;
             if (typeof CloudSync !== 'undefined') CloudSync.resetForDocument();   // 换文档：上一份的「云端有更新」提示必须立刻消失
+            window.TikzRender?.clearFailedCache?.();
             window.MindMap?.resetForDocument?.();
             window.SidecarHandwriting?.resetForDocument?.();
             state.pageDimensions = [];

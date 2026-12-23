@@ -208,7 +208,7 @@ _ASSET_HASH_CACHE_MIN_BYTES = 4096
 
 class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
-    _KEEP_ALIVE_IDLE_TIMEOUT = 5.0
+    _KEEP_ALIVE_IDLE_TIMEOUT = 15.0
     _READER_ASSET_EXTENSIONS = frozenset(('.html', '.htm', '.js', '.css', '.woff', '.woff2', '.ttf', '.otf', '.bcmap', '.svg'))
 
     def handle(self):
@@ -251,6 +251,8 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
                 self.close_connection = True
             if self.close_connection and not getattr(self, '_sent_connection_header', False):
                 super().send_header('Connection', 'close')
+            elif not self.close_connection:
+                super().send_header('Keep-Alive', f'timeout={int(self._KEEP_ALIVE_IDLE_TIMEOUT)}')
         super().end_headers()
 
     def _get_dialog_lock(self):
@@ -935,8 +937,16 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
                 return result
         return last
 
-    def render_tikz_cached(self, tex_code):
-        return tikz_compiler.render_tikz_cached(tex_code, compiler=getattr(self, 'render_latex_to_svg', None))
+    def render_tikz_cached(self, tex_code, force_refresh=False):
+        custom_compiler = None
+        if ('render_latex_to_svg' in self.__dict__
+                or type(self).render_latex_to_svg is not _DEFAULT_HANDLER_RENDER_LATEX_TO_SVG):
+            custom_compiler = self.render_latex_to_svg
+        return tikz_compiler.render_tikz_cached(
+            tex_code,
+            compiler=custom_compiler,
+            force_refresh=force_refresh,
+        )
 
     def render_latex_to_svg(self, tex_code):
         return tikz_compiler.render_latex_to_svg(tex_code)
@@ -976,6 +986,9 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         if self.command == 'GET' and req_path == '/api/read-file' and str(code) == '206':
             return
         super().log_request(code, size)
+
+
+_DEFAULT_HANDLER_RENDER_LATEX_TO_SVG = PDFReaderHandler.render_latex_to_svg
 
 
 def _launch_browser(url):

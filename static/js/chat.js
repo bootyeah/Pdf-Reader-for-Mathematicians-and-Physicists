@@ -505,8 +505,10 @@
 
     function tikzErrorHtml(message) {
         return '<div class="ds-tikz-error"><i class="ph ph-warning-circle"></i>' +
-            '<span>图形编译失败：' + escapeHtml(message || '请检查 TikZ 语法') +
-            '（可展开下方源码修改后重试）</span></div>';
+            '<span class="ds-tikz-error-msg">图形编译失败：' + escapeHtml(message || '请检查 TikZ 语法') +
+            '（可点击刷新或展开下方源码检查）</span>' +
+            '<button type="button" class="tikz-retry-btn ds-tikz-retry-btn" title="重新渲染该 TikZ 图形" aria-label="刷新重新渲染 TikZ 图形">' +
+            '<i class="ph ph-arrows-clockwise" aria-hidden="true"></i><span>刷新</span></button></div>';
     }
 
     // 一张 TikZ 图的完整外壳：图 / 占位 / 报错 + 「源码 · 复制」工具条
@@ -1801,6 +1803,22 @@
                 copyWithFeedback(tikzCopy, source ? source.textContent : '');
                 return;
             }
+            const tikzRetry = e.target.closest && e.target.closest('.ds-tikz-retry-btn');
+            if (tikzRetry) {
+                const fig = tikzRetry.closest('.ds-tikz');
+                const source = fig && fig.querySelector('.ds-tikz-source code');
+                const code = source ? source.textContent : '';
+                const TIKZ = getTikz();
+                if (code && TIKZ && typeof TIKZ.retryTikzSvg === 'function') {
+                    TIKZ.retryTikzSvg(code, { extractBody: true }, scheduleTikzRepaint);
+                    const contentEl = tikzRetry.closest('.ds-content');
+                    const record = contentEl && paintedMessages.get(contentEl);
+                    if (contentEl && record) {
+                        paintMessageBody(contentEl, record.markdown, record.opts);
+                    }
+                }
+                return;
+            }
             const rHead = e.target.closest && e.target.closest('.ds-reasoning-head');
             if (rHead) {
                 const box = rHead.parentNode;
@@ -1815,7 +1833,7 @@
         panel.addEventListener('contextmenu', function (e) { e.stopPropagation(); });
         panel.addEventListener('wheel', function (e) { e.stopPropagation(); }, { passive: true });
         bodyEl.addEventListener('mousedown', function (e) {
-            if (e.target.closest('.ds-message-copy, .ds-msg-action, .ds-edit-btn')) { e.preventDefault(); return; }
+            if (e.target.closest('.ds-message-copy, .ds-msg-action, .ds-edit-btn, .ds-tikz-retry-btn')) { e.preventDefault(); return; }
             if (e.button === 0) selectingBody = e.target.closest('.ds-content');
         });
         document.addEventListener('mouseup', function () {
