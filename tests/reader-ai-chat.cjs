@@ -5,7 +5,10 @@ const { fixture, startServer, instrument, loadFixture, deps } = require('./reade
 const { chromium } = require(path.join(deps, 'playwright'));
 
 (async () => {
-    const server = await startServer({ 'sample.pdf': await fixture('text', 200) });
+    const server = await startServer({
+        'sample.pdf': await fixture('text', 200),
+        'long.pdf': await fixture('text', 400)
+    });
     let browser;
     const errors = [];
     try {
@@ -149,6 +152,63 @@ const { chromium } = require(path.join(deps, 'playwright'));
         assert.equal(await page.locator('#ds-pdf-grid .ds-pdf-card[data-page="105"].is-current').count(), 1);
         assert.equal(await page.locator('#ds-pdf-grid .ds-pdf-card-logical').count(), 0);
 
+        // 打开选页抽屉应立即自动定位到当前阅读页，且当前页整圈边框与护眼模式均清晰可见
+        const assertCardCentered = async (pageNum, label) => {
+            await page.waitForFunction((p) => {
+                const g = document.getElementById('ds-pdf-grid');
+                const c = g && g.querySelector('.ds-pdf-card[data-page="' + p + '"]');
+                if (!g || !c) return false;
+                const gr = g.getBoundingClientRect();
+                const cr = c.getBoundingClientRect();
+                const gCenter = gr.top + gr.height / 2;
+                const cCenter = cr.top + cr.height / 2;
+                const atBottomEdge = g.scrollTop + g.clientHeight >= g.scrollHeight - 4;
+                const atTopEdge = g.scrollTop <= 4;
+                const fitsFully = cr.height <= gr.height;
+                const inView = fitsFully
+                    ? (cr.top >= gr.top - 4 && cr.bottom <= gr.bottom + 4)
+                    : (Math.abs(cr.top - gr.top) <= 8 || Math.abs(cCenter - gCenter) <= 12);
+                return inView && (Math.abs(cCenter - gCenter) <= 36 || !fitsFully || atBottomEdge || atTopEdge);
+            }, pageNum, { timeout: 3000 });
+            const info = await page.evaluate((p) => {
+                const g = document.getElementById('ds-pdf-grid');
+                const c = g.querySelector('.ds-pdf-card[data-page="' + p + '"]');
+                const gr = g.getBoundingClientRect();
+                const cr = c.getBoundingClientRect();
+                return {
+                    grH: Math.round(gr.height),
+                    crH: Math.round(cr.height),
+                    topDelta: Math.round(cr.top - gr.top),
+                    centerDelta: Math.round((cr.top + cr.height / 2) - (gr.top + gr.height / 2)),
+                    visible: cr.bottom > gr.top && cr.top < gr.bottom
+                };
+            }, pageNum);
+            assert.equal(info.visible, true, `${label}: page ${pageNum} must be visible (${JSON.stringify(info)})`);
+        };
+        await assertCardCentered(105, '200-page auto-locate on open');
+
+        const curCardStyles = await page.evaluate(() => {
+            const cur = document.querySelector('#ds-pdf-grid .ds-pdf-card[data-page="105"]');
+            const normal = document.querySelector('#ds-pdf-grid .ds-pdf-card[data-page="106"]');
+            const light = {
+                curBorder: getComputedStyle(cur).borderColor,
+                normalBorder: getComputedStyle(normal).borderColor,
+                curShadow: getComputedStyle(cur).boxShadow
+            };
+            document.body.classList.add('eye-protection-mode');
+            const eye = {
+                curBorder: getComputedStyle(cur).borderColor,
+                normalBorder: getComputedStyle(normal).borderColor,
+                curShadow: getComputedStyle(cur).boxShadow
+            };
+            document.body.classList.remove('eye-protection-mode');
+            return { light, eye };
+        });
+        assert.notEqual(curCardStyles.light.curBorder, curCardStyles.light.normalBorder, 'Current page border must stand out in light mode');
+        assert.notEqual(curCardStyles.light.curShadow, 'none', 'Current page must have subtle border ring in light mode');
+        assert.notEqual(curCardStyles.eye.curBorder, curCardStyles.eye.normalBorder, 'Current page border must stand out in eye-protection mode');
+        assert.notEqual(curCardStyles.eye.curShadow, 'none', 'Current page must have subtle border ring in eye-protection mode');
+
         const cardLayout = await page.evaluate(() => {
             const card = document.querySelector('#ds-pdf-grid .ds-pdf-card[data-page="105"]');
             const thumb = card.querySelector('.ds-pdf-card-thumb');
@@ -174,6 +234,12 @@ const { chromium } = require(path.join(deps, 'playwright'));
             const img = document.querySelector('#ds-pdf-grid .ds-pdf-card[data-page="105"] .ds-pdf-card-img');
             return !!img && !img.hidden && img.src.startsWith('data:image/jpeg');
         });
+        if (process.env.READER_TEST_ARTIFACTS === '1') {
+            await page.locator('#ds-chat-panel').screenshot({ path: path.join(__dirname, 'results', 'pdf-picker-current-highlight.png') });
+            await page.evaluate(() => document.body.classList.add('eye-protection-mode'));
+            await page.locator('#ds-chat-panel').screenshot({ path: path.join(__dirname, 'results', 'pdf-picker-eye-protection.png') });
+            await page.evaluate(() => document.body.classList.remove('eye-protection-mode'));
+        }
 
         await page.click('#ds-pdf-grid .ds-pdf-card[data-page="105"]');
         assert.deepEqual(await page.locator('#ds-pdf-grid .ds-pdf-card.is-selected').evaluateAll(els => els.map(e => e.dataset.page)), ['105']);
@@ -232,26 +298,194 @@ const { chromium } = require(path.join(deps, 'playwright'));
             assert.ok(dim.w >= 1400 && dim.h >= 2000, `Expected HD image, got ${dim.w}x${dim.h}`);
         }
 
-        // 再次打开抽屉应回显已选页码，点取消保留附件
+        // 再次打开抽屉：即便已有其他已选页，只要主视图翻到第 160 页，打开仍应自动定位到当前页 160
+        await page.evaluate(() => {
+            els.container.scrollTop = pdfPageTop(160) - 60;
+            updateHUDAndOutline();
+        });
+        await page.waitForFunction(() => state.currentPhysicalPage === 160);
         await page.click('#ds-chat-pdf-btn');
         await page.waitForSelector('#ds-pdf-picker', { state: 'visible' });
         assert.deepEqual(await page.locator('#ds-pdf-grid .ds-pdf-card.is-selected').evaluateAll(els => els.map(e => e.dataset.page)), ['105', '106']);
+        await assertCardCentered(160, 'reopen picker with existing selections must still auto-locate to current page 160');
         await page.click('#ds-pdf-cancel-btn');
         assert.equal(await page.locator('#ds-chat-thumbs .ds-thumb').count(), 2);
+
+        // 点击已放入对话框的图片缩略图内部，弹出裁剪窗口并验证框选、调整、Esc 取消、应用裁剪与还原原图
+        const firstOrigDim = thumbDims[0];
+        await page.click('#ds-chat-thumbs .ds-thumb:first-child');
+        await page.waitForSelector('#ds-crop-modal', { state: 'visible' });
+        await page.waitForFunction(() => {
+            const w = document.getElementById('ds-crop-canvas-wrap');
+            return w && w.getBoundingClientRect().width > 80 && w.getBoundingClientRect().height > 80;
+        });
+        assert.equal(await page.locator('#ds-crop-reset-btn').isDisabled(), true);
+        assert.equal(await page.locator('.ds-crop-hint').count(), 0);
+        if (process.env.READER_TEST_ARTIFACTS === '1') {
+            await page.locator('#ds-crop-modal').screenshot({ path: path.join(__dirname, 'results', 'crop-modal-full.png') });
+        }
+
+        // 直接在整页上拖拽框选区域
+        const wrapBox = await page.locator('#ds-crop-canvas-wrap').boundingBox();
+        await page.mouse.move(wrapBox.x + wrapBox.width * 0.12, wrapBox.y + wrapBox.height * 0.10);
+        await page.mouse.down();
+        await page.mouse.move(wrapBox.x + wrapBox.width * 0.88, wrapBox.y + wrapBox.height * 0.52, { steps: 10 });
+        await page.mouse.up();
+        assert.equal(await page.locator('#ds-crop-reset-btn').isDisabled(), false);
+
+        // 双击裁剪框不应触发确认或关闭弹窗
+        await page.locator('#ds-crop-box').dblclick();
+        assert.equal(await page.locator('#ds-crop-modal').isVisible(), true);
+
+        // 拖动右下角手柄微调选区
+        const seBox = await page.locator('.ds-crop-corner-se').boundingBox();
+        await page.mouse.move(seBox.x + seBox.width / 2, seBox.y + seBox.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(seBox.x + seBox.width / 2 - 14, seBox.y + seBox.height / 2 - 12, { steps: 6 });
+        await page.mouse.up();
+
+        // 按 Esc 只关闭裁剪弹窗，不关闭对话面板且不改动原图
+        await page.keyboard.press('Escape');
+        await page.waitForSelector('#ds-crop-modal', { state: 'hidden' });
+        assert.equal(await page.locator('#ds-chat-panel').isVisible(), true);
+        assert.equal(await page.locator('#ds-chat-thumbs .ds-thumb.is-cropped').count(), 0);
+
+        // 再次点击缩略图并应用裁剪
+        await page.click('#ds-chat-thumbs .ds-thumb:first-child');
+        await page.waitForSelector('#ds-crop-modal', { state: 'visible' });
+        await page.waitForFunction(() => document.getElementById('ds-crop-canvas-wrap').getBoundingClientRect().width > 80);
+        const wrapBox2 = await page.locator('#ds-crop-canvas-wrap').boundingBox();
+        await page.mouse.move(wrapBox2.x + wrapBox2.width * 0.10, wrapBox2.y + wrapBox2.height * 0.08);
+        await page.mouse.down();
+        await page.mouse.move(wrapBox2.x + wrapBox2.width * 0.85, wrapBox2.y + wrapBox2.height * 0.48, { steps: 10 });
+        await page.mouse.up();
+        if (process.env.READER_TEST_ARTIFACTS === '1') {
+            await page.mouse.move(wrapBox2.x + wrapBox2.width * 0.5, wrapBox2.y + wrapBox2.height * 0.3);
+            await page.locator('#ds-crop-modal').screenshot({ path: path.join(__dirname, 'results', 'crop-modal-active.png') });
+            await page.evaluate(() => document.body.classList.add('eye-protection-mode'));
+            await page.locator('#ds-crop-modal').screenshot({ path: path.join(__dirname, 'results', 'crop-modal-eye-protection.png') });
+            await page.evaluate(() => document.body.classList.remove('eye-protection-mode'));
+        }
+        await page.click('#ds-crop-confirm-btn');
+        await page.waitForSelector('#ds-crop-modal', { state: 'hidden' });
+        assert.equal(await page.locator('#ds-chat-thumbs .ds-thumb:first-child.is-cropped').count(), 1);
+        if (process.env.READER_TEST_ARTIFACTS === '1') {
+            await page.locator('#ds-chat-panel').screenshot({ path: path.join(__dirname, 'results', 'chat-thumbs-cropped.png') });
+        }
+
+        const croppedDim = await page.evaluate(() => new Promise(resolve => {
+            const el = document.querySelector('#ds-chat-thumbs .ds-thumb:first-child img');
+            const probe = new Image();
+            probe.onload = () => resolve({ prefix: el.src.slice(0, 22), w: probe.naturalWidth, h: probe.naturalHeight, src: el.src });
+            probe.src = el.src;
+        }));
+        assert.equal(croppedDim.prefix, 'data:image/png;base64,');
+        assert.ok(croppedDim.w > firstOrigDim.w * 0.65 && croppedDim.w < firstOrigDim.w * 0.85, `Expected cropped width ~75% of ${firstOrigDim.w}, got ${croppedDim.w}`);
+        assert.ok(croppedDim.h > firstOrigDim.h * 0.30 && croppedDim.h < firstOrigDim.h * 0.50, `Expected cropped height ~40% of ${firstOrigDim.h}, got ${croppedDim.h}`);
+
+        // 再次打开已裁剪图片的弹窗，应保留上次裁剪框且可「还原原图」
+        await page.click('#ds-chat-thumbs .ds-thumb:first-child');
+        await page.waitForSelector('#ds-crop-modal', { state: 'visible' });
+        assert.equal(await page.locator('#ds-crop-reset-btn').isDisabled(), false);
+        await page.click('#ds-crop-reset-btn');
+        assert.equal(await page.locator('#ds-crop-reset-btn').isDisabled(), true);
+        await page.click('#ds-crop-confirm-btn');
+        await page.waitForSelector('#ds-crop-modal', { state: 'hidden' });
+        assert.equal(await page.locator('#ds-chat-thumbs .ds-thumb.is-cropped').count(), 0);
+
+        // 重新裁剪一次以便校验发送出去的载荷为裁剪后的高清图
+        await page.click('#ds-chat-thumbs .ds-thumb:first-child');
+        await page.waitForSelector('#ds-crop-modal', { state: 'visible' });
+        const wrapBox3 = await page.locator('#ds-crop-canvas-wrap').boundingBox();
+        await page.mouse.move(wrapBox3.x + wrapBox3.width * 0.10, wrapBox3.y + wrapBox3.height * 0.08);
+        await page.mouse.down();
+        await page.mouse.move(wrapBox3.x + wrapBox3.width * 0.85, wrapBox3.y + wrapBox3.height * 0.48, { steps: 8 });
+        await page.mouse.up();
+        await page.click('#ds-crop-confirm-btn');
+        await page.waitForSelector('#ds-crop-modal', { state: 'hidden' });
+        const finalCroppedUrl = await page.locator('#ds-chat-thumbs .ds-thumb:first-child img').getAttribute('src');
 
         await start('请总结这两页内容');
         const sentContent = (await lastRequest()).messages.at(-1).content;
         assert.equal(Array.isArray(sentContent), true);
         assert.deepEqual(sentContent.map(part => part.type), ['text', 'image_url', 'image_url']);
         assert.equal(sentContent[0].text, '请总结这两页内容');
-        assert.ok(sentContent[1].image_url.url.startsWith('data:image/png;base64,'));
+        assert.equal(sentContent[1].image_url.url, finalCroppedUrl, 'First sent image must be the cropped PNG');
         assert.ok(sentContent[2].image_url.url.startsWith('data:image/png;base64,'));
         await emit({ model: 'GLM-5.3-Flash', delta: '已收到两页高清图' });
         await emit({ done: true });
         await close();
         assert.equal(await page.locator('#ds-chat-thumbs .ds-thumb').count(), 0);
+        console.log('PASS attachment image crop modal, reset, Escape guard and cropped payload');
+
+        // 编辑含图片的对话历史：应展示已有图片并支持逐张删除、取消不改动、保存修改与保存并重发
+        const imgUserMsg = page.locator('#ds-chat-body .ds-msg-user').last();
+        assert.equal(await imgUserMsg.locator('.ds-bubble .ds-chat-img').count(), 2);
+        await imgUserMsg.locator('.ds-msg-edit').click();
+        assert.equal(await imgUserMsg.locator('.ds-edit-thumbs .ds-edit-thumb').count(), 2);
+        if (process.env.READER_TEST_ARTIFACTS === '1') {
+            await page.locator('#ds-chat-panel').screenshot({ path: path.join(__dirname, 'results', 'edit-history-thumbs.png') });
+        }
+        // 删除一张后点取消：气泡与历史应保持 2 张图不变
+        await imgUserMsg.locator('.ds-edit-thumb-del').first().click();
+        assert.equal(await imgUserMsg.locator('.ds-edit-thumbs .ds-edit-thumb').count(), 1);
+        await imgUserMsg.locator('.ds-edit-cancel').click();
+        assert.equal(await imgUserMsg.locator('.ds-bubble .ds-chat-img').count(), 2);
+
+        // 再次编辑并删掉第 1 张后点「保存修改」：气泡只剩第 2 张图
+        await imgUserMsg.locator('.ds-msg-edit').click();
+        assert.equal(await imgUserMsg.locator('.ds-edit-thumbs .ds-edit-thumb').count(), 2);
+        await imgUserMsg.locator('.ds-edit-thumb-del').first().click();
+        await imgUserMsg.locator('.ds-edit-save').click();
+        assert.equal(await imgUserMsg.locator('.ds-bubble .ds-chat-img').count(), 1);
+        assert.equal(await imgUserMsg.locator('.ds-bubble .ds-chat-img').first().getAttribute('src'), sentContent[2].image_url.url);
+
+        // 再次编辑并删掉最后一张图后点「保存并重发」：请求变为纯文本且气泡不再含图片
+        await imgUserMsg.locator('.ds-msg-edit').click();
+        assert.equal(await imgUserMsg.locator('.ds-edit-thumbs .ds-edit-thumb').count(), 1);
+        await imgUserMsg.locator('.ds-edit-thumb-del').first().click();
+        assert.equal(await imgUserMsg.locator('.ds-edit-thumbs').isHidden(), true);
+        await page.evaluate(() => { window.aiTest.controller = null; });
+        await imgUserMsg.locator('.ds-edit-resend').click();
+        await page.waitForFunction(() => !!window.aiTest.controller);
+        assert.equal(await imgUserMsg.locator('.ds-bubble .ds-chat-img').count(), 0);
+        assert.equal((await lastRequest()).messages.at(-1).content, '请总结这两页内容');
+        await emit({ model: 'GLM-5.3-Flash', delta: '已按纯文本重发' });
+        await emit({ done: true });
+        await close();
+        console.log('PASS editing user history messages shows and deletes images cleanly');
+
+        // 400 页虚拟列表回归：加宽面板使行高显著大于估算值，验证打开即准确定位与单次点击定位按钮准确居中
+        await loadFixture(page, 'long.pdf');
+        await page.evaluate(() => {
+            document.getElementById('ds-chat-panel').style.width = '560px';
+            els.container.scrollTop = pdfPageTop(285) - 60;
+            updateHUDAndOutline();
+        });
+        await page.waitForFunction(() => state.currentPhysicalPage === 285);
+        await page.click('#ds-chat-pdf-btn');
+        await page.waitForSelector('#ds-pdf-picker', { state: 'visible' });
+        await assertCardCentered(285, '400-page virtual auto-locate on open (page 285)');
+        // 滚到顶部后单次点击定位按钮应一次居中到 285
+        await page.evaluate(() => { document.getElementById('ds-pdf-grid').scrollTop = 0; });
+        await page.waitForTimeout(80);
+        await page.click('#ds-pdf-locate-btn');
+        await assertCardCentered(285, '400-page virtual locate button single-click (page 285)');
+        await page.click('#ds-pdf-cancel-btn');
+
+        // 翻到末尾附近第 395 页再次打开，不应被旧 scrollHeight 截断
+        await page.evaluate(() => {
+            els.container.scrollTop = pdfPageTop(395) - 60;
+            updateHUDAndOutline();
+        });
+        await page.waitForFunction(() => state.currentPhysicalPage === 395);
+        await page.click('#ds-chat-pdf-btn');
+        await page.waitForSelector('#ds-pdf-picker', { state: 'visible' });
+        await assertCardCentered(395, '400-page virtual auto-locate near end (page 395)');
+        await page.click('#ds-pdf-cancel-btn');
+
         assert.deepEqual(errors, []);
-        console.log('PASS HD PNG rendering, badge sync and multimodal chat payload');
+        console.log('PASS 400-page virtual picker auto-locate and single-click locate accuracy');
     } finally {
         if (browser) await browser.close();
         await new Promise(resolve => server.close(resolve));

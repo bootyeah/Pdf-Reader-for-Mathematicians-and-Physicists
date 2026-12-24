@@ -1218,10 +1218,12 @@
             .map(function (p) { return p.image_url.url; });
     }
 
-    function setEntryText(entry, newText) {
+    const editDraftImages = new WeakMap(); // .ds-edit-box -> string[] (编辑中的用户消息图片列表)
+
+    function setEntryContent(entry, newText, images) {
         if (!entry) return;
         if (entry.role === 'user') {
-            entry.content = buildUserContent(newText, getEntryImages(entry));
+            entry.content = buildUserContent(newText, images);
         } else {
             entry.content = newText;
         }
@@ -1230,7 +1232,10 @@
     function closeMsgEditor(wrap) {
         if (!wrap) return;
         const box = wrap.querySelector('.ds-edit-box');
-        if (box) box.remove();
+        if (box) {
+            editDraftImages.delete(box);
+            box.remove();
+        }
         wrap.classList.remove('is-editing');
     }
 
@@ -1249,15 +1254,48 @@
         }
         wrap.classList.add('is-editing');
         const isUser = entry.role === 'user';
+        const draftImgs = isUser ? getEntryImages(entry).slice() : [];
         const box = document.createElement('div');
         box.className = 'ds-edit-box';
         box.innerHTML =
+            (isUser ? '<div class="ds-edit-thumbs" hidden></div>' : '') +
             '<textarea class="ds-edit-input" rows="2"></textarea>' +
             '<div class="ds-edit-toolbar">' +
                 '<button type="button" class="ds-edit-btn ds-edit-cancel">取消</button>' +
                 '<button type="button" class="ds-edit-btn ' + (isUser ? '' : 'ds-edit-primary ') + 'ds-edit-save" title="仅保存修改到上下文，不清空后续记录">保存修改</button>' +
                 (isUser ? '<button type="button" class="ds-edit-btn ds-edit-primary ds-edit-resend" title="保存修改并截断后续消息，立即重新发送给 AI">保存并重发</button>' : '') +
             '</div>';
+        if (isUser) {
+            editDraftImages.set(box, draftImgs);
+            const editThumbsEl = box.querySelector('.ds-edit-thumbs');
+            const renderEditThumbs = function () {
+                if (!draftImgs.length) {
+                    editThumbsEl.hidden = true;
+                    editThumbsEl.innerHTML = '';
+                    return;
+                }
+                editThumbsEl.hidden = false;
+                editThumbsEl.innerHTML = draftImgs.map(function (src, idx) {
+                    return '<div class="ds-edit-thumb">' +
+                        '<img src="' + src + '" alt="图片">' +
+                        '<button type="button" class="ds-thumb-del ds-edit-thumb-del" data-idx="' + idx + '" title="删除此图片" aria-label="删除此图片">' +
+                            '<i class="ph ph-x"></i>' +
+                        '</button>' +
+                    '</div>';
+                }).join('');
+            };
+            editThumbsEl.addEventListener('click', function (e) {
+                const delBtn = e.target.closest && e.target.closest('.ds-edit-thumb-del');
+                if (!delBtn) return;
+                e.stopPropagation();
+                const idx = Number(delBtn.dataset.idx);
+                if (Number.isInteger(idx) && idx >= 0 && idx < draftImgs.length) {
+                    draftImgs.splice(idx, 1);
+                    renderEditThumbs();
+                }
+            });
+            renderEditThumbs();
+        }
         const bubble = wrap.querySelector('.ds-bubble');
         wrap.insertBefore(box, bubble ? bubble.nextSibling : null);
 
@@ -1308,15 +1346,18 @@
             return;
         }
         const entry = msgEntryMap.get(wrap);
-        const ta = wrap.querySelector('.ds-edit-input');
+        const box = wrap.querySelector('.ds-edit-box');
+        const ta = box && box.querySelector('.ds-edit-input');
         if (!entry || !ta) return;
         const newText = ta.value.trim();
-        const imgs = getEntryImages(entry);
+        const imgs = (entry.role === 'user' && editDraftImages.has(box))
+            ? editDraftImages.get(box).slice()
+            : getEntryImages(entry);
         if (!newText && !imgs.length) {
             flashHint('内容不能为空，如需移除请点删除');
             return;
         }
-        setEntryText(entry, newText);
+        setEntryContent(entry, newText, imgs);
         if (entry.role === 'user') {
             const bubble = wrap.querySelector('.ds-bubble');
             if (bubble) renderUserBubble(bubble, newText, imgs);
@@ -1654,6 +1695,7 @@
             }
             if (e.key === 'Escape') {
                 e.preventDefault();
+                if (cropModalOpen) { closeImageCropModal(); return; }
                 if (pdfPickerOpen) { closePdfPicker(); return; }
                 if (streaming) abortStream(); else hidePanel();
             }
@@ -1833,7 +1875,7 @@
         panel.addEventListener('contextmenu', function (e) { e.stopPropagation(); });
         panel.addEventListener('wheel', function (e) { e.stopPropagation(); }, { passive: true });
         bodyEl.addEventListener('mousedown', function (e) {
-            if (e.target.closest('.ds-message-copy, .ds-msg-action, .ds-edit-btn, .ds-tikz-retry-btn')) { e.preventDefault(); return; }
+            if (e.target.closest('.ds-message-copy, .ds-msg-action, .ds-edit-btn, .ds-edit-thumb-del, .ds-tikz-retry-btn')) { e.preventDefault(); return; }
             if (e.button === 0) selectingBody = e.target.closest('.ds-content');
         });
         document.addEventListener('mouseup', function () {
@@ -1985,6 +2027,21 @@
 
         // Esc 收起面板；D 打开 / 关闭对话面板（输入文字或组合键时不触发）
         document.addEventListener('keydown', function (e) {
+            if (cropModalOpen) {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closeImageCropModal();
+                    return;
+                }
+                if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    applyImageCrop();
+                    return;
+                }
+                return;
+            }
             if (e.key === 'Escape' && panelVisible) {
                 if (pdfPickerOpen) { e.preventDefault(); closePdfPicker(); return; }
                 if (e.target && e.target.closest && e.target.closest('#ds-chat-panel')) return;
@@ -2235,19 +2292,31 @@
         const rs = getReaderState();
         thumbsEl.innerHTML = attachments.map(function (a) {
             const badge = a.pdfPage ? (a.pdfLabel || formatPdfPageLabel(a.pdfPage, rs, true)) : '';
-            return '<div class="ds-thumb" data-id="' + a.id + '" title="' + escapeHtml(a.name) + '">' +
+            const croppedCls = a.cropRect ? ' is-cropped' : '';
+            const tip = (a.name || '图片') + (a.cropRect ? '（已裁剪 · 点击调整）' : ' · 点击裁剪');
+            return '<div class="ds-thumb' + croppedCls + '" data-id="' + a.id + '" title="' + escapeHtml(tip) + '">' +
                 '<img src="' + a.dataUrl + '" alt="">' +
+                '<span class="ds-thumb-crop-hint" aria-hidden="true"><i class="ph ph-crop"></i></span>' +
                 (badge ? '<span class="ds-thumb-badge">' + escapeHtml(badge) + '</span>' : '') +
                 '<button type="button" class="ds-thumb-del" data-del="' + a.id + '" title="移除">' +
                     '<i class="ph ph-x"></i>' +
                 '</button>' +
             '</div>';
         }).join('');
+        thumbsEl.querySelectorAll('.ds-thumb').forEach(function (thumb) {
+            thumb.addEventListener('click', function (e) {
+                if (e.target.closest && e.target.closest('.ds-thumb-del')) return;
+                e.stopPropagation();
+                openImageCropModal(thumb.dataset.id);
+            });
+        });
         thumbsEl.querySelectorAll('.ds-thumb-del').forEach(function (btn) {
             btn.addEventListener('click', function (e) {
                 e.stopPropagation();
-                const removed = attachments.find(function (a) { return a.id === btn.dataset.del; });
-                attachments = attachments.filter(function (a) { return a.id !== btn.dataset.del; });
+                const delId = btn.dataset.del;
+                if (cropModalOpen && cropTargetId === delId) closeImageCropModal();
+                const removed = attachments.find(function (a) { return a.id === delId; });
+                attachments = attachments.filter(function (a) { return a.id !== delId; });
                 renderThumbs();
                 if (pdfPickerOpen && removed && removed.pdfPage) {
                     pdfSelectedPages = pdfSelectedPages.filter(function (p) { return p !== removed.pdfPage; });
@@ -2257,6 +2326,382 @@
                 }
             });
         });
+    }
+
+    // =========================================================================
+    // 六·二、附件图片裁剪弹窗
+    // =========================================================================
+    let cropModalOpen = false;
+    let cropTargetId = null;
+    let cropModalEl = null;
+    let cropStageEl = null;
+    let cropWrapEl = null;
+    let cropImgEl = null;
+    let cropHoleEl = null;
+    let cropBoxEl = null;
+    let cropSourceEl = null;
+    let cropDimsEl = null;
+    let cropResetBtn = null;
+    let cropConfirmBtn = null;
+    let cropRect = { x: 0, y: 0, w: 1, h: 1 };
+    let cropNaturalW = 0;
+    let cropNaturalH = 0;
+    let cropWrapW = 0;
+    let cropWrapH = 0;
+    let cropApplying = false;
+    let cropDrag = null;
+    let cropBackdropDown = false;
+    let cropResizeBound = null;
+
+    function isFullCropRect(r) {
+        return !r || (r.x <= 0.002 && r.y <= 0.002 && r.w >= 0.996 && r.h >= 0.996);
+    }
+
+    function clamp01(v) {
+        return v < 0 ? 0 : (v > 1 ? 1 : v);
+    }
+
+    function ensureCropModal() {
+        if (cropModalEl) return;
+        cropModalEl = document.createElement('div');
+        cropModalEl.id = 'ds-crop-modal';
+        cropModalEl.className = 'ds-crop-modal';
+        cropModalEl.hidden = true;
+        cropModalEl.setAttribute('role', 'dialog');
+        cropModalEl.setAttribute('aria-modal', 'true');
+        cropModalEl.setAttribute('aria-labelledby', 'ds-crop-title');
+        cropModalEl.innerHTML =
+            '<div class="ds-crop-dialog">' +
+                '<div class="ds-crop-header">' +
+                    '<div class="ds-crop-title-group">' +
+                        '<i class="ph ph-crop ds-crop-title-icon" aria-hidden="true"></i>' +
+                        '<span class="ds-crop-title" id="ds-crop-title">裁剪图片</span>' +
+                        '<span class="ds-crop-source" id="ds-crop-source"></span>' +
+                    '</div>' +
+                    '<div class="ds-crop-header-right">' +
+                        '<span class="ds-crop-dims" id="ds-crop-dims"></span>' +
+                        '<button type="button" class="ds-chat-hbtn ds-chat-hbtn-close" id="ds-crop-close-btn" title="关闭 (Esc)" aria-label="关闭裁剪窗口">' +
+                            '<i class="ph ph-x"></i>' +
+                        '</button>' +
+                    '</div>' +
+                '</div>' +
+                '<div class="ds-crop-stage" id="ds-crop-stage">' +
+                    '<div class="ds-crop-canvas-wrap" id="ds-crop-canvas-wrap">' +
+                        '<img class="ds-crop-img" id="ds-crop-img" alt="" draggable="false">' +
+                        '<div class="ds-crop-scrim-clip" aria-hidden="true">' +
+                            '<div class="ds-crop-scrim-hole" id="ds-crop-scrim-hole"></div>' +
+                        '</div>' +
+                        '<div class="ds-crop-box" id="ds-crop-box">' +
+                            '<div class="ds-crop-grid" aria-hidden="true">' +
+                                '<span class="ds-crop-grid-v1"></span>' +
+                                '<span class="ds-crop-grid-v2"></span>' +
+                                '<span class="ds-crop-grid-h1"></span>' +
+                                '<span class="ds-crop-grid-h2"></span>' +
+                            '</div>' +
+                            '<span class="ds-crop-handle ds-crop-edge-n" data-handle="n"></span>' +
+                            '<span class="ds-crop-handle ds-crop-edge-s" data-handle="s"></span>' +
+                            '<span class="ds-crop-handle ds-crop-edge-w" data-handle="w"></span>' +
+                            '<span class="ds-crop-handle ds-crop-edge-e" data-handle="e"></span>' +
+                            '<span class="ds-crop-handle ds-crop-corner-nw" data-handle="nw"></span>' +
+                            '<span class="ds-crop-handle ds-crop-corner-ne" data-handle="ne"></span>' +
+                            '<span class="ds-crop-handle ds-crop-corner-sw" data-handle="sw"></span>' +
+                            '<span class="ds-crop-handle ds-crop-corner-se" data-handle="se"></span>' +
+                        '</div>' +
+                    '</div>' +
+                '</div>' +
+                '<div class="ds-crop-foot">' +
+                    '<div class="ds-crop-foot-btns">' +
+                        '<button type="button" class="ds-edit-btn" id="ds-crop-reset-btn">还原原图</button>' +
+                        '<button type="button" class="ds-edit-btn" id="ds-crop-cancel-btn">取消</button>' +
+                        '<button type="button" class="ds-edit-btn ds-edit-primary" id="ds-crop-confirm-btn">应用裁剪</button>' +
+                    '</div>' +
+                '</div>' +
+            '</div>';
+        document.body.appendChild(cropModalEl);
+
+        cropStageEl = cropModalEl.querySelector('#ds-crop-stage');
+        cropWrapEl = cropModalEl.querySelector('#ds-crop-canvas-wrap');
+        cropImgEl = cropModalEl.querySelector('#ds-crop-img');
+        cropHoleEl = cropModalEl.querySelector('#ds-crop-scrim-hole');
+        cropBoxEl = cropModalEl.querySelector('#ds-crop-box');
+        cropSourceEl = cropModalEl.querySelector('#ds-crop-source');
+        cropDimsEl = cropModalEl.querySelector('#ds-crop-dims');
+        cropResetBtn = cropModalEl.querySelector('#ds-crop-reset-btn');
+        cropConfirmBtn = cropModalEl.querySelector('#ds-crop-confirm-btn');
+
+        cropModalEl.addEventListener('pointerdown', function (e) {
+            cropBackdropDown = (e.target === cropModalEl);
+        });
+        cropModalEl.addEventListener('click', function (e) {
+            if (e.target === cropModalEl && cropBackdropDown) closeImageCropModal();
+            cropBackdropDown = false;
+        });
+        cropModalEl.querySelector('#ds-crop-close-btn').addEventListener('click', closeImageCropModal);
+        cropModalEl.querySelector('#ds-crop-cancel-btn').addEventListener('click', closeImageCropModal);
+        cropResetBtn.addEventListener('click', function () {
+            cropRect = { x: 0, y: 0, w: 1, h: 1 };
+            syncCropBoxUI();
+        });
+        cropConfirmBtn.addEventListener('click', applyImageCrop);
+
+        function pointInWrap(e) {
+            const rect = cropWrapEl.getBoundingClientRect();
+            const w = Math.max(1, rect.width);
+            const h = Math.max(1, rect.height);
+            return {
+                x: clamp01((e.clientX - rect.left) / w),
+                y: clamp01((e.clientY - rect.top) / h),
+                w: w,
+                h: h
+            };
+        }
+
+        function onCropPointerDown(e) {
+            if (e.button !== 0 || cropApplying || !cropWrapW || !cropWrapH) return;
+            const handleEl = e.target.closest && e.target.closest('.ds-crop-handle');
+            const onBox = !handleEl && (e.target === cropBoxEl || (e.target.closest && e.target.closest('#ds-crop-box')));
+            const pt = pointInWrap(e);
+            let mode = 'draw';
+            let handle = '';
+            if (handleEl) {
+                mode = 'resize';
+                handle = handleEl.dataset.handle || '';
+                handleEl.classList.add('is-active');
+            } else if (onBox && !isFullCropRect(cropRect)) {
+                mode = 'move';
+            }
+            e.preventDefault();
+            cropDrag = {
+                pointerId: e.pointerId,
+                mode: mode,
+                handle: handle,
+                handleEl: handleEl || null,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                startPt: pt,
+                startRect: { x: cropRect.x, y: cropRect.y, w: cropRect.w, h: cropRect.h },
+                moved: false
+            };
+            cropModalEl.classList.add('is-dragging');
+            try { cropStageEl.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+
+        function onCropPointerMove(e) {
+            if (!cropDrag || e.pointerId !== cropDrag.pointerId) return;
+            const dxPx = e.clientX - cropDrag.startClientX;
+            const dyPx = e.clientY - cropDrag.startClientY;
+            if (!cropDrag.moved && Math.hypot(dxPx, dyPx) < 3) return;
+            cropDrag.moved = true;
+
+            const rect = cropWrapEl.getBoundingClientRect();
+            const wrapW = Math.max(1, rect.width);
+            const wrapH = Math.max(1, rect.height);
+            const minW = Math.min(0.95, 24 / wrapW);
+            const minH = Math.min(0.95, 24 / wrapH);
+            const dx = dxPx / wrapW;
+            const dy = dyPx / wrapH;
+            const s = cropDrag.startRect;
+
+            if (cropDrag.mode === 'move') {
+                cropRect = {
+                    x: Math.max(0, Math.min(1 - s.w, s.x + dx)),
+                    y: Math.max(0, Math.min(1 - s.h, s.y + dy)),
+                    w: s.w,
+                    h: s.h
+                };
+            } else if (cropDrag.mode === 'draw') {
+                const cur = pointInWrap(e);
+                let x0 = Math.min(cropDrag.startPt.x, cur.x);
+                let y0 = Math.min(cropDrag.startPt.y, cur.y);
+                let x1 = Math.max(cropDrag.startPt.x, cur.x);
+                let y1 = Math.max(cropDrag.startPt.y, cur.y);
+                if (x1 - x0 < minW) {
+                    if (cur.x >= cropDrag.startPt.x) x1 = Math.min(1, x0 + minW);
+                    else x0 = Math.max(0, x1 - minW);
+                }
+                if (y1 - y0 < minH) {
+                    if (cur.y >= cropDrag.startPt.y) y1 = Math.min(1, y0 + minH);
+                    else y0 = Math.max(0, y1 - minH);
+                }
+                cropRect = { x: x0, y: y0, w: Math.max(minW, x1 - x0), h: Math.max(minH, y1 - y0) };
+            } else if (cropDrag.mode === 'resize') {
+                let left = s.x;
+                let top = s.y;
+                let right = s.x + s.w;
+                let bottom = s.y + s.h;
+                const h = cropDrag.handle;
+                if (h.indexOf('w') !== -1) left = Math.max(0, Math.min(right - minW, s.x + dx));
+                if (h.indexOf('e') !== -1) right = Math.min(1, Math.max(left + minW, s.x + s.w + dx));
+                if (h.indexOf('n') !== -1) top = Math.max(0, Math.min(bottom - minH, s.y + dy));
+                if (h.indexOf('s') !== -1) bottom = Math.min(1, Math.max(top + minH, s.y + s.h + dy));
+                cropRect = { x: left, y: top, w: right - left, h: bottom - top };
+            }
+            syncCropBoxUI();
+        }
+
+        function onCropPointerEnd(e) {
+            if (!cropDrag || (e && e.pointerId != null && e.pointerId !== cropDrag.pointerId)) return;
+            if (cropDrag.handleEl) cropDrag.handleEl.classList.remove('is-active');
+            try { cropStageEl.releasePointerCapture(cropDrag.pointerId); } catch (_) {}
+            cropDrag = null;
+            cropModalEl.classList.remove('is-dragging');
+            syncCropBoxUI();
+        }
+
+        cropStageEl.addEventListener('pointerdown', onCropPointerDown);
+        cropStageEl.addEventListener('pointermove', onCropPointerMove);
+        cropStageEl.addEventListener('pointerup', onCropPointerEnd);
+        cropStageEl.addEventListener('pointercancel', onCropPointerEnd);
+        cropStageEl.addEventListener('lostpointercapture', onCropPointerEnd);
+    }
+
+    function layoutCropStage() {
+        if (!cropModalOpen || !cropStageEl || !cropWrapEl || !cropNaturalW || !cropNaturalH) return;
+        const cs = getComputedStyle(cropStageEl);
+        const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+        const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        const availW = Math.max(120, cropStageEl.clientWidth - padX);
+        const availH = Math.max(120, cropStageEl.clientHeight - padY);
+        const scale = Math.min(availW / cropNaturalW, availH / cropNaturalH);
+        cropWrapW = Math.max(40, Math.round(cropNaturalW * scale));
+        cropWrapH = Math.max(40, Math.round(cropNaturalH * scale));
+        cropWrapEl.style.width = cropWrapW + 'px';
+        cropWrapEl.style.height = cropWrapH + 'px';
+        syncCropBoxUI();
+    }
+
+    function syncCropBoxUI() {
+        if (!cropBoxEl || !cropHoleEl) return;
+        const leftPct = (cropRect.x * 100).toFixed(4) + '%';
+        const topPct = (cropRect.y * 100).toFixed(4) + '%';
+        const widthPct = (cropRect.w * 100).toFixed(4) + '%';
+        const heightPct = (cropRect.h * 100).toFixed(4) + '%';
+        cropBoxEl.style.left = cropHoleEl.style.left = leftPct;
+        cropBoxEl.style.top = cropHoleEl.style.top = topPct;
+        cropBoxEl.style.width = cropHoleEl.style.width = widthPct;
+        cropBoxEl.style.height = cropHoleEl.style.height = heightPct;
+
+        const full = isFullCropRect(cropRect);
+        cropBoxEl.classList.toggle('is-full', full);
+        cropBoxEl.classList.toggle('is-compact-w', cropRect.w * cropWrapW < 72);
+        cropBoxEl.classList.toggle('is-compact-h', cropRect.h * cropWrapH < 72);
+        if (cropResetBtn) cropResetBtn.disabled = full;
+
+        if (cropDimsEl && cropNaturalW && cropNaturalH) {
+            const pw = Math.max(1, Math.round(cropRect.w * cropNaturalW));
+            const ph = Math.max(1, Math.round(cropRect.h * cropNaturalH));
+            cropDimsEl.textContent = pw + ' × ' + ph;
+        }
+    }
+
+    function openImageCropModal(attachmentId) {
+        const att = attachments.find(function (a) { return a.id === attachmentId; });
+        if (!att) return;
+        ensureCropModal();
+        cropTargetId = att.id;
+        cropApplying = false;
+        cropDrag = null;
+        cropNaturalW = 0;
+        cropNaturalH = 0;
+        cropWrapW = 0;
+        cropWrapH = 0;
+        cropRect = att.cropRect
+            ? { x: att.cropRect.x, y: att.cropRect.y, w: att.cropRect.w, h: att.cropRect.h }
+            : { x: 0, y: 0, w: 1, h: 1 };
+        cropSourceEl.textContent = att.name || '';
+        cropDimsEl.textContent = '';
+        cropConfirmBtn.disabled = false;
+        cropConfirmBtn.textContent = '应用裁剪';
+        cropModalEl.hidden = false;
+        cropModalOpen = true;
+
+        if (!cropResizeBound) {
+            cropResizeBound = function () { layoutCropStage(); };
+            window.addEventListener('resize', cropResizeBound);
+        }
+
+        const src = att.originalDataUrl || att.dataUrl;
+        const onLoaded = function () {
+            if (!cropModalOpen || cropTargetId !== att.id) return;
+            cropNaturalW = cropImgEl.naturalWidth || 1;
+            cropNaturalH = cropImgEl.naturalHeight || 1;
+            layoutCropStage();
+            requestAnimationFrame(function () {
+                if (cropModalOpen && cropTargetId === att.id) layoutCropStage();
+            });
+        };
+        cropImgEl.onload = onLoaded;
+        cropImgEl.src = src;
+        if (cropImgEl.complete && cropImgEl.naturalWidth > 0) onLoaded();
+    }
+
+    function closeImageCropModal() {
+        cropModalOpen = false;
+        cropTargetId = null;
+        cropApplying = false;
+        if (cropDrag && cropDrag.handleEl) cropDrag.handleEl.classList.remove('is-active');
+        cropDrag = null;
+        if (cropModalEl) {
+            cropModalEl.classList.remove('is-dragging');
+            cropModalEl.hidden = true;
+        }
+        if (cropResizeBound) {
+            window.removeEventListener('resize', cropResizeBound);
+            cropResizeBound = null;
+        }
+        if (panelVisible && inputEl) inputEl.focus();
+    }
+
+    async function applyImageCrop() {
+        if (!cropModalOpen || cropApplying) return;
+        const att = attachments.find(function (a) { return a.id === cropTargetId; });
+        if (!att) { closeImageCropModal(); return; }
+
+        if (isFullCropRect(cropRect)) {
+            if (att.originalDataUrl) {
+                att.dataUrl = att.originalDataUrl;
+                delete att.cropRect;
+                renderThumbs();
+            }
+            closeImageCropModal();
+            return;
+        }
+        if (!cropImgEl || !cropNaturalW || !cropNaturalH) { closeImageCropModal(); return; }
+
+        cropApplying = true;
+        cropConfirmBtn.disabled = true;
+        cropConfirmBtn.textContent = '处理中…';
+        try {
+            const sx = Math.max(0, Math.min(cropNaturalW - 1, Math.round(cropRect.x * cropNaturalW)));
+            const sy = Math.max(0, Math.min(cropNaturalH - 1, Math.round(cropRect.y * cropNaturalH)));
+            const sw = Math.max(1, Math.min(cropNaturalW - sx, Math.round(cropRect.w * cropNaturalW)));
+            const sh = Math.max(1, Math.min(cropNaturalH - sy, Math.round(cropRect.h * cropNaturalH)));
+            const canvas = document.createElement('canvas');
+            canvas.width = sw;
+            canvas.height = sh;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(cropImgEl, sx, sy, sw, sh, 0, 0, sw, sh);
+            const croppedDataUrl = await encodeHighResCanvas(canvas);
+            if (!cropModalOpen || cropTargetId !== att.id) return;
+            if (!att.originalDataUrl) att.originalDataUrl = att.dataUrl;
+            att.dataUrl = croppedDataUrl;
+            att.cropRect = {
+                x: sx / cropNaturalW,
+                y: sy / cropNaturalH,
+                w: sw / cropNaturalW,
+                h: sh / cropNaturalH
+            };
+            renderThumbs();
+            closeImageCropModal();
+        } catch (_) {
+            flashHint('图片裁剪失败，请重试');
+        } finally {
+            cropApplying = false;
+            if (cropConfirmBtn) {
+                cropConfirmBtn.disabled = false;
+                cropConfirmBtn.textContent = '应用裁剪';
+            }
+        }
     }
 
     // =========================================================================
@@ -2305,9 +2750,44 @@
         }
     }
 
+    async function encodeHighResCanvas(canvas) {
+        let blob = await canvasToBlobAsync(canvas, 'image/png');
+        if (blob && blob.size > MAX_IMAGE_BYTES) {
+            blob = await canvasToBlobAsync(canvas, 'image/jpeg', 0.92);
+        }
+        if (blob && blob.size > MAX_IMAGE_BYTES) {
+            blob = await canvasToBlobAsync(canvas, 'image/jpeg', 0.82);
+        }
+        if (blob) {
+            canvas.width = 0;
+            canvas.height = 0;
+            return await blobToDataUrlAsync(blob);
+        }
+        const approxBytes = function (url) {
+            const comma = url.indexOf(',');
+            return comma === -1 ? 0 : Math.floor((url.length - comma - 1) * 3 / 4);
+        };
+        let dataUrl = canvas.toDataURL('image/png');
+        if (approxBytes(dataUrl) > MAX_IMAGE_BYTES) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        }
+        if (approxBytes(dataUrl) > MAX_IMAGE_BYTES) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+        }
+        canvas.width = 0;
+        canvas.height = 0;
+        return dataUrl;
+    }
+
     function getCurrentPdfPage(rs, totalPages) {
         const cur = rs && Number(rs.currentPhysicalPage);
         if (Number.isInteger(cur) && cur >= 1 && cur <= totalPages) return cur;
+        const viewerEl = document.getElementById('viewer-container');
+        const pagesEl = document.getElementById('pages-container');
+        if (viewerEl && pagesEl && typeof pdfPageAtOffset === 'function' && rs && Array.isArray(rs.pageDimensions) && rs.pageDimensions.length) {
+            const est = pdfPageAtOffset(viewerEl.scrollTop + viewerEl.clientHeight / 2 - pagesEl.offsetTop);
+            if (Number.isInteger(est) && est >= 1 && est <= totalPages) return est;
+        }
         return 1;
     }
 
@@ -2530,17 +3010,57 @@
         return card;
     }
 
-    function syncPdfPickerVirtualWindow() {
+    function estimateVirtualRowStride(v) {
+        const gridW = pdfGridEl ? (pdfGridEl.clientWidth - 24) : 0;
+        if (gridW > 40) {
+            const colW = (gridW - 12) / 2;
+            const dim = (v.dims && (v.dims[Math.max(0, pdfShownCurrentPage - 1)] || v.dims[0])) || null;
+            const aspect = (dim && dim.width > 0 && dim.height > 0) ? (dim.height / dim.width) : (842 / 595);
+            const thumbH = Math.max(190, colW * aspect);
+            return Math.round(thumbH + 35 + 12);
+        }
+        return v.rowStride || PDF_PICKER_EST_ROW_STRIDE;
+    }
+
+    function measureVirtualRowStride(v) {
+        if (!pdfGridEl) return v.rowStride || PDF_PICKER_EST_ROW_STRIDE;
+        const gridW = pdfGridEl.clientWidth;
+        if (gridW > 0 && v.measuredGridWidth === gridW && v.strideMeasured) {
+            return v.rowStride;
+        }
+        const heights = [];
+        pdfCardMap.forEach(function (card) {
+            if (card.offsetHeight > 40) heights.push(card.offsetHeight + 12);
+        });
+        if (heights.length) {
+            heights.sort(function (a, b) { return a - b; });
+            v.rowStride = heights[Math.floor(heights.length / 2)];
+            v.strideMeasured = true;
+            v.measuredGridWidth = gridW;
+            return v.rowStride;
+        }
+        v.rowStride = estimateVirtualRowStride(v);
+        return v.rowStride;
+    }
+
+    function measureCardScrollTop(card) {
+        if (!pdfGridEl || !card) return 0;
+        const gr = pdfGridEl.getBoundingClientRect();
+        const cr = card.getBoundingClientRect();
+        if (!gr.height || !cr.height) {
+            return Math.max(0, Math.round(card.offsetTop - Math.max(0, (pdfGridEl.clientHeight - card.offsetHeight) / 2)));
+        }
+        return Math.max(0, Math.round(pdfGridEl.scrollTop + (cr.top - gr.top) - Math.max(0, (gr.height - cr.height) / 2)));
+    }
+
+    function syncPdfPickerVirtualWindow(overrideScrollTop) {
         if (!pdfPickerOpen || !pdfGridEl || !pdfPickerVirtual) return;
         const v = pdfPickerVirtual;
-        const firstCard = pdfGridEl.querySelector('.ds-pdf-card');
-        if (firstCard && firstCard.offsetHeight > 40) {
-            v.rowStride = firstCard.offsetHeight + 12;
-        }
-        const scrollTop = Math.max(0, pdfGridEl.scrollTop);
+        measureVirtualRowStride(v);
+        const scrollTop = Math.max(0, typeof overrideScrollTop === 'number' ? overrideScrollTop : pdfGridEl.scrollTop);
         const viewH = Math.max(240, pdfGridEl.clientHeight || 420);
         const totalRows = Math.ceil(v.totalPages / 2);
-        const startRow = Math.max(0, Math.floor(scrollTop / v.rowStride) - PDF_PICKER_ROW_BUFFER);
+        const startRow = Math.max(0, Math.floor(Math.max(0, scrollTop - 12) / v.rowStride) - PDF_PICKER_ROW_BUFFER);
         const endRow = Math.min(totalRows - 1, Math.ceil((scrollTop + viewH) / v.rowStride) + PDF_PICKER_ROW_BUFFER);
         const nextStartPage = startRow * 2 + 1;
         const nextEndPage = Math.min(v.totalPages, (endRow + 1) * 2);
@@ -2638,22 +3158,41 @@
 
     function scrollPickerToPage(pageNum, instant) {
         if (!pdfGridEl) return;
+        const clamped = Math.max(1, Number(pageNum) || 1);
         if (pdfPickerVirtual) {
-            const row = Math.floor((Math.max(1, pageNum) - 1) / 2);
-            const stride = pdfPickerVirtual.rowStride || PDF_PICKER_EST_ROW_STRIDE;
-            const estTop = row * stride;
-            const targetTop = Math.max(0, estTop - Math.max(0, (pdfGridEl.clientHeight - (stride - 12)) / 2));
-            if (instant || typeof pdfGridEl.scrollTo !== 'function') {
-                pdfGridEl.scrollTop = targetTop;
-            } else {
-                pdfGridEl.scrollTo({ top: targetTop, behavior: 'smooth' });
+            const v = pdfPickerVirtual;
+            const targetPage = Math.min(v.totalPages, clamped);
+            const existingCard = pdfCardMap.get(targetPage);
+            if (!instant && existingCard && typeof pdfGridEl.scrollTo === 'function') {
+                const exactTop = measureCardScrollTop(existingCard);
+                if (Math.abs(exactTop - pdfGridEl.scrollTop) <= Math.max(600, pdfGridEl.clientHeight * 1.8)) {
+                    pdfGridEl.scrollTo({ top: exactTop, behavior: 'smooth' });
+                    return;
+                }
             }
-            syncPdfPickerVirtualWindow();
+            const stride = measureVirtualRowStride(v);
+            const row = Math.floor((targetPage - 1) / 2);
+            const estTop = Math.max(0, Math.round(12 + row * stride - Math.max(0, (pdfGridEl.clientHeight - (stride - 12)) / 2)));
+            syncPdfPickerVirtualWindow(estTop);
+            pdfGridEl.scrollTop = estTop;
+            const refinedStride = measureVirtualRowStride(v);
+            if (Math.abs(refinedStride - stride) > 2) {
+                const estTop2 = Math.max(0, Math.round(12 + row * refinedStride - Math.max(0, (pdfGridEl.clientHeight - (refinedStride - 12)) / 2)));
+                syncPdfPickerVirtualWindow(estTop2);
+                pdfGridEl.scrollTop = estTop2;
+            }
+            const card = pdfCardMap.get(targetPage);
+            if (card) {
+                const exactTop = measureCardScrollTop(card);
+                pdfGridEl.scrollTop = exactTop;
+                syncPdfPickerVirtualWindow(exactTop);
+            }
+            scanVisiblePdfPickerCards();
             return;
         }
-        const card = pdfCardMap.get(pageNum) || pdfGridEl.querySelector('.ds-pdf-card[data-page="' + pageNum + '"]');
+        const card = pdfCardMap.get(clamped) || pdfGridEl.querySelector('.ds-pdf-card[data-page="' + clamped + '"]');
         if (!card) return;
-        const targetTop = Math.max(0, card.offsetTop - Math.max(0, (pdfGridEl.clientHeight - card.offsetHeight) / 2));
+        const targetTop = measureCardScrollTop(card);
         if (instant || typeof pdfGridEl.scrollTo !== 'function') {
             pdfGridEl.scrollTop = targetTop;
         } else {
@@ -2800,31 +3339,7 @@
             ctx.fillStyle = '#ffffff';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
             await page.render({ canvasContext: ctx, viewport: viewport }).promise;
-
-            let blob = await canvasToBlobAsync(canvas, 'image/png');
-            if (blob && blob.size > MAX_IMAGE_BYTES) {
-                blob = await canvasToBlobAsync(canvas, 'image/jpeg', 0.92);
-            }
-            if (blob && blob.size > MAX_IMAGE_BYTES) {
-                blob = await canvasToBlobAsync(canvas, 'image/jpeg', 0.82);
-            }
-            if (blob) {
-                canvas.width = 0;
-                canvas.height = 0;
-                return await blobToDataUrlAsync(blob);
-            }
-            const approxBytes = function (url) {
-                const comma = url.indexOf(',');
-                return comma === -1 ? 0 : Math.floor((url.length - comma - 1) * 3 / 4);
-            };
-            let dataUrl = canvas.toDataURL('image/png');
-            if (approxBytes(dataUrl) > MAX_IMAGE_BYTES) {
-                dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-            }
-            if (approxBytes(dataUrl) > MAX_IMAGE_BYTES) {
-                dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-            }
-            return dataUrl;
+            return await encodeHighResCanvas(canvas);
         } finally {
             canvas.width = 0;
             canvas.height = 0;
@@ -2959,6 +3474,8 @@
                 topSpacer: topSpacer,
                 bottomSpacer: bottomSpacer,
                 rowStride: PDF_PICKER_EST_ROW_STRIDE,
+                strideMeasured: false,
+                measuredGridWidth: 0,
                 startPage: 0,
                 endPage: -1
             };
@@ -2979,7 +3496,8 @@
         modelMenu.classList.remove('show');
         const flashEl = panel.querySelector('.ds-chat-flash');
         if (flashEl) flashEl.classList.remove('show');
-        if (pdfPickerVirtual) syncPdfPickerVirtualWindow();
+        pdfGridEl.scrollTop = 0;
+        scrollPickerToPage(curPage, true);
         updatePdfPickerUI();
 
         if (pdfGridEl && !pdfGridScrollBound) {
@@ -3004,10 +3522,10 @@
             viewerEl.addEventListener('scroll', pdfViewerScrollBound, { passive: true });
         }
 
-        const targetScrollPage = pdfSelectedPages[0] || curPage;
         requestAnimationFrame(function () {
             if (!pdfPickerOpen || gen !== pdfPickerGen) return;
-            scrollPickerToPage(targetScrollPage, true);
+            syncCurrentPdfPageInPicker();
+            scrollPickerToPage(pdfShownCurrentPage || curPage, true);
             scanVisiblePdfPickerCards();
         });
     }
@@ -3074,6 +3592,7 @@
             flashHint('正在生成回答，先点停止或等它说完');
             return;
         }
+        if (cropModalOpen) closeImageCropModal();
         if (pdfPickerOpen) closePdfPicker();
         const images = attachments.slice();
         inputEl.value = '';
@@ -3397,6 +3916,7 @@
     }
 
     function hidePanel() {
+        if (cropModalOpen) closeImageCropModal();
         if (pdfPickerOpen) closePdfPicker();
         if (panel) panel.style.display = 'none';
         panelVisible = false;

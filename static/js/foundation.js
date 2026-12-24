@@ -302,6 +302,8 @@
             const qfModal = document.getElementById('quick-folder-modal');
             if (qfModal && !qfModal.classList.contains('hidden')) return true;
             if (document.getElementById('formula-crop-overlay')) return true;
+            const dsCropModal = document.getElementById('ds-crop-modal');
+            if (dsCropModal && !dsCropModal.hidden) return true;
             if (window.SidecarHandwriting?.isRegionSelecting?.()) return true;
             return false;
         }
