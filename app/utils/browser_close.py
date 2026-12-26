@@ -13,8 +13,12 @@ def close_marked_reader_tabs(token, timeout=1.8):
     import ctypes
     from ctypes import wintypes
 
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
+    # Isolate real WinDLL instances so argtypes never collide with other modules,
+    # while still honoring unittest patches placed on ctypes.windll.user32/kernel32.
+    raw_user32 = ctypes.windll.user32
+    raw_kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.WinDLL('user32', use_last_error=True) if isinstance(raw_user32, ctypes.WinDLL) else raw_user32
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True) if isinstance(raw_kernel32, ctypes.WinDLL) else raw_kernel32
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -26,7 +30,10 @@ def close_marked_reader_tabs(token, timeout=1.8):
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.BringWindowToTop.argtypes = [wintypes.HWND]
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+    user32.IsHungAppWindow.restype = wintypes.BOOL
     user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
     user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user32.GetAsyncKeyState.restype = wintypes.SHORT
@@ -55,13 +62,22 @@ def close_marked_reader_tabs(token, timeout=1.8):
         user32.EnumWindows(visit, 0)
         return windows
 
+    def is_hung(hwnd):
+        try:
+            return bool(hwnd and user32.IsHungAppWindow(hwnd) is True)
+        except Exception:
+            return False
+
     def activate(hwnd):
         # This worker thread needs a message queue before AttachThreadInput.
         message = wintypes.MSG()
         user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
         own_thread = kernel32.GetCurrentThreadId()
         foreground = user32.GetForegroundWindow()
-        foreground_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+        foreground_thread = (
+            user32.GetWindowThreadProcessId(foreground, None)
+            if foreground and not is_hung(foreground) else 0
+        )
         attached = bool(foreground_thread and foreground_thread != own_thread
                         and user32.AttachThreadInput(own_thread, foreground_thread, True))
         try:
@@ -74,8 +90,15 @@ def close_marked_reader_tabs(token, timeout=1.8):
         return active == hwnd or (active and user32.GetAncestor(active, 2) == hwnd)
 
     deadline = time.monotonic() + timeout
+    saw_marked = False
     while time.monotonic() < deadline:
         windows = find_windows()
+        if not windows:
+            if saw_marked:
+                break
+            time.sleep(0.1)
+            continue
+        saw_marked = True
         for hwnd in windows:
             # Never send a global shortcut while another application has focus,
             # or while the user is holding a modifier key.

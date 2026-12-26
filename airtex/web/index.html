@@ -749,7 +749,17 @@
     view = pages[pageIndex].view || { x: 0, y: 0, scale: 0 };
     pagesReady = true; $("pageNav").hidden = false; updatePages();
   }
+  var saveLocalTimer = 0;
+  function saveLocalPageDebounced(delayMs) {
+    if (isSidecar()) { saveLocalPage(); return; }
+    if (saveLocalTimer) clearTimeout(saveLocalTimer);
+    saveLocalTimer = setTimeout(function () {
+      saveLocalTimer = 0;
+      saveLocalPage();
+    }, delayMs || 500);
+  }
   function saveLocalPage() {
+    if (saveLocalTimer) { clearTimeout(saveLocalTimer); saveLocalTimer = 0; }
     if (isSidecar()) {
       // 并排全览随屏幕尺寸重新适配，只缓存手动缩放或平移过的视图。
       if (view.fitPair) delete sidecarViews[sidecarViewKey()];
@@ -757,12 +767,12 @@
       return;
     }
     if (!pagesEnabled || !pagesReady) return;
-    pages[pageIndex].doc = doc; pages[pageIndex].redo = redo;
+    pages[pageIndex].doc = doc;
     pages[pageIndex].undo = undo; pages[pageIndex].view = view;
     if (!notebookDb) return;
     try {
       var tx = notebookDb.transaction(["books", "pages"], "readwrite");
-      tx.objectStore("pages").put({ id: currentPageId(), doc: compactDoc(), redo: redo, undo: undo, view: view }, notebookKey + ":" + currentPageId());
+      tx.objectStore("pages").put({ id: currentPageId(), doc: compactDoc(), undo: undo, view: view }, notebookKey + ":" + currentPageId());
       tx.objectStore("books").put({ ids: pages.map(function (p) { return p.id; }), index: pageIndex, clearedSeq: serverCleared }, notebookKey);
       tx.onerror = tx.onabort = storageError;
     } catch (e) { storageError(); }
@@ -1161,102 +1171,190 @@
 
   // ---------- 绘制 ----------
   // 统一中点二次贝塞尔路径：保证 C1 连续平滑、零过冲，高倍缩放下依然丝滑无小折线。
-  function traceSmoothStroke(p) {
+  function traceSmoothStrokeOn(c, p) {
     var len = p.length;
-    ctx.beginPath();
+    c.beginPath();
     var x0 = offX + p[0][0] * scale, y0 = offY + p[0][1] * scale;
-    ctx.moveTo(x0, y0);
+    c.moveTo(x0, y0);
     if (len === 2) {
-      ctx.lineTo(offX + p[1][0] * scale, offY + p[1][1] * scale);
+      c.lineTo(offX + p[1][0] * scale, offY + p[1][1] * scale);
     } else if (len > 2) {
       var x1 = offX + p[1][0] * scale, y1 = offY + p[1][1] * scale;
-      ctx.lineTo((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+      c.lineTo((x0 + x1) * 0.5, (y0 + y1) * 0.5);
       for (var i = 1; i < len - 1; i++) {
         var cx = offX + p[i][0] * scale, cy = offY + p[i][1] * scale;
         var nx = offX + p[i + 1][0] * scale, ny = offY + p[i + 1][1] * scale;
-        ctx.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
+        c.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
       }
-      ctx.lineTo(offX + p[len - 1][0] * scale, offY + p[len - 1][1] * scale);
+      c.lineTo(offX + p[len - 1][0] * scale, offY + p[len - 1][1] * scale);
     }
-    ctx.stroke();
+    c.stroke();
   }
+  function traceSmoothStroke(p) { traceSmoothStrokeOn(ctx, p); }
 
-  function strokePath(s, alpha, glow) {
+  function strokePathOn(c, s, alpha, glow) {
     var p = s.p;
     if (!p || p.length === 0) return;
     var hasAlpha = typeof alpha === "number" && alpha < 1;
     if (hasAlpha) {
-      ctx.save();
-      ctx.globalAlpha = alpha;
+      c.save();
+      c.globalAlpha = alpha;
     }
     var lw = Math.max(0.75, (s.w || DEFAULT_PEN_WIDTH) * scale);
     if (glow && s.k !== "eraser" && p.length > 1) {
-      ctx.strokeStyle = "rgba(79,70,229,0.28)";
-      ctx.lineWidth = lw + 4 * dpr;
-      traceSmoothStroke(p);
+      c.strokeStyle = "rgba(79,70,229,0.28)";
+      c.lineWidth = lw + 4 * dpr;
+      traceSmoothStrokeOn(c, p);
     }
-    ctx.lineWidth = lw;
-    ctx.strokeStyle = ctx.fillStyle = s.k === "eraser" ? "#ffffff" : (s.c || "#111111");
+    c.lineWidth = lw;
+    c.strokeStyle = c.fillStyle = s.k === "eraser" ? "#ffffff" : (s.c || "#111111");
     if (p.length === 1) {
-      var r = ctx.lineWidth / 2;
-      ctx.beginPath();
-      ctx.arc(offX + p[0][0] * scale, offY + p[0][1] * scale, r, 0, Math.PI * 2);
-      ctx.fill();
+      var r = c.lineWidth / 2;
+      c.beginPath();
+      c.arc(offX + p[0][0] * scale, offY + p[0][1] * scale, r, 0, Math.PI * 2);
+      c.fill();
     } else {
-      traceSmoothStroke(p);
+      traceSmoothStrokeOn(c, p);
     }
-    if (hasAlpha) ctx.restore();
+    if (hasAlpha) c.restore();
+  }
+  function strokePath(s, alpha, glow) { strokePathOn(ctx, s, alpha, glow); }
+
+  function paintBoardBackgroundOn(c) {
+    c.save();
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    if (isSidecar()) {
+      c.fillStyle = "#e5e7eb";
+      c.fillRect(0, 0, canvas.width, canvas.height);
+      var px = offX - (sidecarWithPdf ? doc.w * scale : 0), py = offY, pw = boardWidth() * scale, ph = doc.h * scale;
+      c.fillStyle = "#fdfcf9";
+      c.fillRect(px, py, pw, ph);
+      if (sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0) {
+        c.drawImage(sidecarBgImg, px, py, pw, ph);
+      }
+      c.strokeStyle = "rgba(148, 163, 184, 0.55)";
+      c.lineWidth = Math.max(1, dpr);
+      c.strokeRect(px, py, pw, ph);
+    } else {
+      c.fillStyle = "#ffffff";
+      c.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    c.restore();
+  }
+
+  var staticCanvas = document.createElement("canvas");
+  var staticCtx = staticCanvas.getContext("2d");
+  var staticMeta = { key: "", strokesRef: null, count: 0, firstStroke: null, lastStroke: null, lastPtsLen: 0 };
+  var regionPreviewCache = null, regionPreviewAt = 0;
+  var redrawRafId = 0;
+  function scheduleRedraw() {
+    if (redrawRafId) return;
+    redrawRafId = requestAnimationFrame(function () {
+      redrawRafId = 0;
+      redraw();
+    });
   }
 
   function redraw() {
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    if (isSidecar()) {
-      ctx.fillStyle = "#e5e7eb";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      var px = offX - (sidecarWithPdf ? doc.w * scale : 0), py = offY, pw = boardWidth() * scale, ph = doc.h * scale;
-      ctx.fillStyle = "#fdfcf9";
-      ctx.fillRect(px, py, pw, ph);
-      if (sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0) {
-        ctx.drawImage(sidecarBgImg, px, py, pw, ph);
-      }
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.55)";
-      ctx.lineWidth = Math.max(1, dpr);
-      ctx.strokeRect(px, py, pw, ph);
-    } else {
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-    }
-    ctx.restore();
     var previewHit = null;
     if (regionDrag && doc.strokes.length <= 600) {
-      previewHit = computeRegionMatches(regionDrag);
-    }
-    ctx.save();
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    var invScale = 1 / Math.max(scale, 0.0001);
-    var padDoc = (6 * dpr) * invScale;
-    var visLeft = -offX * invScale - padDoc;
-    var visTop = -offY * invScale - padDoc;
-    var visRight = (canvas.width - offX) * invScale + padDoc;
-    var visBottom = (canvas.height - offY) * invScale + padDoc;
-    for (var i = 0; i < doc.strokes.length; i++) {
-      var st = doc.strokes[i];
-      var bb = strokeBBox(st);
-      if (!bb || bb.right < visLeft || bb.left > visRight || bb.bottom < visTop || bb.top > visBottom) continue;
-      if (previewHit) {
-        var matched = !!previewHit[i];
-        strokePath(st, matched ? 1 : 0.28, matched);
-      } else {
-        strokePath(st);
+      var nowHit = performance.now();
+      if (!regionPreviewCache || nowHit - regionPreviewAt >= 90) {
+        regionPreviewCache = computeRegionMatches(regionDrag);
+        regionPreviewAt = nowHit;
       }
+      previewHit = regionPreviewCache;
+    } else {
+      regionPreviewCache = null;
+      regionPreviewAt = 0;
     }
-    if (drawing) strokePath(drawing);
-    ctx.restore();
+
+    var strokes = doc.strokes;
+    var count = strokes.length;
+    var canUseStatic = !!(staticCtx && !previewHit && !(selectionDrag && selectionDrag.kind === "move") && canvas.width > 0 && canvas.height > 0);
+    if (canUseStatic) {
+      var bgReady = (sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0) ? sidecarBgRev : -1;
+      var geomKey = canvas.width + "x" + canvas.height + "|" + offX.toFixed(2) + "," + offY.toFixed(2) + "," + scale.toFixed(5) + "|" + (isSidecar() ? (sidecarWithPdf ? "sp" : "s") : "b") + "|" + doc.w + "x" + doc.h + "|" + bgReady;
+      var firstSt = count > 0 ? strokes[0] : null;
+      var lastSt = count > 0 ? strokes[count - 1] : null;
+      var lastLen = (lastSt && lastSt.p) ? lastSt.p.length : 0;
+      var sameGeom = (staticCanvas.width === canvas.width && staticCanvas.height === canvas.height && staticMeta.key === geomKey);
+      var exactHit = sameGeom && staticMeta.strokesRef === strokes && staticMeta.count === count
+        && staticMeta.firstStroke === firstSt && staticMeta.lastStroke === lastSt && staticMeta.lastPtsLen === lastLen;
+      var appendHit = !exactHit && sameGeom && staticMeta.strokesRef === strokes && count === staticMeta.count + 1
+        && (count === 1 || (staticMeta.firstStroke === firstSt && strokes[count - 2] === staticMeta.lastStroke));
+
+      if (appendHit) {
+        staticCtx.save();
+        staticCtx.setTransform(1, 0, 0, 1, 0, 0);
+        staticCtx.lineCap = "round";
+        staticCtx.lineJoin = "round";
+        strokePathOn(staticCtx, lastSt);
+        staticCtx.restore();
+        staticMeta.count = count;
+        staticMeta.firstStroke = firstSt;
+        staticMeta.lastStroke = lastSt;
+        staticMeta.lastPtsLen = lastLen;
+      } else if (!exactHit) {
+        if (staticCanvas.width !== canvas.width) staticCanvas.width = canvas.width;
+        if (staticCanvas.height !== canvas.height) staticCanvas.height = canvas.height;
+        paintBoardBackgroundOn(staticCtx);
+        staticCtx.save();
+        staticCtx.lineCap = "round";
+        staticCtx.lineJoin = "round";
+        var invScaleS = 1 / Math.max(scale, 0.0001);
+        var padDocS = (6 * dpr) * invScaleS;
+        var vL = -offX * invScaleS - padDocS, vT = -offY * invScaleS - padDocS;
+        var vR = (canvas.width - offX) * invScaleS + padDocS, vB = (canvas.height - offY) * invScaleS + padDocS;
+        for (var si = 0; si < count; si++) {
+          var sst = strokes[si];
+          var sbb = strokeBBox(sst);
+          if (!sbb || sbb.right < vL || sbb.left > vR || sbb.bottom < vT || sbb.top > vB) continue;
+          strokePathOn(staticCtx, sst);
+        }
+        staticCtx.restore();
+        staticMeta = { key: geomKey, strokesRef: strokes, count: count, firstStroke: firstSt, lastStroke: lastSt, lastPtsLen: lastLen };
+      }
+
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(staticCanvas, 0, 0);
+      ctx.restore();
+      if (drawing) {
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        strokePathOn(ctx, drawing);
+        ctx.restore();
+      }
+    } else {
+      paintBoardBackgroundOn(ctx);
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      var invScale = 1 / Math.max(scale, 0.0001);
+      var padDoc = (6 * dpr) * invScale;
+      var visLeft = -offX * invScale - padDoc;
+      var visTop = -offY * invScale - padDoc;
+      var visRight = (canvas.width - offX) * invScale + padDoc;
+      var visBottom = (canvas.height - offY) * invScale + padDoc;
+      for (var i = 0; i < count; i++) {
+        var st = strokes[i];
+        var bb = strokeBBox(st);
+        if (!bb || bb.right < visLeft || bb.left > visRight || bb.bottom < visTop || bb.top > visBottom) continue;
+        if (previewHit) {
+          var matched = !!previewHit[i];
+          strokePathOn(ctx, st, matched ? 1 : 0.28, matched);
+        } else {
+          strokePathOn(ctx, st);
+        }
+      }
+      if (drawing) strokePathOn(ctx, drawing);
+      ctx.restore();
+    }
     drawSelection();
     drawRegionRecog();
-    $("hint").className = (doc.strokes.length || locked() || isSidecar()) ? "hide" : "";
+    $("hint").className = (count || locked() || isSidecar()) ? "hide" : "";
     updateButtons();
   }
 
@@ -1342,7 +1440,10 @@
   function penHistory() {
     return doc.strokes.map(function (_, i) { return { kind: "add", index: i }; });
   }
-  function recordUndo(entry) { undo.push(entry); redo = []; }
+  function recordUndo(entry) {
+    undo.push(entry); redo = [];
+    if (entry && entry.kind !== "add" && typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+  }
   function boundsOf(strokes, pad) {
     var b = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
     var extra = pad || 0;
@@ -1610,10 +1711,10 @@
       regionDrag.end = xy;
     } else {
       var last = regionDrag.path[regionDrag.path.length - 1];
-      if (Math.hypot(xy[0] - last[0], xy[1] - last[1]) * scale < 2 * dpr) return;
+      if (Math.hypot(xy[0] - last[0], xy[1] - last[1]) * scale < 4 * dpr) return;
       regionDrag.path.push(xy);
     }
-    redraw();
+    scheduleRedraw();
   }
 
   function finishRegionRecog() {
@@ -1995,7 +2096,7 @@
     view.scale = Math.max(Math.min(.025, navigation.scale), Math.min(8, navigation.scale * Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY) / navigation.distance));
     view.x = navigation.anchor[0] - ((a.clientX + b.clientX) / 2 - r.left) / view.scale;
     view.y = navigation.anchor[1] - ((a.clientY + b.clientY) / 2 - r.top) / view.scale;
-    relayout(); redraw();
+    relayout(); scheduleRedraw();
   }
 
   function onDown(e) {
@@ -2245,6 +2346,85 @@
   window.addEventListener("mousemove", onMove);
   window.addEventListener("mouseup", onUp);
 
+  // Android S-Pen / Surface Pen / 240Hz Apple Pencil 高帧率合并采样（不影响手指 TouchEvent 路径与防误触）
+  var activePenPointerId = null;
+  function appendStylusSample(clientX, clientY) {
+    if (!drawing || isPointInPalmRest(clientX, clientY)) return;
+    var xy = toDoc(clientX, clientY);
+    var dx = xy[0] - lastPt[0], dy = xy[1] - lastPt[1];
+    var minDoc = Math.min(1.1, 1.5 / Math.max(view.scale, 0.01));
+    if (dx * dx + dy * dy < minDoc * minDoc) return;
+    drawing.p.push(xy);
+    lastPt = xy;
+    liveStrokeScheduleFlush();
+    var n = drawing.p.length;
+    if (n >= 2) {
+      ctx.save();
+      ctx.lineCap = "round"; ctx.lineJoin = "round";
+      ctx.lineWidth = Math.max(0.75, drawing.w * scale);
+      ctx.strokeStyle = drawing.c || "#111111";
+      ctx.beginPath();
+      if (n === 2) {
+        var p0 = drawing.p[0];
+        ctx.moveTo(offX + p0[0] * scale, offY + p0[1] * scale);
+        ctx.lineTo(offX + (p0[0] + xy[0]) * 0.5 * scale, offY + (p0[1] + xy[1]) * 0.5 * scale);
+      } else {
+        var pPrev = drawing.p[n - 3], pCtrl = drawing.p[n - 2];
+        ctx.moveTo(offX + (pPrev[0] + pCtrl[0]) * 0.5 * scale, offY + (pPrev[1] + pCtrl[1]) * 0.5 * scale);
+        ctx.quadraticCurveTo(offX + pCtrl[0] * scale, offY + pCtrl[1] * scale, offX + (pCtrl[0] + xy[0]) * 0.5 * scale, offY + (pCtrl[1] + xy[1]) * 0.5 * scale);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+  canvas.addEventListener("pointerdown", function (e) {
+    if (e.pointerType !== "pen" || touchActive || activeTouchId !== null || activePenPointerId !== null) return;
+    if (locked() || (!isSidecar() && pagesEnabled && !pagesReady) || pageTouchBlocked || busy) return;
+    if (isPointInPalmRest(e.clientX, e.clientY)) return;
+    activePenPointerId = e.pointerId;
+    activeTouchIsStylus = true;
+    inputDown = true; eraseUndo = [];
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    var xy = toDoc(e.clientX, e.clientY);
+    if (regionRecogMode) { beginRegionRecog(xy); e.preventDefault(); return; }
+    if (selecting) { beginSelection(xy); e.preventDefault(); return; }
+    if (eraser) {
+      erased = false;
+      if (eraseAt(xy[0], xy[1])) { erased = true; redraw(); }
+      drawing = null; e.preventDefault(); return;
+    }
+    drawing = { k: "pen", c: penColor, w: penWidth, p: [xy] };
+    lastPt = xy;
+    liveStrokeStart(drawing);
+    e.preventDefault();
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (e.pointerType !== "pen" || e.pointerId !== activePenPointerId || !inputDown) return;
+    if (regionRecogMode) { moveRegionRecog(toDoc(e.clientX, e.clientY)); e.preventDefault(); return; }
+    if (selecting) { moveSelection(toDoc(e.clientX, e.clientY)); e.preventDefault(); return; }
+    if (eraser) {
+      var exy = toDoc(e.clientX, e.clientY);
+      if (eraseAt(exy[0], exy[1])) { erased = true; redraw(); }
+      e.preventDefault(); return;
+    }
+    var samples = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
+    if (samples && samples.length) {
+      for (var si = 0; si < samples.length; si++) appendStylusSample(samples[si].clientX, samples[si].clientY);
+    } else {
+      appendStylusSample(e.clientX, e.clientY);
+    }
+    e.preventDefault();
+  });
+  function endPenPointer(e) {
+    if (e.pointerType !== "pen" || e.pointerId !== activePenPointerId) return;
+    activePenPointerId = null;
+    activeTouchIsStylus = false;
+    try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    onUp({ type: e.type === "pointercancel" ? "touchcancel" : "mouseup", cancelable: false });
+  }
+  canvas.addEventListener("pointerup", endPenPointer);
+  canvas.addEventListener("pointercancel", endPenPointer);
+
   function onWheel(e) {
     if (locked() || (!isSidecar() && pagesEnabled && !pagesReady)) return;
     if (e.cancelable) e.preventDefault();
@@ -2266,8 +2446,8 @@
       view.y += (e.deltaY || 0) / view.scale;
     }
     relayout();
-    redraw();
-    saveLocalPage();
+    scheduleRedraw();
+    saveLocalPageDebounced(500);
   }
   stage.addEventListener("wheel", onWheel, { passive: false });
 
@@ -2559,6 +2739,7 @@
   }
 
   function adopt(newDoc) {
+    if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
     cancelPreview(); selection = null; navigation = null; navigating = false;
     pageTouchBlocked = touchActive;
     doc = newDoc;
@@ -2568,8 +2749,8 @@
     if (isSidecar()) { if (!view.scale) fitSidecarView(); }
     else fitDocToCanvas();
     relayout();
-    redraw();
-    saveLocalPage();
+    scheduleRedraw();
+    saveLocalPageDebounced(500);
   }
 
   function handleMessage(msg) {
@@ -2658,6 +2839,27 @@
     return out;
   }
 
+  var serverCapabilities = { incrementalUpdate: false, partialMerge: false };
+  var lastAckedPageId = "";
+  var lastAckedRev = -1;
+  var lastAckedCount = 0;
+  var lastAckedRef = null;
+  var lastAckedLastStroke = null;
+  var forceFullSyncNext = false;
+
+  function resetIncrementalAnchor() {
+    lastAckedPageId = "";
+    lastAckedRev = -1;
+    lastAckedCount = 0;
+    lastAckedRef = null;
+    lastAckedLastStroke = null;
+  }
+
+  function compactStroke(s, index) {
+    var points = selectionDrag && selectionDrag.kind === "move" && selectionDrag.originalByIndex[index] || s.p;
+    return { k: s.k, c: s.c || "#111111", w: s.w, p: roundedStrokePoints(s, points) };
+  }
+
   function compactDoc() {
     // 同步与识别使用相同的坐标精度，避免长草稿携带冗长浮点尾数。
     // 尚未收笔的擦除/移动只是预览，旧同步请求不能提前上传临时改动。
@@ -2666,10 +2868,23 @@
       strokes = strokes.slice();
       for (var i = eraseUndo.length - 1; i >= 0; i--) strokes.splice(eraseUndo[i].index, 0, eraseUndo[i].stroke);
     }
-    return { w: doc.w, h: doc.h, infinite: true, strokes: strokes.map(function (s, index) {
-      var points = selectionDrag && selectionDrag.kind === "move" && selectionDrag.originalByIndex[index] || s.p;
-      return { k: s.k, c: s.c || "#111111", w: s.w, p: roundedStrokePoints(s, points) };
-    }) };
+    return { w: doc.w, h: doc.h, infinite: true, strokes: strokes.map(compactStroke) };
+  }
+
+  function compactDocForRecognition() {
+    var base = compactDoc();
+    // 隐藏左侧 PDF 并排底图时，仅识别当前可见的草稿纸区域（x >= -12）笔迹，避免隐藏的 PDF 侧笔迹串入。
+    if (isSidecar() && !sidecarWithPdf) {
+      var visibleStrokes = base.strokes.filter(function (st) {
+        if (!st || !st.p || !st.p.length) return false;
+        for (var i = 0; i < st.p.length; i++) {
+          if (st.p[i][0] >= -12) return true;
+        }
+        return false;
+      });
+      if (visibleStrokes.length > 0) base.strokes = visibleStrokes;
+    }
+    return base;
   }
 
   function enqueueCurrentSnapshot() {
@@ -2729,16 +2944,65 @@
     sending = true;
     var sentVersion = editVersion;
     var sentPageId = (pagesEnabled || isSidecar()) ? currentPageId() : "";
+    var curStrokes = doc.strokes;
+    var sentCount = curStrokes.length;
+    var sentLast = sentCount > 0 ? curStrokes[sentCount - 1] : null;
+    var canIncremental = !!(
+      serverCapabilities.incrementalUpdate && !forceFullSyncNext
+      && !(inputDown && eraser && eraseUndo.length)
+      && !(selectionDrag && selectionDrag.kind === "move")
+      && lastAckedRef === curStrokes
+      && lastAckedPageId === sentPageId
+      && lastAckedRev === serverRev
+      && lastAckedCount > 0
+      && sentCount > lastAckedCount
+      && curStrokes[lastAckedCount - 1] === lastAckedLastStroke
+    );
+    forceFullSyncNext = false;
     // 写入使用串行 HTTP 确认，WebSocket 只负责状态推送。send() 成功不代表服务端收到。
-    var payload = { rev: serverRev, doc: compactDoc(), clearedSeq: serverCleared, client: CLIENT_ID, updateId: sentVersion };
+    var payload = canIncremental
+      ? {
+          rev: serverRev,
+          baseRev: serverRev,
+          appendStrokes: curStrokes.slice(lastAckedCount).map(function (st, off) { return compactStroke(st, lastAckedCount + off); }),
+          clearedSeq: serverCleared,
+          client: CLIENT_ID,
+          updateId: sentVersion
+        }
+      : { rev: serverRev, doc: compactDoc(), clearedSeq: serverCleared, client: CLIENT_ID, updateId: sentVersion };
     if (sentPageId) payload.pageId = sentPageId;
     api("/api/update", payload, function (status, data) {
       sending = false;
       if (status === 200 && data && data.ok) {
         syncError = '';
-        if (typeof data.rev === "number") serverRev = data.rev;
-        if (data.accepted !== false && sentVersion === editVersion) dirty = false;
-        if (data.accepted === false) handleMessage(Object.assign({ type: 'state' }, data));
+        if (data.needFull) {
+          resetIncrementalAnchor();
+          forceFullSyncNext = true;
+          dirty = true;
+          sending2 = true;
+        } else {
+          if (typeof data.rev === "number") serverRev = data.rev;
+          if (data.merged && data.doc && Array.isArray(data.doc.strokes)) {
+            if (typeof data.clearedSeq === "number") serverCleared = data.clearedSeq;
+            resetIncrementalAnchor();
+            if (sentVersion === editVersion && !drawing && !inputDown) {
+              doc = { w: data.doc.w || doc.w, h: data.doc.h || doc.h, infinite: true, strokes: data.doc.strokes.slice() };
+              dirty = false;
+              redraw();
+              saveLocalPageDebounced(500);
+            }
+          } else if (data.accepted !== false) {
+            if (sentVersion === editVersion) dirty = false;
+            lastAckedPageId = sentPageId;
+            lastAckedRev = serverRev;
+            lastAckedCount = sentCount;
+            lastAckedRef = curStrokes;
+            lastAckedLastStroke = sentLast;
+          } else {
+            resetIncrementalAnchor();
+            handleMessage(Object.assign({ type: 'state' }, data));
+          }
+        }
         if (!dirty && pendingRecognition === currentPageId() && pendingRecognition) {
           var queuedRegion = pendingRegionDoc;
           pendingRecognition = ""; pendingRegionDoc = null;
@@ -2746,6 +3010,7 @@
         }
         setStatus(locked() ? "电脑鼠标手写中" : (dirty || syncQueue.length) ? "正在同步…" : "已同步", true);
       } else {
+        resetIncrementalAnchor();
         syncError = data && data.error ? data.error : "连接中断，笔迹保留，正在重试…";
         setStatus(syncError, false);
       }
@@ -2868,7 +3133,7 @@
     setBusy(true);
     setStatus("识别中…", true);
     $("err").className = "";
-    var body = { doc: compactDoc(), requestId: reqId };
+    var body = { doc: compactDocForRecognition(), requestId: reqId };
     if (pagesEnabled || isSidecar()) body.pageId = currentPageId();
     if (regionDoc) body.regionDoc = regionDoc;
     api("/api/recognize", body, function (status, data) {
@@ -2950,6 +3215,7 @@
     onUp({ type: "touchcancel", cancelable: false });
     selection = null;
     var entry = undo.pop();
+    if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
     if (!entry) { redo.push(doc.strokes.pop()); }
     else if (entry.kind === "add") redo.push(doc.strokes.splice(entry.index, 1)[0]);
     else if (entry.kind === "erase") {
@@ -2974,6 +3240,7 @@
     if (regionRecogMode) setRegionRecogMode(false, true);
     pendingRecognition = ""; pendingRegionDoc = null;
     doc.strokes = [];
+    if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
     redo = [];
     undo = [];
     liveStrokeClearPage();
@@ -3303,6 +3570,10 @@
         if (data.protocol && PROTOCOL && data.protocol !== PROTOCOL) {
           toast("请刷新页面（服务器已更新）");
         }
+        if (data.capabilities && typeof data.capabilities === "object") {
+          serverCapabilities.incrementalUpdate = !!data.capabilities.incrementalUpdate;
+          serverCapabilities.partialMerge = !!data.capabilities.partialMerge;
+        }
         if (data.mode !== undefined) applyMode(data.mode);
         if (data.session) serverSession = data.session;
         if (typeof data.rev === "number") serverRev = data.rev;
@@ -3347,6 +3618,7 @@
     connect();
     var lastPollAt = 0;
     pollTimer = setInterval(function () {
+      if (document.hidden) return;
       var now = Date.now();
       var pollGap = (ws && wsReady) ? 6000 : 1500;
       if (!polling && now - lastPollAt >= pollGap) {
@@ -3362,11 +3634,29 @@
     window.addEventListener("orientationchange", function () {
       setTimeout(scheduleFit, 250);
     });
-    setInterval(function () { send({ type: "ping", t: Date.now() }); }, 8000);
+    setInterval(function () { if (!document.hidden) send({ type: "ping", t: Date.now() }); }, 8000);
     function resumeSync() { if (!document.hidden) { poll(true); if (dirty || syncQueue.length) syncNow(); if (!ws && !wsBlocked) connect(); } }
     window.addEventListener('online', resumeSync);
     document.addEventListener('visibilitychange', resumeSync);
-    window.addEventListener("beforeunload", function () { if (dirty || syncQueue.length) syncNow(); });
+    window.addEventListener("beforeunload", function () {
+      if (saveLocalTimer) saveLocalPage();
+      if ((dirty || syncQueue.length) && !locked()) {
+        try {
+          if (navigator.sendBeacon) {
+            var snapPageId = (pagesEnabled || isSidecar()) ? currentPageId() : "";
+            var bodyObj = { doc: compactDoc(), rev: serverRev, client: CLIENT_ID, clearedSeq: serverCleared };
+            if (snapPageId) bodyObj.pageId = snapPageId;
+            var payload = JSON.stringify(bodyObj);
+            if (payload.length < 60000) {
+              var beaconUrl = "/api/update?_c=" + encodeURIComponent(CLIENT_ID) + (TOKEN ? "&t=" + encodeURIComponent(TOKEN) : "");
+              navigator.sendBeacon(beaconUrl, new Blob([payload], { type: "application/json" }));
+              return;
+            }
+          }
+        } catch (_) {}
+        syncNow();
+      }
+    });
   }
 
   init();

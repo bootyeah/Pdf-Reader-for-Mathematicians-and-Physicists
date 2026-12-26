@@ -323,17 +323,20 @@ function performSave() {
 
 async function drainSaveRequests(token) {
     try {
-        let saved;
+        let saved = false;
         do {
+            const currentToken = token;
             queuedSaveToken = null;
-            saved = await saveDocumentSnapshot(token);
+            try {
+                saved = await saveDocumentSnapshot(currentToken);
+            } catch (error) {
+                saved = false;
+                console.error('保存任务失败', error);
+                if (state.loadToken === currentToken) alert('保存没有完成，请重试。' + error.message);
+            }
             token = queuedSaveToken;
         } while (token != null && state.loadToken === token && state.pdfDoc && state.unsavedChanges);
         return saved === true;
-    } catch (error) {
-        console.error('保存任务失败', error);
-        if (state.loadToken === token) alert('保存没有完成，请重试。' + error.message);
-        return false;
     } finally {
         _activeSavePromise = null;
         state.isSaving = false;
@@ -503,8 +506,10 @@ async function performSaveInner(context) {
                 if (fastResp.status === 404 || fastResp.status === 501) {
                     needFullFallback = true;
                 } else {
-                    const fastResult = await fastResp.json();
-                    if (fastResp.ok && fastResult.ok) {
+                    const fastText = await fastResp.text();
+                    let fastResult = null;
+                    try { fastResult = fastText ? JSON.parse(fastText) : null; } catch (_) {}
+                    if (fastResp.ok && fastResult?.ok) {
                         const prevBytes = Number(context.rawFile?.__byteSize || 0);
                         const nextBytes = Number(fastResult.bytes || prevBytes || 0);
                         const refreshedFile = typeof window.createLocalStreamFile === 'function'
@@ -587,11 +592,13 @@ async function performSaveInner(context) {
                     body: blob
                 });
                 if (saveResp.status === 409 || saveResp.status === 412) return versionConflict();
-                const saveResult = await saveResp.json();
-                if (saveResp.ok && saveResult.ok) {
+                const saveText = await saveResp.text();
+                let saveResult = null;
+                try { saveResult = saveText ? JSON.parse(saveText) : null; } catch (_) {}
+                if (saveResp.ok && saveResult?.ok) {
                     await saved(null, saveResult);
                 } else {
-                    throw new Error(saveResult.error || "未知错误");
+                    throw new Error(saveResult?.error || `HTTP ${saveResp.status}`);
                 }
             } catch (saveErr) {
                 console.error("原位保存失败:", saveErr);
@@ -1045,12 +1052,12 @@ window.addEventListener('mousemove', (e) => {
     }
 }, { capture: true, passive: false });
 
-// 4. 正常的鼠标松开处理
+// 4. 正常的鼠标松开处理（捕获阶段，防止子元素 stopPropagation 导致抓手状态卡死）
 window.addEventListener('mouseup', (e) => {
     if (state.handDrag.isDragging && (e.button === 0 || e.button === 1)) {
         endHandDrag();
     }
-});
+}, { capture: true });
 
 window.addEventListener('click', (e) => {
     if (canGrabViewer(e.target)) {
@@ -1124,8 +1131,13 @@ if (saveSnippetBtn) {
 tabAnnos.addEventListener('click', () => setSidebarMode('annotations'));
 tabSnippets.addEventListener('click', () => setSidebarMode('snippets'));
 
-// 3. 渲染素材库列表
+// 3. 渲染素材库列表（DocumentFragment 批量挂载 + IntersectionObserver 按可见区懒渲染 LaTeX）
+let snippetSidebarObserver = null;
 function renderSnippetsSidebar() {
+    if (snippetSidebarObserver) {
+        snippetSidebarObserver.disconnect();
+        snippetSidebarObserver = null;
+    }
     if (state.sidebarMode !== 'snippets') return;
     const list = els.sidebarList;
     list.innerHTML = '';
@@ -1139,6 +1151,9 @@ function renderSnippetsSidebar() {
         list.appendChild(empty);
         return;
     }
+
+    const fragment = document.createDocumentFragment();
+    const pendingPreviews = [];
 
     // 倒序渲染，最新保存的在最上面
     [...snippets].reverse().forEach(snip => {
@@ -1166,17 +1181,34 @@ function renderSnippetsSidebar() {
         div.innerHTML = `<div class="text-[10px] text-gray-400 font-mono mb-1"><i class="ph-fill ph-star text-orange-400 mr-1"></i>${safeTime}</div>`;
         div.appendChild(delBtn);
         div.appendChild(previewBox);
-
-        // 异步渲染 LaTeX，防止卡顿
-        setTimeout(() => renderLatex(previewBox), 10);
+        pendingPreviews.push(previewBox);
 
         // 核心交互：一键天降
         div.addEventListener('click', () => {
             dropSnippetToScreenCenter(snip);
         });
 
-        list.appendChild(div);
+        fragment.appendChild(div);
     });
+
+    list.appendChild(fragment);
+
+    if (typeof IntersectionObserver === 'function') {
+        snippetSidebarObserver = new IntersectionObserver((entries, obs) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting || !entry.target.isConnected) continue;
+                obs.unobserve(entry.target);
+                renderLatex(entry.target);
+            }
+        }, { root: list, rootMargin: '200px' });
+        for (const box of pendingPreviews) snippetSidebarObserver.observe(box);
+    } else {
+        setTimeout(() => {
+            for (const box of pendingPreviews) {
+                if (box.isConnected) renderLatex(box);
+            }
+        }, 10);
+    }
 }
 
 // 4. 一键天降核心算法 (纯相对坐标映射)

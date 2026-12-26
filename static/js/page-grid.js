@@ -415,9 +415,35 @@
     let gridWorker = null;
     let gridWorkerFailed = false;
     let gridWorkerReqSeq = 0;
+    let gridWorkerIdleTimer = null;
     const gridWorkerPending = new Map();
+    const activeAbortControllers = new Set();
+
+    function terminateGridWorker() {
+        if (gridWorkerIdleTimer) { clearTimeout(gridWorkerIdleTimer); gridWorkerIdleTimer = null; }
+        if (gridWorker) {
+            try { gridWorker.terminate(); } catch (_) {}
+            gridWorker = null;
+        }
+        for (const [, pending] of gridWorkerPending) {
+            pending.reject(new Error('Grid worker terminated'));
+        }
+        gridWorkerPending.clear();
+    }
+
+    function scheduleGridWorkerIdleReap() {
+        if (gridWorkerIdleTimer) clearTimeout(gridWorkerIdleTimer);
+        gridWorkerIdleTimer = setTimeout(() => {
+            gridWorkerIdleTimer = null;
+            if (gridWorkerPending.size === 0 && gridWorker) {
+                try { gridWorker.terminate(); } catch (_) {}
+                gridWorker = null;
+            }
+        }, 45000);
+    }
 
     function getGridWorker() {
+        if (gridWorkerIdleTimer) { clearTimeout(gridWorkerIdleTimer); gridWorkerIdleTimer = null; }
         if (gridWorkerFailed || typeof Worker !== 'function' || typeof Blob !== 'function') return null;
         if (gridWorker) return gridWorker;
         try {
@@ -441,6 +467,7 @@
                 const pending = gridWorkerPending.get(msg.id);
                 if (!pending) return;
                 gridWorkerPending.delete(msg.id);
+                if (gridWorkerPending.size === 0) scheduleGridWorkerIdleReap();
                 if (msg.ok) pending.resolve(msg.lines || []);
                 else pending.reject(new Error(msg.error || 'Worker grid analysis failed'));
             };
@@ -471,7 +498,6 @@
         if (!worker) {
             return analyzeRgbaTextLines(sampled.buffer, sampled.width, sampled.height);
         }
-        const fallbackCopy = sampled.buffer.slice(0);
         try {
             return await new Promise((resolve, reject) => {
                 const id = ++gridWorkerReqSeq;
@@ -479,7 +505,7 @@
                 worker.postMessage({ id, buffer: sampled.buffer, width: sampled.width, height: sampled.height }, [sampled.buffer]);
             });
         } catch (_) {
-            return analyzeRgbaTextLines(fallbackCopy, sampled.width, sampled.height);
+            return extractCanvasTextLines(sourceCanvas);
         }
     }
 
@@ -975,6 +1001,16 @@
             const textContent = await getPdfTextContent(doc, pageNum, page);
             if (state.pdfDoc !== doc || state.loadToken !== loadToken) return false;
 
+            // Cancel any overlapping PDF.js text layer task on this page so spans are never duplicated.
+            if (typeof pageRenderJobs !== 'undefined' && pageRenderJobs?.get) {
+                const activeJob = pageRenderJobs.get(pageNum);
+                if (activeJob?.textTask) {
+                    try { activeJob.textTask.cancel(); } catch (_) {}
+                    activeJob.textTask = null;
+                }
+            }
+            textLayer._pdfScale = scale;
+            textLayer.style.transform = '';
             textLayer.style.width = viewport.width + 'px';
             textLayer.style.height = viewport.height + 'px';
             textLayer.style.setProperty('--scale-factor', scale);
@@ -1006,10 +1042,22 @@
             const rawW = baseVp.rawDims?.pageWidth || baseVp.width;
             const rawH = baseVp.rawDims?.pageHeight || baseVp.height;
 
-            // 若当前页已在屏幕渲染出高清 Canvas 且长边 >= 900px，直接复用以节省一次光栅化
+            // 若当前页已在屏幕渲染出高清 Canvas 且长边 >= 900px，立即拷贝到独立离屏画布，
+            // 既省掉重新光栅化，又防止后续滚动/缩放释放实时 DOM Canvas 导致绘制空图或 IndexSizeError。
             const existingCanvas = document.getElementById(`canvas-${pageNum}`);
-            if (existingCanvas && existingCanvas.width >= 900 && existingCanvas.height >= 900) {
-                return { canvas: existingCanvas, pageWidth: rawW, pageHeight: rawH, ownedCanvas: false };
+            if (existingCanvas && !existingCanvas._pdfContextLost
+                && existingCanvas.width > 0 && existingCanvas.height > 0
+                && Math.max(existingCanvas.width, existingCanvas.height) >= 900) {
+                const snap = document.createElement('canvas');
+                snap.width = existingCanvas.width;
+                snap.height = existingCanvas.height;
+                const sctx = snap.getContext('2d', { alpha: false });
+                if (sctx) {
+                    sctx.fillStyle = '#ffffff';
+                    sctx.fillRect(0, 0, snap.width, snap.height);
+                    sctx.drawImage(existingCanvas, 0, 0);
+                    return { canvas: snap, pageWidth: rawW, pageHeight: rawH, ownedCanvas: true };
+                }
             }
 
             const targetScale = Math.min(2.5, GUIDE_MAX_PX / Math.max(rawW, rawH));
@@ -1066,10 +1114,11 @@
         }
     }
 
-    async function requestBandOcr(band, pageWidth, pageHeight) {
+    async function requestBandOcr(band, pageWidth, pageHeight, signal) {
         const resp = await fetch(API_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal,
             body: JSON.stringify({
                 image: band.guideDataUrl,
                 lineCount: band.boxes.length,
@@ -1086,7 +1135,7 @@
         if (!resp.ok || !data || !data.ok) {
             const msg = (data && data.error) || `HTTP ${resp.status}`;
             const err = new Error(msg);
-            if (resp.status === 400 && /API Key|密钥/.test(msg)) {
+            if (resp.status === 401 || resp.status === 402 || (resp.status === 400 && /API Key|密钥|参数|不兼容/.test(msg))) {
                 err.nonRetryable = true;
             }
             throw err;
@@ -1102,7 +1151,7 @@
         return { lines, boxes };
     }
 
-    async function runBandsWithConcurrency(bands, concurrency, pageWidth, pageHeight, isStale) {
+    async function runBandsWithConcurrency(bands, concurrency, pageWidth, pageHeight, isStale, signal) {
         const results = new Array(bands.length);
         let cursor = 0;
         const workerCount = Math.max(1, Math.min(concurrency, bands.length));
@@ -1110,10 +1159,10 @@
         for (let w = 0; w < workerCount; w++) {
             workers.push((async () => {
                 while (cursor < bands.length) {
-                    if (isStale()) return;
+                    if (isStale() || signal?.aborted) return;
                     const idx = cursor++;
                     try {
-                        const res = await requestBandOcr(bands[idx], pageWidth, pageHeight);
+                        const res = await requestBandOcr(bands[idx], pageWidth, pageHeight, signal);
                         results[idx] = { ok: true, band: bands[idx], data: res };
                     } catch (err) {
                         results[idx] = { ok: false, band: bands[idx], error: err };
@@ -1136,7 +1185,9 @@
 
         const doc = state.pdfDoc;
         const loadToken = state.loadToken;
-        const isStale = () => state.pdfDoc !== doc || state.loadToken !== loadToken;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        if (controller) activeAbortControllers.add(controller);
+        const isStale = () => state.pdfDoc !== doc || state.loadToken !== loadToken || Boolean(controller?.signal?.aborted);
         runningPages.add(pageNum);
         runningAttempts.set(pageNum, 1);
         updateHudButton();
@@ -1249,6 +1300,7 @@
             await refreshPageTextLayer(pageNum);
             return true;
         } catch (err) {
+            if (isStale() || err?.name === 'AbortError') return false;
             console.error('[自动分格] 失败:', err);
             const prefix = err && err.nonRetryable
                 ? `第 ${pageNum} 页自动分格失败：`
@@ -1256,6 +1308,7 @@
             alert(`${prefix}\n${err.message || err}`);
             return false;
         } finally {
+            if (controller) activeAbortControllers.delete(controller);
             if (tempCanvas) {
                 tempCanvas.width = 0;
                 tempCanvas.height = 0;
@@ -1282,6 +1335,11 @@
 
     function reset() {
         runningPages.clear();
+        for (const ctrl of activeAbortControllers) {
+            try { ctrl.abort(); } catch (_) {}
+        }
+        activeAbortControllers.clear();
+        terminateGridWorker();
         runningAttempts.clear();
         updateHudButton();
     }

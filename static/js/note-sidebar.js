@@ -661,7 +661,7 @@
         els.noteInput.addEventListener('input', (e) => {
             if (!state.activeAnnotationId || !state.isEditingNote) return;
 
-            const anno = state.annotations[state.activePageNum].find(a => a.id === state.activeAnnotationId);
+            const anno = state.annotations[state.activePageNum]?.find(a => a.id === state.activeAnnotationId);
             if (!anno || anno.type !== 'text') return;
 
             const newText = e.target.value;
@@ -730,12 +730,11 @@
         const triggerCursorSync = () => {
             if (!state.isEditingNote || !state.activeAnnotationId) return;
             const anno = state.annotations[state.activePageNum]?.find(a => a.id === state.activeAnnotationId);
-            if (anno && anno.type === 'text' && (anno.text ?? '') === els.noteInput.value) {
+            if (!anno || anno.type !== 'text') return;
+            if ((anno.text ?? '') === els.noteInput.value) {
                 refreshActiveTextCursor();
-                scheduleVirtualCursorSync();
-                return;
             }
-            els.noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+            scheduleVirtualCursorSync();
         };
         // 监听方向键移动
         els.noteInput.addEventListener('keyup', (e) => {
@@ -1122,11 +1121,18 @@
                 ? `<div class="mt-2 text-xs text-gray-600 bg-gray-50 p-1.5 rounded border border-gray-100 italic truncate"><i class="ph ph-note-pencil mr-1"></i>${displayNote}</div>` 
                 : '';
             
-            let iconHtml = `<i class="ph ${icon} mt-0.5 shrink-0 text-lg" style="color: ${anno.color || '#eab308'}"></i>`;
+            const safeColor = (() => {
+                const raw = String(anno.color || '').trim();
+                if (/^#[0-9a-f]{3,8}$/i.test(raw) || /^(?:rgb|hsl)a?\([\d.,%\s/]+\)$/i.test(raw) || /^[a-z]{3,24}$/i.test(raw)) {
+                    return raw;
+                }
+                return '';
+            })();
+            let iconHtml = `<i class="ph ${icon} mt-0.5 shrink-0 text-lg" style="color: ${safeColor || '#eab308'}"></i>`;
             
             if (MARKER_CONFIG[anno.type]) {
                 const conf = MARKER_CONFIG[anno.type];
-                const customColor = anno.color || conf.color;
+                const customColor = safeColor || conf.color;
                 const dynamicFill = conf.fill === 'none' ? 'none' : customColor;
                 const dynamicStroke = conf.stroke === 'none' ? 'none' : customColor;
                 iconHtml = `<svg viewBox="${conf.viewBox}" class="mt-0.5 shrink-0 w-[18px] h-[18px]" fill="${dynamicFill}" stroke="${dynamicStroke}" stroke-width="${conf.strokeWidth}">${conf.inner}</svg>`;
@@ -1266,8 +1272,8 @@
             };
 
             const sortedPages = Object.keys(state.annotations)
-                .filter(k => k !== 'snippets' && k !== 'settings' && k !== 'mindmap')
-                .sort((a,b) => parseInt(a) - parseInt(b));
+                .filter(k => k !== 'mindmap' && /^\d+$/.test(k) && Array.isArray(state.annotations[k]))
+                .sort((a,b) => parseInt(a, 10) - parseInt(b, 10));
             
             let total = 0;
             sidebarRenderState.items = []; // 抹平存储所有需要渲染的项
@@ -1308,15 +1314,20 @@
                     const itemData = sidebarRenderState.items[i];
                     
                     if (itemData.type === 'header') {
+                        const safePageNum = parseInt(itemData.pageNum, 10);
                         const pageHeader = document.createElement('div');
                         pageHeader.className = 'flex justify-between items-center mt-4 mb-2 px-2';
-                        pageHeader.dataset.pageNum = itemData.pageNum;
-                        pageHeader.innerHTML = `
-                            <span class="text-xs font-bold text-gray-400 uppercase">第 ${itemData.pageNum} 页</span>
-                            <button class="text-gray-400 hover:text-red-500 p-1 rounded hover:bg-red-50" title="清除本页所有批注" onclick="clearPageAnnotations(${itemData.pageNum})">
-                                <i class="ph ph-trash"></i>
-                            </button>
-                        `;
+                        pageHeader.dataset.pageNum = String(safePageNum);
+                        const labelSpan = document.createElement('span');
+                        labelSpan.className = 'text-xs font-bold text-gray-400 uppercase';
+                        labelSpan.textContent = `第 ${safePageNum} 页`;
+                        const clearBtn = document.createElement('button');
+                        clearBtn.className = 'text-gray-400 hover:text-red-500 p-1 rounded hover:bg-red-50';
+                        clearBtn.title = '清除本页所有批注';
+                        clearBtn.innerHTML = '<i class="ph ph-trash"></i>';
+                        clearBtn.addEventListener('click', () => clearPageAnnotations(safePageNum));
+                        pageHeader.appendChild(labelSpan);
+                        pageHeader.appendChild(clearBtn);
                         fragment.appendChild(pageHeader);
                     } else {
                         const annoDom = createSidebarAnnoDom(itemData.anno, itemData.pageNum, highlightMatch);
@@ -1355,7 +1366,7 @@
             if (targetIndex !== -1) {
                 const pageHeader = list.querySelector(`[data-page-num="${scrollToPage}"]`);
                 // 只滚动批注列表，保持正文阅读位置不变。
-                list.scrollTo({ top: pageHeader.offsetTop - 8, behavior: 'smooth' });
+                if (pageHeader) list.scrollTo({ top: pageHeader.offsetTop - 8, behavior: 'smooth' });
             }
         }
 

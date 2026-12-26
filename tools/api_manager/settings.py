@@ -437,9 +437,13 @@ def save_document(doc, expected_revision, backup=True):
         result = copy.deepcopy(validate(doc))
         result['revision'] = uuid.uuid4().hex
         result['updated_at'] = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
-        if backup and current:
-            _atomic_write(config_path().with_suffix('.previous.json'), current)
+        # Write the new primary config first so a Windows file-lock failure never corrupts .previous.json.
         _atomic_write(config_path(), result)
+        if backup and current:
+            try:
+                _atomic_write(config_path().with_suffix('.previous.json'), current)
+            except OSError:
+                pass
         return result
 
 
@@ -975,7 +979,7 @@ def open_request(req, cfg, cancel_token=None):
 
 def redact(text, cfg):
     text = str(text)
-    key = cfg.get('api_key', '')
+    key = str((cfg or {}).get('api_key', '') or '').strip()
     if key:
         text = text.replace(key, '[密钥已隐藏]')
     return re.sub(r'(?i)Bearer\s+[^\s"<>]+', 'Bearer [已隐藏]', text)

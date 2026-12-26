@@ -105,15 +105,43 @@ def _cloud_is_configured(cfg):
     return bool(cfg.get('enabled') and cfg.get('owner') and cfg.get('repo') and cfg.get('token'))
 
 
+class _CloudNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, '云端接口返回了意外重定向，已出于安全原因阻止', headers, fp)
+
+
+def _cloud_redact(text, cfg):
+    s = str(text or '')
+    token = str((cfg or {}).get('token') or '').strip()
+    if token:
+        s = s.replace(token, '[REDACTED]')
+        encoded = urllib.parse.quote(token, safe='')
+        if encoded and encoded != token:
+            s = s.replace(encoded, '[REDACTED]')
+    return s
+
+
+def _validate_cloud_api_base(base):
+    parsed = urllib.parse.urlsplit(base)
+    host = (parsed.hostname or '').lower()
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or not host:
+        raise ValueError('cloud_config.json 中的 api_base 格式不合法')
+    if parsed.scheme == 'https':
+        return base
+    if parsed.scheme == 'http' and host in ('127.0.0.1', 'localhost'):
+        return base
+    raise ValueError('cloud_config.json 中的 api_base 必须使用 https://（仅本机回环调试允许 http://）')
+
+
 def _cloud_opener(cfg):
-    """按配置建立连接方式：直连 / 跟随系统代理 / 指定代理。"""
+    """按配置建立连接方式：直连 / 跟随系统代理 / 指定代理（禁用自动重定向防止令牌泄漏）。"""
     mode = str(cfg.get('proxy') or '').strip()
     lowered = mode.lower()
     if lowered in ('', 'none', 'off', 'direct'):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), _CloudNoRedirect())
     if lowered in ('system', 'auto', 'env'):
-        return urllib.request.build_opener()
-    return urllib.request.build_opener(urllib.request.ProxyHandler({'http': mode, 'https': mode}))
+        return urllib.request.build_opener(_CloudNoRedirect())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({'http': mode, 'https': mode}), _CloudNoRedirect())
 
 
 def _cloud_message(data, fallback=''):
@@ -206,12 +234,12 @@ def _cloud_request(cfg, method, path, query=None, body=None):
     provider = cfg['provider']
     query = dict(query or {})
     if provider == 'gitee':
-        base = (cfg.get('api_base') or 'https://gitee.com/api/v5').rstrip('/')
+        base = _validate_cloud_api_base((cfg.get('api_base') or 'https://gitee.com/api/v5').rstrip('/'))
         headers = {'User-Agent': 'PDFReaderPro', 'Content-Type': 'application/json;charset=UTF-8'}
         if cfg.get('token'):
             query['access_token'] = cfg['token']
     else:
-        base = (cfg.get('api_base') or 'https://api.github.com').rstrip('/')
+        base = _validate_cloud_api_base((cfg.get('api_base') or 'https://api.github.com').rstrip('/'))
         headers = {
             'User-Agent': 'PDFReaderPro',
             'Accept': 'application/vnd.github+json',
@@ -231,24 +259,31 @@ def _cloud_request(cfg, method, path, query=None, body=None):
         payload = None
     request = urllib.request.Request(url, data=payload, headers=headers, method=method)
     opener = _cloud_opener(cfg)
+    max_resp_bytes = 64 * 1024 * 1024
     try:
         with opener.open(request, timeout=cfg.get('timeout', 20)) as response:
             status = response.status
-            raw = response.read().decode('utf-8', errors='replace')
+            raw_bytes = response.read(max_resp_bytes + 1)
+            if len(raw_bytes) > max_resp_bytes:
+                raise RuntimeError('云端响应体积超出 64 MB 安全上限')
+            raw = raw_bytes.decode('utf-8', errors='replace')
     except urllib.error.HTTPError as e:
         status = e.code
         try:
-            raw = e.read().decode('utf-8', errors='replace')
+            raw = e.read(512 * 1024).decode('utf-8', errors='replace')
         except Exception:
             raw = ''
+    except RuntimeError:
+        raise
     except Exception as e:
-        raise RuntimeError(f'连不上云端（{e}）；GitHub 在国内通常需要在 cloud_config.json 里把 proxy 指到你的代理')
+        safe_err = _cloud_redact(e, cfg)
+        raise RuntimeError(f'连不上云端（{safe_err}）；GitHub 在国内通常需要在 cloud_config.json 里把 proxy 指到你的代理')
     parsed = None
     if raw:
         try:
             parsed = json.loads(raw)
         except Exception:
-            parsed = raw
+            parsed = _cloud_redact(raw, cfg)
     return status, parsed
 
 
@@ -779,11 +814,27 @@ def handle_cloud_list(cfg, query):
     }
 
 
+def _is_valid_cloud_key(cfg, key):
+    if not isinstance(key, str) or not key or key.startswith(('/', '\\')) or '\\' in key:
+        return False
+    if any(ord(ch) < 32 for ch in key):
+        return False
+    parts = key.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    if not key.lower().endswith('.json'):
+        return False
+    base_dir = str(cfg.get('dir') or '').strip('/')
+    if base_dir and not key.startswith(base_dir + '/'):
+        return False
+    return True
+
+
 def handle_cloud_meta(cfg, query):
     wanted = []
     for chunk in (query.get('keys') or []):
         wanted.extend(part for part in chunk.split(',') if part)
-    wanted = [k for k in wanted if k.lower().endswith('.json') and '..' not in k][:8]
+    wanted = [k for k in wanted if _is_valid_cloud_key(cfg, k)][:8]
     if not wanted:
         return {'status': 400, 'ok': False, 'error': '缺少 keys（云端文件路径）'}
     index = {f.get('key'): f for f in _cloud_list_files(cfg)}
@@ -804,7 +855,7 @@ def handle_cloud_pull(cfg, query):
     key = first('key')
     if not key:
         return {'status': 400, 'ok': False, 'error': '缺少 key（云端文件路径）'}
-    if not key.lower().endswith('.json') or '..' in key:
+    if not _is_valid_cloud_key(cfg, key):
         return {'status': 400, 'ok': False, 'error': '非法的云端文件路径'}
     existing = _cloud_get_file(cfg, key)
     if not existing or not isinstance(existing.get('json'), dict):

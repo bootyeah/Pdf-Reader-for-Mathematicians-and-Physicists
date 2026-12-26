@@ -60,39 +60,15 @@ ENABLE_WEB_SEARCH = _defaults.ENABLE_WEB_SEARCH
 PROXY = _defaults.PROXY
 
 CLOUD_SYNC = cloud_sync.CLOUD_SYNC
-_CLOUD_WRITE_LOCK = cloud_sync._CLOUD_WRITE_LOCK
-_CLOUD_LIST_CACHE = cloud_sync._CLOUD_LIST_CACHE
-_CLOUD_LIST_TTL = cloud_sync._CLOUD_LIST_TTL
-_CLOUD_BRANCH_CACHE = cloud_sync._CLOUD_BRANCH_CACHE
-_CLOUD_CONTENTS_LIMIT = cloud_sync._CLOUD_CONTENTS_LIMIT
-_CLOUD_ILLEGAL_RE = cloud_sync._CLOUD_ILLEGAL_RE
-_CLOUD_RESERVED = cloud_sync._CLOUD_RESERVED
 
-# Expose cloud sync functions for backward compatibility and tests
+# Expose only cloud sync helpers actively referenced by server & tests
 _cloud_config = cloud_sync._cloud_config
 _cloud_is_configured = cloud_sync._cloud_is_configured
-_cloud_opener = cloud_sync._cloud_opener
-_cloud_message = cloud_sync._cloud_message
-_cloud_friendly = cloud_sync._cloud_friendly
-_repair_surrogates = cloud_sync._repair_surrogates
 _utf8_safe = cloud_sync._utf8_safe
-_cloud_request = cloud_sync._cloud_request
-_cloud_branch = cloud_sync._cloud_branch
-_cloud_api_path = cloud_sync._cloud_api_path
-_cloud_quote = cloud_sync._cloud_quote
-_cloud_sanitize = cloud_sync._cloud_sanitize
+_repair_surrogates = cloud_sync._repair_surrogates
 _cloud_base_filename = cloud_sync._cloud_base_filename
-_cloud_rel_dir = cloud_sync._cloud_rel_dir
 _cloud_key = cloud_sync._cloud_key
-_cloud_get_file = cloud_sync._cloud_get_file
-_cloud_entry_meta = cloud_sync._cloud_entry_meta
-_cloud_hydrate_entry = cloud_sync._cloud_hydrate_entry
-_cloud_hydrate_entries = cloud_sync._cloud_hydrate_entries
-_cloud_list_files = cloud_sync._cloud_list_files
 _cloud_put_file = cloud_sync._cloud_put_file
-_cloud_put_file_large = cloud_sync._cloud_put_file_large
-_cloud_now_iso = cloud_sync._cloud_now_iso
-_cloud_count_annotations = cloud_sync._cloud_count_annotations
 _cloud_save = cloud_sync._cloud_save
 _cloud_status = cloud_sync._cloud_status
 _cloud_test = cloud_sync._cloud_test
@@ -206,20 +182,80 @@ _ASSET_HASH_CACHE = {}
 _ASSET_HASH_CACHE_MIN_BYTES = 4096
 
 
+_FINISH_LOCK = threading.Lock()
+_FINISH_STARTED = False
+
+
+def _extract_upstream_error_code(detail):
+    """Parse error.code from either OpenAI dict or Gemini list-wrapped error bodies."""
+    try:
+        parsed = json.loads(detail)
+    except (ValueError, TypeError):
+        return ''
+    if isinstance(parsed, list) and parsed:
+        parsed = parsed[0]
+    if not isinstance(parsed, dict):
+        return ''
+    err = parsed.get('error')
+    if isinstance(err, dict):
+        return str(err.get('code') or '')
+    return ''
+
+
+def _start_disconnect_watcher(sock):
+    """Return (cancel_token, stop_fn) that cancels upstream requests when client drops."""
+    cancel_token = api_settings.CancelToken()
+    stop_event = threading.Event()
+    if sock is None:
+        return cancel_token, stop_event.set
+    try:
+        fd = sock.fileno()
+        if fd is None or fd < 0:
+            return cancel_token, stop_event.set
+    except Exception:
+        return cancel_token, stop_event.set
+
+    def _watch():
+        import select as _select
+        import socket as _socket
+        while not stop_event.is_set() and not cancel_token.is_cancelled:
+            try:
+                readable, _, errored = _select.select([sock], [], [sock], 0.25)
+                if errored:
+                    cancel_token.cancel()
+                    break
+                if readable:
+                    peek = sock.recv(1, _socket.MSG_PEEK)
+                    if not peek:
+                        cancel_token.cancel()
+                        break
+            except (OSError, ValueError):
+                cancel_token.cancel()
+                break
+
+    threading.Thread(target=_watch, daemon=True).start()
+    return cancel_token, stop_event.set
+
+
 class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     _KEEP_ALIVE_IDLE_TIMEOUT = 15.0
+    _REQUEST_READ_TIMEOUT = 30.0
     _READER_ASSET_EXTENSIONS = frozenset(('.html', '.htm', '.js', '.css', '.woff', '.woff2', '.ttf', '.otf', '.bcmap', '.svg'))
 
     def handle(self):
         self.close_connection = True
+        try:
+            self.connection.settimeout(self._REQUEST_READ_TIMEOUT)
+        except OSError:
+            pass
         self.handle_one_request()
         while not self.close_connection:
             try:
                 self.connection.settimeout(self._KEEP_ALIVE_IDLE_TIMEOUT)
                 if not self.rfile.peek(1):
                     break
-                self.connection.settimeout(None)
+                self.connection.settimeout(self._REQUEST_READ_TIMEOUT)
             except (TimeoutError, OSError):
                 break
             self.handle_one_request()
@@ -363,10 +399,10 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         policy = 'public, max-age=31536000, immutable' if version == digest else 'no-cache'
         validators = [value.strip().removeprefix('W/') for value in self.headers.get('If-None-Match', '').split(',')]
         unchanged = etag in validators or '*' in validators
-        self.send_response(304 if unchanged else 200)
-        self.send_header('Cache-Control', policy)
-        self.send_header('ETag', etag)
         if unchanged:
+            self.send_response(304)
+            self.send_header('Cache-Control', policy)
+            self.send_header('ETag', etag)
             self.end_headers()
             return None
         if body is None:
@@ -375,6 +411,9 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             except OSError:
                 self.send_error(404, 'File not found')
                 return None
+        self.send_response(200)
+        self.send_header('Cache-Control', policy)
+        self.send_header('ETag', etag)
         self.send_header('Content-Type', self.guess_type(path))
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -443,7 +482,13 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         except PermissionError:
             self.send_error(403)
             return None
-        parts = os.path.normpath(path).replace('\\', '/').lower().split('/')
+        root = os.path.realpath(self.directory)
+        try:
+            rel_path = os.path.relpath(path, root)
+        except ValueError:
+            self.send_error(403)
+            return None
+        parts = [p for p in rel_path.replace('\\', '/').lower().split('/') if p and p != '.']
         if (any(p in ('airtex', 'tex', '.api-manager', '.latex-manager', '.snippet-manager', '__pycache__') for p in parts)
                 or any(p.startswith('.') for p in parts)
                 or os.path.splitext(path)[1].lower() in ('.py', '.pyw', '.pyc', '.json', '.bak', '.log', '.tmp')):
@@ -467,12 +512,28 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         hide_console_window()
 
         def finish():
+            global _FINISH_STARTED
+            with _FINISH_LOCK:
+                if _FINISH_STARTED:
+                    return
+                _FINISH_STARTED = True
+
+            # Emergency hard-exit ceiling only if cleanup itself deadlocks.
+            def _emergency_exit():
+                time.sleep(8.0)
+                os._exit(0)
+            threading.Thread(target=_emergency_exit, daemon=True).start()
+
             try:
                 window_service.unpin_all()
             except Exception:
                 pass
             try:
                 web_chat_window.unpin_all()
+            except Exception:
+                pass
+            try:
+                tikz_compiler.terminate_all()
             except Exception:
                 pass
             try:
@@ -522,10 +583,11 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             if not valid_host:
                 self.send_error(403)
             return valid_host
-        if valid_host and valid_origin and self.headers.get('Sec-Fetch-Site') != 'cross-site':
+        sec_fetch_site = (self.headers.get('Sec-Fetch-Site') or '').strip().lower()
+        valid_fetch_site = not sec_fetch_site or sec_fetch_site in ('same-origin', 'none')
+        if valid_host and valid_origin and valid_fetch_site:
             return True
-        if self.command == 'POST':
-            formula_service._drain_request(self)
+        self.close_connection = True
         self._json_response(403, {'ok': False, 'error': '只允许本机阅读器页面调用此接口'})
         return False
 
@@ -536,8 +598,11 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(status)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
+            if getattr(self, 'close_connection', False):
+                self.send_header('Connection', 'close')
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
         except (ConnectionError, OSError):
             self.close_connection = True
 
@@ -609,7 +674,8 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         return cleaned, None
 
     def _call_deepseek_stream(self, messages, model, stream,
-                              enable_thinking=None, temperature=None, max_tokens=0):
+                              enable_thinking=None, temperature=None, max_tokens=0,
+                              cancel_token=None):
         cfg = getattr(self, '_active_chat_config', None) or _api_config('chat')
         cfg = dict(cfg, temperature=temperature, max_tokens=max_tokens)
         target_model = model or cfg['model']
@@ -629,18 +695,15 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                 },
                 method='POST')
-            response = api_settings.open_request(req, cfg)
+            response = api_settings.open_request(req, cfg, cancel_token=cancel_token)
             self._response_model = target
             return response
         try:
             return request(target_model)
         except urllib.error.HTTPError as exc:
             fallback = cfg.get('fallback_model', '')
-            detail = exc.read()
-            try:
-                code = json.loads(detail).get('error', {}).get('code', '')
-            except (ValueError, AttributeError):
-                code = ''
+            detail = exc.read(512 * 1024)
+            code = _extract_upstream_error_code(detail)
             retryable = exc.code == 404 or api_settings.protocol.retryable_overload(exc.code, code, detail.decode('utf-8', errors='replace'))
             if not retryable or not fallback or fallback == target_model:
                 exc.close()
@@ -649,82 +712,140 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             return request(fallback, is_fallback=True)
 
     def _chat_stream(self, messages, model, enable_thinking, temperature, max_tokens):
+        cfg = getattr(self, '_active_chat_config', None) or _api_config('chat')
+        total_timeout = max(30.0, float(cfg.get('timeout') or 180))
+        deadline = time.monotonic() + total_timeout * 2.5
+        cancel_token, stop_watch = _start_disconnect_watcher(getattr(self, 'connection', None))
         try:
-            resp = self._call_deepseek_stream(messages, model, True, enable_thinking, temperature, max_tokens)
-        except urllib.error.HTTPError as e:
-            detail = self._safe_read(e)
-            self._json_response(e.code if 400 <= e.code < 600 else 502,
-                                {'ok': False, 'error': _friendly_api_error(e.code, detail)})
-            return
-        except urllib.error.URLError as e:
-            self._json_response(502, {'ok': False, 'error': '无法连接模型 API（Gemini 需可用的系统代理）：%s' % e.reason})
-            return
-        except Exception as e:
-            self._json_response(502, {'ok': False, 'error': '请求异常：%s' % e})
-            return
+            try:
+                resp = self._call_deepseek_stream(
+                    messages, model, True, enable_thinking, temperature, max_tokens,
+                    cancel_token=cancel_token,
+                )
+            except api_settings.CancelledError:
+                self.close_connection = True
+                return
+            except urllib.error.HTTPError as e:
+                detail = self._safe_read(e)
+                self._json_response(e.code if 400 <= e.code < 600 else 502,
+                                    {'ok': False, 'error': _friendly_api_error(e.code, detail)})
+                return
+            except urllib.error.URLError as e:
+                self._json_response(502, {'ok': False, 'error': '无法连接模型 API（Gemini 需可用的系统代理）：%s' % api_settings.redact(str(e.reason), cfg)})
+                return
+            except Exception as e:
+                self._json_response(502, {'ok': False, 'error': '请求异常：%s' % api_settings.redact(str(e), cfg)})
+                return
 
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
-        self.send_header('Cache-Control', 'no-cache')
-        self.send_header('X-Accel-Buffering', 'no')
-        self.end_headers()
+            try:
+                if getattr(self, 'connection', None):
+                    self.connection.settimeout(None)
+            except OSError:
+                pass
 
-        terminal = False
-        has_content = False
-        try:
-            self._sse({'model': getattr(self, '_response_model', model)})
-            for raw_line in resp:
-                line = raw_line.decode('utf-8', errors='replace').strip()
-                if not line or not line.startswith('data:'):
-                    continue
-                payload = line[5:].strip()
-                if payload == '[DONE]':
-                    terminal = True
-                    break
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.end_headers()
+
+            terminal = False
+            has_content = False
+            try:
+                self._sse({'model': getattr(self, '_response_model', model)})
+                ctype = (resp.headers.get('Content-Type') or '').lower() if hasattr(resp, 'headers') and resp.headers else ''
+                if ctype and 'text/event-stream' not in ctype and 'json' in ctype:
+                    raw_body = resp.read(4 * 1024 * 1024).decode('utf-8', errors='replace')
+                    try:
+                        payload_obj = json.loads(raw_body)
+                    except ValueError:
+                        payload_obj = None
+                    if isinstance(payload_obj, dict) and payload_obj.get('error'):
+                        err_val = payload_obj['error']
+                        err_msg = err_val.get('message') if isinstance(err_val, dict) else str(err_val)
+                        self._sse({'error': api_settings.redact(str(err_msg), cfg)[:400]})
+                        return
+                    if isinstance(payload_obj, dict) and payload_obj.get('choices'):
+                        content = api_settings.protocol.completion_text(payload_obj)
+                        msg_obj = payload_obj['choices'][0].get('message') or {}
+                        r_text = msg_obj.get('reasoning_content') or msg_obj.get('reasoning') or msg_obj.get('thought')
+                        if isinstance(r_text, str) and r_text:
+                            self._sse({'reasoning': r_text})
+                        if content:
+                            self._sse({'delta': content})
+                        if payload_obj.get('usage'):
+                            self._sse({'usage': payload_obj['usage']})
+                        self._sse({'done': True})
+                        return
+                    self._sse({'error': '上游接口未返回 SSE 流：%s' % api_settings.redact(raw_body, cfg)[:300]})
+                    return
+
+                for raw_line in resp:
+                    if cancel_token.is_cancelled:
+                        self.close_connection = True
+                        return
+                    if time.monotonic() > deadline:
+                        raise TimeoutError('流式回答总耗时超过上限，已自动停止。')
+                    line = raw_line.decode('utf-8', errors='replace').strip()
+                    if not line or not line.startswith('data:'):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == '[DONE]':
+                        terminal = True
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                    except ValueError:
+                        raise ValueError('模型返回了无法解析的数据，回答未完成。') from None
+
+                    if chunk.get('error'):
+                        self._sse({'error': api_settings.redact(str(chunk['error']), cfg)[:400]})
+                        return
+                    if chunk.get('usage'):
+                        self._sse({'usage': chunk['usage']})
+                    choices = chunk.get('choices') or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get('delta') or {}
+                    frame = {}
+                    content = api_settings.protocol.text_content(delta.get('content'))
+                    if content:
+                        has_content = has_content or bool(content.strip())
+                        frame['delta'] = content
+                    reasoning = delta.get('reasoning_content') or delta.get('reasoning') or delta.get('thought')
+                    if isinstance(reasoning, str) and reasoning:
+                        frame['reasoning'] = reasoning
+                    if frame:
+                        self._sse(frame)
+                    reason = choices[0].get('finish_reason')
+                    error = api_settings.protocol.finish_error(reason, delta.get('refusal'), delta.get('tool_calls'))
+                    if error:
+                        self._sse({'error': error})
+                        return
+                    if reason == 'stop':
+                        terminal = True
+                if not terminal:
+                    raise ValueError('连接提前结束，回答未完成，请重试。')
+                if not has_content:
+                    self._sse({'error': '模型未返回正文，可能只有思考内容；请检查输出上限后重试。'})
+                    return
+                self._sse({'done': True})
+            except api_settings.CancelledError:
+                self.close_connection = True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except Exception as e:
                 try:
-                    chunk = json.loads(payload)
-                except ValueError:
-                    raise ValueError('模型返回了无法解析的数据，回答未完成。') from None
-
-                if chunk.get('error'):
-                    raise ValueError(api_settings.redact(str(chunk['error'])[:400], self._active_chat_config))
-                if chunk.get('usage'):
-                    self._sse({'usage': chunk['usage']})
-                choices = chunk.get('choices') or []
-                if not choices:
-                    continue
-                delta = choices[0].get('delta') or {}
-                frame = {}
-                content = api_settings.protocol.text_content(delta.get('content'))
-                if content:
-                    has_content = has_content or bool(content.strip())
-                    frame['delta'] = content
-                reasoning = delta.get('reasoning_content') or delta.get('reasoning') or delta.get('thought')
-                if isinstance(reasoning, str) and reasoning:
-                    frame['reasoning'] = reasoning
-                if frame:
-                    self._sse(frame)
-                reason = choices[0].get('finish_reason')
-                error = api_settings.protocol.finish_error(reason, delta.get('refusal'), delta.get('tool_calls'))
-                if error:
-                    raise ValueError(error)
-                if reason == 'stop':
-                    terminal = True
-            if not terminal:
-                raise ValueError('连接提前结束，回答未完成，请重试。')
-            if not has_content:
-                raise ValueError('模型未返回正文，可能只有思考内容；请检查输出上限后重试。')
-            self._sse({'done': True})
-        except Exception as e:
-            try:
-                self._sse({'error': '连接中断：%s' % e})
-            except Exception:
-                pass
+                    self._sse({'error': '连接中断：%s' % api_settings.redact(str(e), cfg)})
+                except Exception:
+                    pass
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
         finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
+            stop_watch()
 
     def _sse(self, obj):
         self.wfile.write(('data: ' + json.dumps(obj, ensure_ascii=False) + '\n\n').encode('utf-8'))
@@ -733,7 +854,10 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
     def _chat_once(self, messages, model, enable_thinking, temperature, max_tokens):
         try:
             with self._call_deepseek_stream(messages, model, False, enable_thinking, temperature, max_tokens) as resp:
-                payload = json.loads(resp.read().decode('utf-8'))
+                raw_bytes = resp.read(16 * 1024 * 1024 + 1)
+                if len(raw_bytes) > 16 * 1024 * 1024:
+                    return {'ok': False, 'error': '模型返回内容过大'}
+                payload = json.loads(raw_bytes.decode('utf-8'))
         except urllib.error.HTTPError as e:
             detail = self._safe_read(e)
             return {'ok': False, 'error': _friendly_api_error(e.code, detail)}
@@ -814,7 +938,7 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
                     except ValueError:
                         continue
                     if chunk.get('error'):
-                        return {'ok': False, 'error': api_settings.redact(str(chunk['error'])[:400], cfg)}
+                        return {'ok': False, 'error': api_settings.redact(str(chunk['error']), cfg)[:400]}
                     if chunk.get('usage'):
                         usage = chunk['usage']
                     choices = chunk.get('choices') or []
@@ -884,28 +1008,35 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             headers={
                 'Content-Type': 'application/json',
                 'Authorization': 'Bearer ' + cfg['api_key'],
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             },
             method='POST',
         )
 
+        cancel_token, stop_watch = _start_disconnect_watcher(getattr(self, 'connection', None))
         try:
-            with api_settings.open_request(req, cfg) as resp:
-                payload = json.loads(resp.read().decode('utf-8'))
+            with api_settings.open_request(req, cfg, cancel_token=cancel_token) as resp:
+                raw_bytes = resp.read(8 * 1024 * 1024 + 1)
+                if len(raw_bytes) > 8 * 1024 * 1024:
+                    return {'ok': False, 'error': '模型返回内容过大', 'status': 502}
+                payload = json.loads(raw_bytes.decode('utf-8'))
+        except api_settings.CancelledError:
+            self.close_connection = True
+            return {'ok': False, 'error': '请求已取消', 'status': 0}
         except urllib.error.HTTPError as e:
             try:
-                detail = e.read().decode('utf-8', errors='replace')
+                detail = e.read(512 * 1024).decode('utf-8', errors='replace')
             except Exception:
                 detail = ''
-            try:
-                code = json.loads(detail).get('error', {}).get('code', '')
-            except (ValueError, AttributeError):
-                code = ''
-            return {'ok': False, 'error': '模型 API 错误 %s: %s' % (e.code, api_settings.redact(detail[:400], cfg)),
+            code = _extract_upstream_error_code(detail)
+            return {'ok': False, 'error': '模型 API 错误 %s: %s' % (e.code, api_settings.redact(detail, cfg)[:400]),
                     'status': e.code, 'retryable': e.code == 404 or api_settings.protocol.retryable_overload(e.code, code, detail)}
         except urllib.error.URLError as e:
-            return {'ok': False, 'error': '无法连接模型 API：%s' % e.reason, 'status': 0}
+            return {'ok': False, 'error': '无法连接模型 API：%s' % api_settings.redact(str(e.reason), cfg), 'status': 0}
         except Exception as e:
-            return {'ok': False, 'error': '请求异常：%s' % e, 'status': 0}
+            return {'ok': False, 'error': '请求异常：%s' % api_settings.redact(str(e), cfg), 'status': 0}
+        finally:
+            stop_watch()
 
         try:
             content = api_settings.protocol.completion_text(payload)
@@ -993,15 +1124,24 @@ _DEFAULT_HANDLER_RENDER_LATEX_TO_SVG = PDFReaderHandler.render_latex_to_svg
 
 def _launch_browser(url):
     """在服务端口就绪后唤起系统默认浏览器，避免在服务启动完成前打开网页导致短暂报错。"""
+    parsed = urllib.parse.urlsplit(str(url or ''))
+    if parsed.scheme not in ('http', 'https') or (parsed.hostname or '').lower() not in ('127.0.0.1', 'localhost'):
+        return
+    if any(ch in str(url) for ch in ('\r', '\n', '"', "'", '&', '|', '^', '<', '>', '`')):
+        # Query strings on our launch URL only use safe token characters; reject shell metacharacters.
+        if '&' in parsed.query:
+            pass
+        else:
+            return
     try:
         import webbrowser
-        if not webbrowser.open(url):
-            import subprocess
-            subprocess.Popen(['cmd', '/c', 'start', '', url], shell=False)
+        if webbrowser.open(url):
+            return
     except Exception:
+        pass
+    if os.name == 'nt':
         try:
-            import subprocess
-            subprocess.Popen(['cmd', '/c', 'start', '', url], shell=False)
+            os.startfile(url)
         except Exception:
             pass
 

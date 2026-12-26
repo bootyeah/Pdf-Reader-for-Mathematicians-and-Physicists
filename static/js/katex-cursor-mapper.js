@@ -1443,38 +1443,45 @@
             }
         }
 
-        const items = [];
+        // Locate bracketing candidate infos by source offsets BEFORE measuring DOM boxes,
+        // avoiding O(N) getBoundingClientRect() calls across every glyph in long formulas.
         for (const info of visibleInfos) {
-            const box = infoVisualBox(info, entries);
-            if (!box) continue;
-            items.push({ info, start: info.start, end: info.end, box });
-        }
-        if (!items.length) {
-            return { left: seqBaseline.left ?? fallbackBox.left, top: seqBaseline.top, height: seqBaseline.height };
-        }
-
-        for (const item of items) {
-            if (item.start < offset && offset < item.end) {
-                if (item.info.children.length || item.info.mhchem) {
-                    return resolveCompoundCaret(item.info, offset, tex, entries, seqBaseline);
+            if (info.start < offset && offset < info.end) {
+                const box = infoVisualBox(info, entries);
+                if (!box) continue;
+                if (info.children.length || info.mhchem) {
+                    return resolveCompoundCaret(info, offset, tex, entries, seqBaseline);
                 }
-                if (item.info._slotEl && item.info._entryEnd <= item.info._entryStart) {
-                    return { left: item.box.left, top: item.box.top, height: item.box.height };
+                if (info._slotEl && info._entryEnd <= info._entryStart) {
+                    return { left: box.left, top: box.top, height: box.height };
                 }
-                const ratio = (offset - item.start) / Math.max(1, item.end - item.start);
+                const ratio = (offset - info.start) / Math.max(1, info.end - info.start);
                 return {
-                    left: item.box.left + ratio * (item.box.width || 0),
-                    top: item.box.top,
-                    height: item.box.height
+                    left: box.left + ratio * (box.width || 0),
+                    top: box.top,
+                    height: box.height
                 };
             }
         }
 
         let prev = null;
         let next = null;
-        for (const item of items) {
-            if (item.end <= offset) prev = item;
-            else if (!next && item.start >= offset) next = item;
+        for (let i = visibleInfos.length - 1; i >= 0; i--) {
+            const info = visibleInfos[i];
+            if (info.end <= offset) {
+                const box = infoVisualBox(info, entries);
+                if (box) { prev = { info, start: info.start, end: info.end, box }; break; }
+            }
+        }
+        for (let i = 0; i < visibleInfos.length; i++) {
+            const info = visibleInfos[i];
+            if (info.start >= offset) {
+                const box = infoVisualBox(info, entries);
+                if (box) { next = { info, start: info.start, end: info.end, box }; break; }
+            }
+        }
+        if (!prev && !next) {
+            return { left: seqBaseline.left ?? fallbackBox.left, top: seqBaseline.top, height: seqBaseline.height };
         }
         const pickVertical = (item) => {
             if (!item || isCompoundKatexType(item.info.node.type)) return seqBaseline;
@@ -1496,6 +1503,26 @@
             return { left, top: v.top, height: v.height };
         }
         return { left: fallbackBox.left, top: seqBaseline.top, height: seqBaseline.height };
+    }
+
+    const katexAstLru = new Map();
+    const KATEX_AST_LRU_MAX = 120;
+    function getParsedKatexAst(inner, displayMode) {
+        const key = (displayMode ? '1:' : '0:') + inner;
+        const hit = katexAstLru.get(key);
+        if (hit) {
+            katexAstLru.delete(key);
+            katexAstLru.set(key, hit);
+            return hit;
+        }
+        const ast = katex.__parse(inner, { displayMode, throwOnError: false });
+        const mhSpans = findKatexMhchemSpans(inner);
+        const entry = { ast, mhSpans };
+        katexAstLru.set(key, entry);
+        if (katexAstLru.size > KATEX_AST_LRU_MAX) {
+            katexAstLru.delete(katexAstLru.keys().next().value);
+        }
+        return entry;
     }
 
     /** Compute viewport-space `{ left, top, height }` for the cursor inside a rendered `#...-block` formula. */
@@ -1527,8 +1554,7 @@
             let cached = katexAlignCache.get(katexNode);
             if (!cached || cached.inner !== inner || cached.displayMode !== block.displayMode || cached.katexHtml !== katexHtml) {
                 const entries = [];
-                const ast = katex.__parse(inner, { displayMode: block.displayMode, throwOnError: false });
-                const mhSpans = findKatexMhchemSpans(inner);
+                const { ast, mhSpans } = getParsedKatexAst(inner, block.displayMode);
                 const infos = ast.map(n => buildKatexAstInfo(n, inner.length, false, false)).filter(Boolean);
                 assignKatexSeqSpans(infos, 0, inner.length, inner, mhSpans);
                 const bases = Array.from(katexHtml.children || []).filter(c => c.classList.contains('base'));

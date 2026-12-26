@@ -44,16 +44,11 @@ def _fetch(url, json_body=True):
         return bilibili_service.fetch_api(url)
     request = urllib.request.Request(url, headers={
         'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.bilibili.com/',
-        'Accept': 'application/json' if json_body else 'text/html',
+        'Accept': 'text/html',
     })
     with urllib.request.build_opener(urllib.request.ProxyHandler({}), _BilibiliRedirects()).open(request, timeout=12) as response:
         _remote_url(response.url)
-        if not json_body:
-            return response.url
-        body = response.read(_MAX_RESPONSE + 1)
-        if len(body) > _MAX_RESPONSE:
-            raise ValueError('视频列表过大，请打开具体视频页')
-        return json.loads(body)
+        return response.url
 
 
 def _positive(value, default=1):

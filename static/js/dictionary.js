@@ -823,10 +823,11 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ text: entry.query, mode: entry.mode }), signal: request.signal
             });
-            const data = await resp.json();
+            let data = null;
+            try { data = await resp.json(); } catch (_) { data = null; }
             if (!isCurrent()) return;
-            if (!resp.ok || !data.ok) {
-                throw new Error(data.error || ('请求失败 (' + resp.status + ')'));
+            if (!resp.ok || !data || !data.ok) {
+                throw new Error((data && data.error) || ('请求失败 (' + resp.status + ')'));
             }
             entry.status = 'done';
             entry.content = data.content;
@@ -1025,13 +1026,33 @@
         }
     }
 
+    function isDisplayableWordObj(obj) {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+        return Boolean(
+            (typeof obj.word === 'string' && obj.word.trim()) ||
+            (typeof obj.phrase === 'string' && obj.phrase.trim()) ||
+            (typeof obj.definition_en === 'string' && obj.definition_en.trim()) ||
+            (typeof obj.definition_zh === 'string' && obj.definition_zh.trim()) ||
+            (typeof obj.meaning_en === 'string' && obj.meaning_en.trim()) ||
+            (typeof obj.meaning_zh === 'string' && obj.meaning_zh.trim()) ||
+            (Array.isArray(obj.usage) ? obj.usage.length > 0 : (typeof obj.usage === 'string' && obj.usage.trim())) ||
+            (Array.isArray(obj.examples) && obj.examples.length > 0)
+        );
+    }
+
     function parseWordJson(text) {
         if (!text) return null;
-        try { return JSON.parse(text); } catch (e) { /* 继续 */ }
+        try {
+            const direct = JSON.parse(text);
+            if (isDisplayableWordObj(direct)) return direct;
+        } catch (e) { /* 继续 */ }
         // 容忍模型在 JSON 前后夹带说明文字 / 代码块围栏
         const m = String(text).match(/\{[\s\S]*\}/);
         if (m) {
-            try { return JSON.parse(m[0]); } catch (e) { /* 继续 */ }
+            try {
+                const extracted = JSON.parse(m[0]);
+                if (isDisplayableWordObj(extracted)) return extracted;
+            } catch (e) { /* 继续 */ }
         }
         return null;
     }

@@ -1189,7 +1189,8 @@
         if (dashPlayer) {
             const previous = dashPlayer;
             dashPlayer = null;
-            previous.reset();
+            if (typeof previous.destroy === 'function') previous.destroy();
+            else previous.reset();
         }
         if (resume) {
             restorePlaybackListener = function () {

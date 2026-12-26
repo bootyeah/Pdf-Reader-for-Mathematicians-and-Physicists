@@ -65,15 +65,20 @@ chrome.alarms?.onAlarm?.addListener(async alarm => {
     }
 });
 
+const READER_ENTRY_RE = /^http:\/\/(127\.0\.0\.1|localhost):\d+\/(?:static\/)?(?:index\.html|LOCALPdfReader\.html)?(?:[?#].*)?$/i;
+
+function isAllowedReaderSender(sender) {
+    return Boolean(sender && sender.frameId === 0 && READER_ENTRY_RE.test(sender.url || ''));
+}
+
 chrome.runtime.onMessage.addListener((msg, sender) => {
     if (!msg || msg.op !== 'release') return;
-    if (sender.frameId !== 0 || !/^http:\/\/(127\.0\.0\.1|localhost):\d+\//.test(sender.url || '')) return;
+    if (!isAllowedReaderSender(sender)) return;
     releaseWarm(sender.tab?.id ?? null);
 });
 
 chrome.runtime.onConnect.addListener(port => {
-    if (port.name !== 'reader-chat' || port.sender.frameId !== 0 ||
-        !/^http:\/\/(127\.0\.0\.1|localhost):\d+\//.test(port.sender.url)) return;
+    if (port.name !== 'reader-chat' || !isAllowedReaderSender(port.sender)) return;
     let tabId, popupId, site, warmId = '';
     let closed = false, preparing = false, running = false, reused = false, continued = false, committed = false, domInstalled = false;
 
@@ -199,30 +204,38 @@ chrome.runtime.onConnect.addListener(port => {
     }
 
     async function prepare(cmd, alreadyLoaded) {
-        if (!alreadyLoaded) await waitForOrigin(site, false);
-        if (closed) return null;
-        const {id, seq, op, ...job} = cmd;
-        let result;
+        // Keep the MV3 service worker awake during long editor/model/upload waits (>30s).
+        const keepAlive = setInterval(() => {
+            try { chrome.runtime.getPlatformInfo(() => {}); } catch (_) {}
+        }, 15000);
         try {
-            result = await execute(readerPrepareChat, job);
-        } catch (err) {
-            if (closed || job.continueTurn) throw err;
-            result = null;
-        }
-        if (!result && !closed && !job.continueTurn) {
-            await wait(300);
-            await waitForOrigin(site, false);
+            if (!alreadyLoaded) await waitForOrigin(site, false);
             if (closed) return null;
-            result = await execute(readerPrepareChat, job);
+            const {id, seq, op, ...job} = cmd;
+            let result;
+            try {
+                result = await execute(readerPrepareChat, job);
+            } catch (err) {
+                if (closed || job.continueTurn) throw err;
+                result = null;
+            }
+            if (!result && !closed && !job.continueTurn) {
+                await wait(300);
+                await waitForOrigin(site, false);
+                if (closed) return null;
+                result = await execute(readerPrepareChat, job);
+            }
+            if (!result) throw new Error('网页未就绪，请检查登录状态后重试。');
+            if (result.staleSession) return result;
+            running = !!result.sent;
+            if (running) {
+                await execute(readerChatDOM, 'install').catch(() => {});
+                domInstalled = true;
+            }
+            return result;
+        } finally {
+            clearInterval(keepAlive);
         }
-        if (!result) throw new Error('网页未就绪，请检查登录状态后重试。');
-        if (result.staleSession) return result;
-        running = !!result.sent;
-        if (running) {
-            await execute(readerChatDOM, 'install').catch(() => {});
-            domInstalled = true;
-        }
-        return result;
     }
 
     async function placeholder(cmd) {
@@ -347,6 +360,8 @@ chrome.runtime.onConnect.addListener(port => {
                 });
                 chrome.alarms?.create?.(IDLE_ALARM, {delayInMinutes: 10});
                 reply({kept: true}, seq);
+            } else {
+                reply({error: '扩展状态异常，请重新发送。'}, seq);
             }
         } catch (err) {
             const detail = err && typeof err.message === 'string' && /[\u4e00-\u9fa5]/.test(err.message)

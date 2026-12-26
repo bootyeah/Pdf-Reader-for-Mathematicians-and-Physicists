@@ -56,9 +56,10 @@ def probe(doc, fid, list_models=False):
     url = settings.models_url(cfg['base_url']) if list_models else settings.completion_url(cfg['base_url'])
     headers = {
         'Authorization': 'Bearer ' + cfg['api_key'],
-        'Content-Type': 'application/json',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
     }
+    if not list_models:
+        headers['Content-Type'] = 'application/json'
     payload = None
     if not list_models:
         content = '这是一条连接测试。请只回复：连接成功。'
@@ -91,17 +92,25 @@ def probe(doc, fid, list_models=False):
                 raise ValueError('接口未返回模型列表；仍可手动填写模型名称。')
             result.update(ok=True, models=models[:300])
         else:
-            choice = data['choices'][0]
-            message = choice['message']
+            if isinstance(data, dict) and data.get('error'):
+                err = data['error']
+                msg = err.get('message') if isinstance(err, dict) else str(err)
+                raise ValueError('接口返回错误：%s' % msg)
+            choices = data.get('choices') if isinstance(data, dict) else None
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ValueError('接口未返回有效的 choices 响应，请检查地址与模型。')
+            choice = choices[0]
+            message = choice.get('message') if isinstance(choice.get('message'), dict) else {}
             text = settings.protocol.text_content(message.get('content'))
-            incomplete = choice.get('finish_reason') == 'length' or (not text.strip() and message.get('reasoning_content'))
+            reasoning_text = message.get('reasoning_content') or message.get('reasoning') or message.get('thought')
+            incomplete = choice.get('finish_reason') in ('length', 'max_tokens') or (not text.strip() and bool(reasoning_text))
             result.update(connected=True, model=data.get('model', cfg['model']), usage=data.get('usage', {}), test_token_limit=budget)
             if incomplete and not message.get('refusal') and not message.get('tool_calls'):
-                result.update(ok=True, complete=False, reply=settings.redact(text[:1500], cfg),
+                result.update(ok=True, complete=False, reply=settings.redact(text, cfg)[:1500],
                               warning='接口已连接，但测试输出未完成（本次上限 %s tokens）。可提高配置的输出上限或降低思考档位后重测；测试最多使用 4096 tokens。' % budget)
             else:
                 text = settings.protocol.completion_text(data)
-                result.update(ok=True, complete=True, reply=settings.redact(text[:1500], cfg))
+                result.update(ok=True, complete=True, reply=settings.redact(text, cfg)[:1500])
     except urllib.error.HTTPError as exc:
         hints = {
             401: 'Key 无效或已过期',
@@ -121,7 +130,7 @@ def probe(doc, fid, list_models=False):
 
 class ManagerHandler(BaseManagerHandler):
     csp_policy = (
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "default-src 'self'; script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     )

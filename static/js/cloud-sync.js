@@ -172,11 +172,18 @@
                 if (tailName === 'queue') queueTail = run; else transferTail = run;
                 return run;
             }
+            let lastSnapshotAt = 0;
+            function nextSnapshotAt() {
+                const now = Date.now();
+                lastSnapshotAt = now > lastSnapshotAt ? now : lastSnapshotAt + 1;
+                return lastSnapshotAt;
+            }
             async function queueWrite(list) {
-                // 挤掉最旧的几份时记一笔，好让状态提示如实说明「云端少了几份」，
+                // 挤掉最旧的几份时累加记一笔，好让状态提示如实说明「云端少了几份」，
                 // 而不是默默丢掉（本地 PDF 与批注始终不受影响）
                 const kept = list.slice(-MAX_QUEUE);
-                queueOverflow = Math.max(0, list.length - kept.length);
+                const dropped = Math.max(0, list.length - kept.length);
+                if (dropped > 0) queueOverflow += dropped;
                 await localforage.setItem(QUEUE_STORE, kept);
             }
             async function enqueue(payload) {
@@ -184,16 +191,30 @@
                     const list = await queueRead();
                     if (!canUpload(payload.fingerprint)) return;
                     const rest = list.filter(item => item.fingerprint !== payload.fingerprint);
-                    rest.push({ ...payload, queuedAt: new Date().toISOString() });
+                    const snapAt = Number(payload.snapshotAt) || nextSnapshotAt();
+                    rest.push({ ...payload, snapshotAt: snapAt, queuedAt: new Date().toISOString() });
                     await queueWrite(rest);
                 });
             }
-            // 上传成功仅移除已确认的快照。改为仅本地保存时，移除这份文档的所有待传版本。
-            async function dequeue({ fingerprint, annotations }) {
+            // 上传成功移除同一文档所有不晚于本次已确认快照的旧队列项（防止过期旧快照反向覆盖新批注），
+            // 同时保留上传期间新入队的更新快照。改为仅本地保存时，移除这份文档的所有待传版本。
+            async function dequeue({ fingerprint, annotations, snapshotAt }) {
                 return serialized('queue', QUEUE_STORE, async () => {
                     const list = await queueRead();
-                    const rest = list.filter(item => item.fingerprint !== fingerprint ||
-                        (annotations !== undefined && JSON.stringify(item.annotations) !== JSON.stringify(annotations)));
+                    const uploadedAt = Number(snapshotAt) || 0;
+                    const rest = list.filter(item => {
+                        if (item.fingerprint !== fingerprint) return true;
+                        if (annotations === undefined) return false;
+                        const itemSnap = Number(item.snapshotAt) || 0;
+                        if (uploadedAt > 0 && itemSnap > 0) {
+                            return itemSnap > uploadedAt;
+                        }
+                        if (uploadedAt > 0 && !itemSnap) {
+                            const parsedQueued = Date.parse(item.queuedAt || '');
+                            if (Number.isFinite(parsedQueued) && parsedQueued <= uploadedAt) return false;
+                        }
+                        return JSON.stringify(item.annotations) !== JSON.stringify(annotations);
+                    });
                     if (rest.length !== list.length) await queueWrite(rest);
                 });
             }
@@ -343,8 +364,12 @@
                         }
                         if (Number(data.total) >= 0) showCloudCount(data.total);
                         markReachable(true);
-                        // 刚从「连不上」恢复：把离线期间排队的那几份顺手补传掉，不必等下次保存
-                        if (wasOffline) flushQueue();
+                        // 刚从「连不上」恢复：先检查远端是否有更新版本，避免无提示覆盖其他设备修改，再补传队列
+                        if (wasOffline) {
+                            checkRemote().then(() => {
+                                if (info.phase !== 'remote') flushQueue();
+                            });
+                        }
                         return true;
                     } catch (error) {
                         markReachable(false, String(error.message || error));
@@ -400,6 +425,7 @@
                     name: state.fileName,
                     fingerprint: state.fingerprint || '',
                     localPath: state.localFilePath || '',
+                    snapshotAt: nextSnapshotAt(),
                     annotations: savedAnnotations ? JSON.parse(savedAnnotations) :
                         JSON.parse(JSON.stringify(typeof serializeAnnotationsClean === 'function' ? serializeAnnotationsClean(state.annotations) : state.annotations)),
                 };
@@ -586,7 +612,20 @@
                         source: '云端 · ' + key.split('/').pop(),
                         mode,
                     });
-                    if (applied) { retryRestore = null; setPhase('ok', '云端批注已取回'); hideLater(); }
+                    if (applied) {
+                        if (state.fingerprint) {
+                            rememberSync(state.fingerprint, {
+                                timestamp: data.document?.timestamp || remoteHint?.timestamp || new Date().toISOString(),
+                                key,
+                                device: data.document?.device || remoteHint?.device || '',
+                                at: Date.now(),
+                            });
+                        }
+                        remoteHint = null;
+                        retryRestore = null;
+                        setPhase('ok', '云端批注已取回');
+                        hideLater();
+                    }
                     else setPhase('idle');
                 } catch (error) {
                     if (state.loadToken !== loadToken) return;
@@ -734,6 +773,7 @@
             const HYDRATE_DEBOUNCE_MS = 60;
             const hydrateQueue = new Set();
             let hydrateTimer = null;
+            let isHydrating = false;
             let rowObserver = null;
 
             function ensureRowObserver() {
@@ -750,11 +790,13 @@
                 return rowObserver;
             }
             function scheduleHydrate() {
+                if (isHydrating) return;
                 clearTimeout(hydrateTimer);
                 hydrateTimer = setTimeout(flushHydrate, HYDRATE_DEBOUNCE_MS);
             }
             async function flushHydrate() {
-                if (!hydrateQueue.size) return;
+                if (isHydrating || !hydrateQueue.size) return;
+                isHydrating = true;
                 const keys = [...hydrateQueue].slice(0, VIEW_BATCH);
                 keys.forEach(key => hydrateQueue.delete(key));
                 try {
@@ -768,7 +810,10 @@
                         }
                     }
                 } catch (_) { /* 详情取不到不影响合并/覆盖：那两条路各自会取整份文件 */ }
-                if (hydrateQueue.size) scheduleHydrate();             // 还有排队的就接着下一批
+                finally {
+                    isHydrating = false;
+                    if (hydrateQueue.size) scheduleHydrate();             // 还有排队的就接着下一批
+                }
             }
             async function refreshPanel(force = false) {
                 if (!dom.panelList) return;

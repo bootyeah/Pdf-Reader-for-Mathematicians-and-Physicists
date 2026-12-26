@@ -95,10 +95,12 @@
         });
 
         document.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
             if (e.target.closest('header') || e.target.closest('#note-modal')) return;
 
             // 🚀 【阶段二/三：多阶段复杂图形拦截器 (自由高亮块 & 自由跨行括号)】
             if (['free-parenthesis', 'highlight-block'].includes(state.currentTool) && state.drawingArrow.isDrawing) {
+                if (!e.target.closest('.page-wrapper') && !e.target.closest('#viewer-container')) return;
                 e.preventDefault();
                 if (typeof ensureAnnotationLayer === 'function') ensureAnnotationLayer(state.drawingArrow.pageNum);
                 const rect = state.drawingArrow.pageWrapper.getBoundingClientRect();
@@ -461,6 +463,8 @@
                     draggingElement.classList.add('dragging'); 
                     draggingElement.style.pointerEvents = 'none'; 
                     document.body.appendChild(draggingElement);
+                    const startWrapper = document.getElementById(`page-wrapper-${state.draggingText.pageNum}`);
+                    state.draggingText.cachedWrapperRight = startWrapper ? startWrapper.getBoundingClientRect().right : Infinity;
                 }
 
                 if (state.draggingText.isDragging) {
@@ -468,12 +472,10 @@
                     draggingElement.style.left = (e.clientX - state.draggingText.offsetX) + 'px';
                     draggingElement.style.top = (e.clientY - state.draggingText.offsetY) + 'px';
 
-                    const wrapper = document.getElementById(`page-wrapper-${state.draggingText.pageNum}`);
-                    if (wrapper) {
-                        const wrapperRect = wrapper.getBoundingClientRect();
-                        if (e.clientX > wrapperRect.right - 20 && typeof toggleSidecar === 'function') {
-                            toggleSidecar(true, true);
-                        }
+                    if (!state.isSidecarOpen && typeof toggleSidecar === 'function') {
+                        const startWrapper = document.getElementById(`page-wrapper-${state.draggingText.pageNum}`);
+                        const rightEdge = startWrapper ? startWrapper.getBoundingClientRect().right : (state.draggingText.cachedWrapperRight ?? Infinity);
+                        if (e.clientX > rightEdge - 20) toggleSidecar(true, true);
                     }
                 }
              }
@@ -552,6 +554,7 @@
             }
 
             // 🚀 【绘图松手核心处理】
+            if (e.button !== 0) return;
             if (['arrow', 'brace', 'line', 'rect', 'implies', 'equivalence', 'highlight-block', 'free-parenthesis'].includes(state.currentTool) && state.drawingArrow.isDrawing) {
                 
                 // 🛑 拦截 1：阶段一向阶段二跃迁时的安全断口
@@ -1234,7 +1237,11 @@
                     deferredAnnoSettleFrame = 0;
                     if (settleGen !== deferredAnnoSettleGen || state.loadToken !== zoomLoadToken || state.isZooming) return;
                     if (typeof isHandDragBusy === 'function' && isHandDragBusy()) {
-                        deferredAnnoSettleFrame = requestAnimationFrame(step);
+                        setTimeout(() => {
+                            if (settleGen === deferredAnnoSettleGen && state.loadToken === zoomLoadToken && !state.isZooming) {
+                                deferredAnnoSettleFrame = requestAnimationFrame(step);
+                            }
+                        }, 140);
                         return;
                     }
                     const nextPage = offscreenPages.shift();

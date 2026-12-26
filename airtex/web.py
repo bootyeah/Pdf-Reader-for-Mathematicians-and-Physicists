@@ -23,7 +23,21 @@ import time
 import urllib.parse
 from collections import Counter, deque
 from copy import deepcopy
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_OCR_SLOTS = threading.Semaphore(2)
+_MAX_SIDECAR_DOCS = 64
+
+
+def _clone_doc_shallow(doc):
+    """Shallow-clone a sanitized doc (finalized stroke dicts are treated as immutable)."""
+    if not isinstance(doc, dict):
+        return {"w": 1000, "h": 700, "strokes": []}
+    out = dict(doc)
+    strokes = doc.get("strokes")
+    out["strokes"] = list(strokes) if isinstance(strokes, list) else []
+    return out
 
 try:  # 阅读器以包导入，独立启动仍沿用原来的导入方式。
     from . import core
@@ -128,7 +142,7 @@ def _sanitize_hex_color(value, default="#111111"):
 
 
 _SAFE_IMG_CTYPES = {
-    "image/webp", "image/png", "image/jpeg", "image/jpg", "image/gif", "image/svg+xml",
+    "image/webp", "image/png", "image/jpeg", "image/jpg", "image/gif",
 }
 
 
@@ -189,6 +203,7 @@ class AppCore:
         self.sidecar_size = [1000, 1414]
         self.sidecar_with_pdf = False
         self.sidecar_bg = ""
+        self.sidecar_bg_hash = ""
         self.sidecar_bg_bytes = b""
         self.sidecar_bg_ctype = ""
         self.sidecar_bg_rev = 0
@@ -201,6 +216,7 @@ class AppCore:
         self.sidecar_select_mode = False
         self.sidecar_select_page = 0
         self.recognized_batches = {}       # recog_id -> {"page_id": str, "scope": str, "strokes": list}
+        self._partial_removals = {}        # (page_id, from_cleared_seq) -> (to_cleared_seq, Counter)
         self.active_purpose = "whiteboard" if cfg.get("output_kind") == "paragraph" else "formula"
         self.active_target = self.active_purpose
         self.recognizing_target = ""
@@ -224,6 +240,7 @@ class AppCore:
         self.cleared_seq = 0               # 服务端主动清空手机画布的次数
         self.client_updates = {}           # 丢弃超时请求迟到的旧写入，仍允许撤销/擦除
         self._live_strokes = {}            # (client_id, stroke_id) -> 实时未落盘笔迹状态
+        self._recent_closed_live = {}      # (client_id, stroke_id) -> expire_mono，防止乱序 HTTP start/pts 复活已收笔
         self._last_live_touch = 0.0
         self.ws_clients = {}               # wid -> (sock, client_id)
         self._ws_send_locks = {}           # wid -> threading.Lock
@@ -304,8 +321,11 @@ class AppCore:
             has_bg_url = bool(self.scene == "sidecar" and self.sidecar_bg_bytes)
             if has_bg_url:
                 data["sidecarBgUrl"] = f"/api/sidecar_bg?rev={self.sidecar_bg_rev}"
-            if (inline_bg or not has_bg_url) and self.scene == "sidecar" and self.sidecar_bg and (since_bg_rev is None or since_bg_rev != self.sidecar_bg_rev):
-                data["sidecarBg"] = self.sidecar_bg
+            if (inline_bg or not has_bg_url) and self.scene == "sidecar" and (since_bg_rev is None or since_bg_rev != self.sidecar_bg_rev):
+                if self.sidecar_bg:
+                    data["sidecarBg"] = self.sidecar_bg
+                elif self.sidecar_bg_bytes and self.sidecar_bg_ctype:
+                    data["sidecarBg"] = f"data:{self.sidecar_bg_ctype};base64," + base64.b64encode(self.sidecar_bg_bytes).decode("ascii")
             if since_sidecar_seq is not None and since_sidecar_seq < self.sidecar_doc_seq:
                 data["sidecarDocs"] = {
                     str(p): self.sidecar_docs[p]
@@ -520,8 +540,14 @@ class AppCore:
                         and raw_uid <= self.client_updates.get(cid, -1)):
                     return False
                 key = (cid, sid)
+                for rk, exp in list(self._recent_closed_live.items()):
+                    if exp < now_mono:
+                        self._recent_closed_live.pop(rk, None)
                 if op == "cancel":
                     removed = self._live_strokes.pop(key, None)
+                    self._recent_closed_live[key] = now_mono + 15.0
+                    while len(self._recent_closed_live) > 64:
+                        self._recent_closed_live.pop(next(iter(self._recent_closed_live)), None)
                     relay = {
                         "type": "live", "op": "cancel", "id": sid, "client": cid,
                         "pageId": removed["pageId"] if removed else page_id,
@@ -529,6 +555,8 @@ class AppCore:
                         "sidecarPage": removed["sidecarPage"] if removed else sidecar_page,
                     }
                 elif op == "start":
+                    if key in self._recent_closed_live:
+                        return False
                     existing_live = self._live_strokes.get(key)
                     if existing_live is not None and existing_live.get("committed"):
                         return False
@@ -585,6 +613,9 @@ class AppCore:
                     pts = _sanitize_live_points(msg.get("p"))
                     raw_uid = msg.get("updateId")
                     update_id = raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
+                    self._recent_closed_live[key] = now_mono + 15.0
+                    while len(self._recent_closed_live) > 64:
+                        self._recent_closed_live.pop(next(iter(self._recent_closed_live)), None)
                     # 若对应 HTTP /api/update 已先一步落盘，直接丢弃实时副本防止重复叠加
                     if update_id is not None and cid and update_id <= self.client_updates.get(cid, -1):
                         removed = self._live_strokes.pop(key, None)
@@ -773,13 +804,26 @@ class AppCore:
         if changed:
             self.push_state()
 
+    def _store_sidecar_doc_locked(self, page, doc):
+        self.sidecar_docs.pop(page, None)
+        self.sidecar_docs[page] = _clone_doc_shallow(doc)
+        while len(self.sidecar_docs) > _MAX_SIDECAR_DOCS:
+            victim = next((k for k in self.sidecar_docs if k != self.sidecar_page), None)
+            if victim is None:
+                break
+            self.sidecar_docs.pop(victim, None)
+            self.sidecar_doc_seqs.pop(victim, None)
+
     def set_sidecar_state(self, active, page=1, total_pages=1, w=1000, h=1414, bg_image=None, initial_doc=None, with_pdf=False):
         if not active:
+            should_cancel = False
             with self.lock:
                 if self.scene != "sidecar":
                     return
+                if self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
+                    should_cancel = True
                 if self.sidecar_page > 0:
-                    self.sidecar_docs[self.sidecar_page] = deepcopy(self.doc)
+                    self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
                 self.scene = "board"
                 self.doc = deepcopy(self.board_doc)
                 self.page_id = self.board_page_id
@@ -791,6 +835,8 @@ class AppCore:
                 self.error = ""
                 self.sidecar_select_mode = False
                 self.sidecar_select_page = 0
+            if should_cancel:
+                self.cancel_recognize()
             self._notify()
             self.push_state({"sidecarChanged": True})
             return
@@ -809,16 +855,19 @@ class AppCore:
         except (TypeError, ValueError):
             w, h = 1000, 1414
 
+        should_cancel = False
         with self.lock:
             was_board = (self.scene != "sidecar")
             if was_board:
-                self.board_doc = deepcopy(self.doc)
+                self.board_doc = _clone_doc_shallow(self.doc)
                 self.board_page_id = self.page_id
                 self.scene = "sidecar"
             elif self.sidecar_page > 0:
-                self.sidecar_docs[self.sidecar_page] = deepcopy(self.doc)
+                self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
 
             page_changed = was_board or (page != self.sidecar_page)
+            if page_changed and self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
+                should_cancel = True
             self.sidecar_page = page
             self.sidecar_total = total_pages
             self.sidecar_size = [w, h]
@@ -832,9 +881,9 @@ class AppCore:
                 if existing is None:
                     existing = {"w": w, "h": h, "infinite": True, "strokes": []}
                 else:
-                    existing = dict(deepcopy(existing), w=w, h=h, infinite=True)
-                self.sidecar_docs[page] = existing
-                self.doc = deepcopy(existing)
+                    existing = dict(_clone_doc_shallow(existing), w=w, h=h, infinite=True)
+                self._store_sidecar_doc_locked(page, existing)
+                self.doc = _clone_doc_shallow(existing)
                 self.page_id = f"sidecar:{page}"
                 self.page_generation += 1
                 self.rev += 1
@@ -854,23 +903,29 @@ class AppCore:
 
             # PDF 在草稿左侧，切换背景不改变文档尺寸、笔迹或页版本；翻页若新页未提供底图，需清空旧页底图避免串页残留。
             if isinstance(bg_image, str):
-                bg_changed = (bg_image != self.sidecar_bg or with_pdf != self.sidecar_with_pdf)
+                bg_hash = hashlib.sha1(bg_image.encode("utf-8", "ignore")).hexdigest() if bg_image else ""
+                bg_changed = (bg_hash != self.sidecar_bg_hash or with_pdf != self.sidecar_with_pdf)
                 if bg_changed:
                     self.sidecar_with_pdf = with_pdf
-                    self.sidecar_bg = bg_image
+                    self.sidecar_bg_hash = bg_hash
                     self.sidecar_bg_bytes, self.sidecar_bg_ctype = _decode_data_url(bg_image)
+                    # 解码成功后释放冗余的 Base64 原串以减半内存占用；仅在无法解码时保留原串兜底。
+                    self.sidecar_bg = "" if self.sidecar_bg_bytes else bg_image
                     self.sidecar_bg_rev += 1
             elif page_changed or with_pdf != self.sidecar_with_pdf:
                 bg_changed = bool(self.sidecar_bg or self.sidecar_bg_bytes or with_pdf != self.sidecar_with_pdf)
                 if bg_changed:
                     self.sidecar_with_pdf = with_pdf
                     self.sidecar_bg = ""
+                    self.sidecar_bg_hash = ""
                     self.sidecar_bg_bytes = b""
                     self.sidecar_bg_ctype = ""
                     self.sidecar_bg_rev += 1
             else:
                 bg_changed = False
 
+        if should_cancel:
+            self.cancel_recognize()
         if page_changed or bg_changed or was_board:
             self._notify()
             self.push_state({"sidecarChanged": True}, include_bg=bg_changed or page_changed)
@@ -898,25 +953,30 @@ class AppCore:
 
     def reset_sidecar(self):
         was_sidecar = False
+        should_cancel = False
         with self.lock:
+            if self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
+                should_cancel = True
             self.sidecar_docs.clear()
             self.sidecar_doc_seqs.clear()
             self.sidecar_doc_page = 0
             self.sidecar_page_request = 0
             self.sidecar_bg = ""
+            self.sidecar_bg_hash = ""
             self.sidecar_bg_bytes = b""
             self.sidecar_bg_ctype = ""
             self.sidecar_with_pdf = False
             self.sidecar_select_mode = False
             self.sidecar_select_page = 0
             self.recognized_batches.clear()
+            self._partial_removals.clear()
             self._clear_live_strokes_locked(sidecar_only=True)
             if self.scene == "sidecar":
                 was_sidecar = True
                 self.scene = "board"
                 self.sidecar_page = 0
                 self.sidecar_total = 0
-                self.doc = deepcopy(self.board_doc)
+                self.doc = _clone_doc_shallow(self.board_doc)
                 self.page_id = self.board_page_id
                 self.page_generation += 1
                 self.rev += 1
@@ -924,6 +984,8 @@ class AppCore:
                 self.last_writer_rev = -1
                 self.result = None
                 self.error = ""
+        if should_cancel:
+            self.cancel_recognize()
         if was_sidecar:
             self._notify()
             self.push_state({"sidecarChanged": True})
@@ -1015,8 +1077,9 @@ class AppCore:
             changed = (len(remaining) != len(cur_strokes))
             if is_current:
                 if changed:
+                    prev_cleared_seq = self.cleared_seq
                     self.doc = dict(self.doc, strokes=remaining)
-                    self.sidecar_docs[p] = deepcopy(self.doc)
+                    self._store_sidecar_doc_locked(p, self.doc)
                     self.sidecar_doc_seq += 1
                     self.sidecar_doc_page = p
                     self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
@@ -1024,6 +1087,12 @@ class AppCore:
                     self.last_writer_client = ""
                     self.last_writer_rev = -1
                     self.cleared_seq += 1
+                    if to_remove is not None and eff_scope != "full":
+                        removed_counts = Counter(k for k in (_stroke_key(st) for st in to_remove) if k is not None)
+                        if removed_counts:
+                            self._partial_removals[(f"sidecar:{p}", prev_cleared_seq)] = (self.cleared_seq, removed_counts)
+                            while len(self._partial_removals) > 32:
+                                self._partial_removals.pop(next(iter(self._partial_removals)), None)
                     self._clear_live_strokes_locked(page_id=f"sidecar:{p}", scene="sidecar", sidecar_page=p)
                 self.result = None
                 self.error = ""
@@ -1031,7 +1100,7 @@ class AppCore:
                 self.sidecar_select_mode = False
                 self.sidecar_select_page = 0
             elif changed:
-                self.sidecar_docs[p] = dict(cur_doc, strokes=remaining)
+                self._store_sidecar_doc_locked(p, dict(cur_doc, strokes=remaining))
                 self.sidecar_doc_seq += 1
                 self.sidecar_doc_page = p
                 self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
@@ -1044,16 +1113,27 @@ class AppCore:
             self.push_state({"cleared": len(remaining) == 0, "strokesReplaced": changed})
         return changed
 
-    def set_doc(self, doc, rev=None, client_id="", wid=None, cleared_seq=None, update_id=None, page_id=None):
-        """客户端写入文档。
+    def _collect_partial_removals_locked(self, eff_page_id, from_cleared_seq):
+        """If only partial region placements occurred between from_cleared_seq and self.cleared_seq,
+        return the combined Counter of removed stroke keys so concurrent new phone strokes survive."""
+        if not eff_page_id or from_cleared_seq is None or from_cleared_seq >= self.cleared_seq:
+            return None
+        combined = Counter()
+        cur = from_cleared_seq
+        steps = 0
+        while cur < self.cleared_seq and steps < 16:
+            entry = self._partial_removals.get((eff_page_id, cur))
+            if not entry:
+                return None
+            nxt, counts = entry
+            combined.update(counts)
+            cur = nxt
+            steps += 1
+        return combined if cur == self.cleared_seq else None
 
-        手写客户端是权威：**永远接受它的写入**（包括「擦掉一笔」「变少」）。
-        不能拿「笔迹数变少」当过期判据 —— 那会把正常的擦除/撤销当成旧帧丢掉。
-        过期只按客户端自称的 rev 判断，而且只在 rev 明显落后时才丢。
-
-        例外：鼠标手写模式下手机端已暂停，它的写入一律拒绝（返回 accepted=False），
-        否则手机会把鼠标正在写的画板覆盖掉。
-        """
+    def set_doc(self, doc, rev=None, client_id="", wid=None, cleared_seq=None, update_id=None, page_id=None,
+                append_strokes=None, base_rev=None):
+        """客户端写入文档（支持全量 doc 或增量 append_strokes）。"""
         with self.lock:
             if self.mode == core.MODE_PC:
                 return self.rev, False
@@ -1070,11 +1150,50 @@ class AppCore:
                 raise ValueError("无效的草稿纸页标识")
             if sc_page < 1 or sc_page > 100000:
                 raise ValueError("无效的草稿纸页标识")
-        doc = core.sanitize_doc(doc)
+
+        # 增量落笔快路径：仅校验并追加新增笔画，免去百笔重传与全量 sanitize
+        if isinstance(append_strokes, list) and append_strokes:
+            new_only = core.sanitize_doc({"w": 1000, "h": 700, "infinite": True, "strokes": append_strokes}).get("strokes", [])
+            with self.lock:
+                cur_eff_pid = (f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id)
+                same_page = (page_id is None or page_id == cur_eff_pid)
+                if (self.mode == core.MODE_PC or not same_page
+                        or (base_rev is not None and base_rev != self.rev)
+                        or (cleared_seq is not None and cleared_seq != self.cleared_seq)):
+                    return self.rev, "need_full"
+                merged_strokes = list(self.doc.get("strokes", [])) + new_only
+                doc = dict(self.doc, strokes=merged_strokes)
+        else:
+            doc = core.sanitize_doc(doc)
+
         late_other_page = False
+        merged_partial = False
         with self.lock:
-            if self.mode == core.MODE_PC or (cleared_seq is not None and cleared_seq != self.cleared_seq):
+            if self.mode == core.MODE_PC:
                 return self.rev, False
+            if cleared_seq is not None and cleared_seq != self.cleared_seq:
+                eff_pid = page_id if page_id is not None else (
+                    f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id
+                )
+                removed_counts = self._collect_partial_removals_locked(eff_pid, cleared_seq)
+                if not removed_counts:
+                    return self.rev, False
+                # 仅发生过局部识别置入：若手机端携带了服务端尚无的并发新笔画，剔除已置入旧笔并保留新笔；
+                # 若无新增笔画（纯延迟旧快照），仍拒绝并返回权威剩余笔迹。
+                rem = Counter(removed_counts)
+                filtered = []
+                for st in doc.get("strokes", []):
+                    sk = _stroke_key(st)
+                    if sk is not None and rem.get(sk, 0) > 0:
+                        rem[sk] -= 1
+                        continue
+                    filtered.append(st)
+                cur_keys = Counter(k for k in (_stroke_key(st) for st in self.doc.get("strokes", [])) if k is not None)
+                filt_keys = Counter(k for k in (_stroke_key(st) for st in filtered) if k is not None)
+                if not any(cnt > cur_keys.get(k, 0) for k, cnt in filt_keys.items()):
+                    return self.rev, False
+                doc = dict(doc, strokes=filtered)
+                merged_partial = True
             if client_id and isinstance(update_id, int):
                 if update_id <= self.client_updates.get(client_id, -1):
                     return self.rev, True
@@ -1082,7 +1201,7 @@ class AppCore:
                 if len(self.client_updates) > 32:
                     del self.client_updates[next(iter(self.client_updates))]
             if is_sidecar_pid:
-                self.sidecar_docs[sc_page] = deepcopy(doc)
+                self._store_sidecar_doc_locked(sc_page, doc)
                 self.sidecar_doc_seq += 1
                 self.sidecar_doc_page = sc_page
                 self.sidecar_doc_seqs[sc_page] = self.sidecar_doc_seq
@@ -1091,11 +1210,11 @@ class AppCore:
             elif self.scene == "sidecar":
                 if page_id is not None:
                     # 刚切到无界草稿本时，手机端尚未收完的自由白板尾帧存回自由白板，不覆盖草稿纸
-                    self.board_doc = deepcopy(doc)
+                    self.board_doc = _clone_doc_shallow(doc)
                     self.board_page_id = page_id
                     late_other_page = True
                 elif self.sidecar_page > 0:
-                    self.sidecar_docs[self.sidecar_page] = deepcopy(doc)
+                    self._store_sidecar_doc_locked(self.sidecar_page, doc)
                     self.sidecar_doc_seq += 1
                     self.sidecar_doc_page = self.sidecar_page
                     self.sidecar_doc_seqs[self.sidecar_page] = self.sidecar_doc_seq
@@ -1107,7 +1226,7 @@ class AppCore:
                     self.error = ""
                 self.doc = doc
                 if self.scene == "board":
-                    self.board_doc = deepcopy(doc)
+                    self.board_doc = _clone_doc_shallow(doc)
                     self.board_page_id = self.page_id
                 self.rev += 1
                 self.last_writer_client = client_id or ""
@@ -1152,7 +1271,7 @@ class AppCore:
         elif committed_page_id:
             live_extra = {"committedPageId": committed_page_id}
         self.push_state(live_extra, exclude_wid=wid, exclude_client=client_id)
-        return cur_rev, True
+        return cur_rev, ("merged" if merged_partial else True)
 
     def clear(self, from_pc=False, client_id="", wid=None):
         """清空当前模式的画布。"""
@@ -1161,13 +1280,13 @@ class AppCore:
         with self.lock:
             self.doc = dict(self.doc, strokes=[])
             if self.scene == "sidecar" and self.sidecar_page > 0:
-                self.sidecar_docs[self.sidecar_page] = deepcopy(self.doc)
+                self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
                 self.sidecar_doc_seq += 1
                 self.sidecar_doc_page = self.sidecar_page
                 self.sidecar_doc_seqs[self.sidecar_page] = self.sidecar_doc_seq
                 self._clear_live_strokes_locked(page_id=f"sidecar:{self.sidecar_page}", scene="sidecar", sidecar_page=self.sidecar_page)
             elif self.scene == "board":
-                self.board_doc = deepcopy(self.doc)
+                self.board_doc = _clone_doc_shallow(self.doc)
                 self._clear_live_strokes_locked(page_id=self.page_id or None, scene="board")
             self.rev += 1
             self.result = None
@@ -1178,6 +1297,7 @@ class AppCore:
             if from_pc:
                 # 电脑端主动清空要让手机也清空；手机自己清空则无需回推
                 self.cleared_seq += 1
+                self._partial_removals.clear()
                 self.last_writer_client = ""
                 self.last_writer_rev = -1
             else:
@@ -1198,13 +1318,13 @@ class AppCore:
             if self.doc["strokes"]:
                 self.doc["strokes"].pop()
                 if self.scene == "sidecar" and self.sidecar_page > 0:
-                    self.sidecar_docs[self.sidecar_page] = deepcopy(self.doc)
+                    self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
                     self.sidecar_doc_seq += 1
                     self.sidecar_doc_page = self.sidecar_page
                     self.sidecar_doc_seqs[self.sidecar_page] = self.sidecar_doc_seq
                     self._clear_live_strokes_locked(page_id=f"sidecar:{self.sidecar_page}", scene="sidecar", sidecar_page=self.sidecar_page)
                 elif self.scene == "board":
-                    self.board_doc = deepcopy(self.doc)
+                    self.board_doc = _clone_doc_shallow(self.doc)
                     self._clear_live_strokes_locked(page_id=self.page_id or None, scene="board")
                 self.rev += 1
                 self.last_writer_client = client_id or ""
@@ -1362,28 +1482,29 @@ class AppCore:
         log("开始识别（%s，%s，笔迹 %d 条）"
             % (core.mode_label(mode), "框选区域" if scope == "selection" else "整页", len(doc.get("strokes", []))))
         t0 = time.monotonic()
-        try:
-            if cfg_override is not None:
-                cfg = cfg_override
-            else:
-                provider = getattr(self, 'config_provider', None)
-                if provider:
-                    try:
-                        cfg = provider(purpose)
-                    except TypeError:
-                        cfg = provider()
+        with _OCR_SLOTS:
+            try:
+                if cfg_override is not None:
+                    cfg = cfg_override
                 else:
-                    cfg = self.cfg
-            if cancel_token is not None:
-                try:
-                    res = core.recognize_doc(cfg, doc, mode, cancel_token=cancel_token)
-                except TypeError:
+                    provider = getattr(self, 'config_provider', None)
+                    if provider:
+                        try:
+                            cfg = provider(purpose)
+                        except TypeError:
+                            cfg = provider()
+                    else:
+                        cfg = self.cfg
+                if cancel_token is not None:
+                    try:
+                        res = core.recognize_doc(cfg, doc, mode, cancel_token=cancel_token)
+                    except TypeError:
+                        res = core.recognize_doc(cfg, doc, mode)
+                else:
                     res = core.recognize_doc(cfg, doc, mode)
-            else:
-                res = core.recognize_doc(cfg, doc, mode)
-        except Exception as exc:
-            res = {"ok": False, "error": "识别异常：" + str(exc), "latex": "",
-                   "model": "", "image": None, "empty": False}
+            except Exception as exc:
+                res = {"ok": False, "error": "识别异常：" + str(exc), "latex": "",
+                       "model": "", "image": None, "empty": False}
         cost = time.monotonic() - t0
         out = {
             "latex": res.get("latex", ""),
@@ -1586,17 +1707,41 @@ def _quiet_connection_errors(func):
 class Handler(BaseHTTPRequestHandler):
     server_version = "airtex/" + core.APP_NAME
     protocol_version = "HTTP/1.1"
+    _SOCKET_TIMEOUT = 20.0
 
     # 浏览器断开是常态（切后台、关标签），一律静默处理
     handle_one_request = _quiet_connection_errors(
         BaseHTTPRequestHandler.handle_one_request)
 
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(self._SOCKET_TIMEOUT)
+        except OSError:
+            pass
+
     def handle(self):
+        slots = getattr(self.server, "http_slots", None)
+        acquired = False
+        if slots is not None:
+            acquired = slots.acquire(blocking=False)
+            if not acquired:
+                try:
+                    self.close_connection = True
+                    self.connection.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                except OSError:
+                    pass
+                return
         try:
             BaseHTTPRequestHandler.handle(self)
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
-                OSError):
+                TimeoutError, OSError):
             self.close_connection = True
+        finally:
+            if acquired:
+                slots.release()
 
     def finish(self):
         try:
@@ -1628,7 +1773,7 @@ class Handler(BaseHTTPRequestHandler):
         if not any(k.lower() == "cache-control" for k in headers):
             self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
@@ -1660,16 +1805,78 @@ class Handler(BaseHTTPRequestHandler):
     def app(self):
         return self.server.app
 
+    def _session_cookie_header(self):
+        token = str(self.app.cfg.get("token", "") or "").strip()
+        if not token:
+            return None
+        cookie = f"airtex_session={urllib.parse.quote(token, safe='')}; Path=/; HttpOnly; SameSite=Strict"
+        proto = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+        if proto == "https":
+            cookie += "; Secure"
+        return cookie
+
     def _authed(self, query):
+        if not getattr(self.app, "lan_allowed", True) and self._client_ip() not in ("127.0.0.1", "::1"):
+            return False
         token = str(self.app.cfg.get("token", "") or "").strip()
         if not token:
             return True
+        if self._is_rate_limited():
+            return False
         given = ""
         if query:
             given = (query.get("t") or [""])[0]
         if not given:
             given = self.headers.get("X-Airtex-Token", "")
-        return given == token
+        if not given:
+            raw_cookie = self.headers.get("Cookie", "")
+            if raw_cookie:
+                try:
+                    jar = SimpleCookie()
+                    jar.load(raw_cookie)
+                    morsel = jar.get("airtex_session")
+                    if morsel is not None:
+                        given = urllib.parse.unquote(morsel.value)
+                except Exception:
+                    pass
+        ok = bool(given) and secrets.compare_digest(str(given), token)
+        if not ok:
+            self._record_auth_failure()
+        return ok
+
+    def _is_rate_limited(self):
+        ip = self._client_ip()
+        if not ip or ip in ("127.0.0.1", "::1"):
+            return False
+        limiter = getattr(self.server, "auth_failures", None)
+        lock = getattr(self.server, "auth_lock", None)
+        if limiter is None or lock is None:
+            return False
+        now = time.monotonic()
+        with lock:
+            dq = limiter.get(ip)
+            if not dq:
+                return False
+            while dq and now - dq[0] > 60.0:
+                dq.popleft()
+            return len(dq) >= 30
+
+    def _record_auth_failure(self):
+        ip = self._client_ip()
+        if not ip or ip in ("127.0.0.1", "::1"):
+            return
+        limiter = getattr(self.server, "auth_failures", None)
+        lock = getattr(self.server, "auth_lock", None)
+        if limiter is None or lock is None:
+            return
+        now = time.monotonic()
+        with lock:
+            if len(limiter) > 256:
+                limiter.clear()
+            dq = limiter.setdefault(ip, deque())
+            while dq and now - dq[0] > 60.0:
+                dq.popleft()
+            dq.append(now)
 
     def _client_ip(self):
         return self.client_address[0] if self.client_address else ""
@@ -1774,9 +1981,17 @@ class Handler(BaseHTTPRequestHandler):
                 rev = self.app.rev
                 session = self.app.session
                 mode = self.app.mode
-            return self._json(200, {"ok": True, "protocol": PROTOCOL_VERSION,
-                                    "session": session, "rev": rev, "doc": doc,
-                                    "mode": mode, "state": self.app.snapshot(inline_bg=inline_bg)})
+            extra = {}
+            sc = self._session_cookie_header()
+            if sc:
+                extra["Set-Cookie"] = sc
+            return self._send(200, json.dumps({
+                "ok": True, "protocol": PROTOCOL_VERSION,
+                "session": session, "rev": rev, "doc": doc,
+                "mode": mode,
+                "capabilities": {"incrementalUpdate": True, "partialMerge": True},
+                "state": self.app.snapshot(inline_bg=inline_bg),
+            }, ensure_ascii=False), "application/json; charset=utf-8", extra=extra)
         if path == "/api/live":
             accepted = self.app.handle_live(
                 body, client_id=cid, device=who, ip=self._client_ip(),
@@ -1784,21 +1999,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "accepted": accepted})
         if path == "/api/update":
             doc = body.get("doc") or {}
+            append_strokes = body.get("appendStrokes")
+            base_rev = body.get("baseRev")
             try:
-                rev, accepted = self.app.set_doc(doc, rev=body.get("rev"),
-                                                 client_id=cid, cleared_seq=body.get('clearedSeq'),
-                                                 update_id=body.get('updateId'), page_id=body.get('pageId'))
+                rev, status_flag = self.app.set_doc(
+                    doc, rev=body.get("rev"),
+                    client_id=cid, cleared_seq=body.get('clearedSeq'),
+                    update_id=body.get('updateId'), page_id=body.get('pageId'),
+                    append_strokes=append_strokes, base_rev=base_rev,
+                )
             except ValueError as exc:
                 return self._json(400, {'ok': False, 'error': str(exc)})
+            need_full = (status_flag == "need_full")
+            merged = (status_flag == "merged")
+            accepted = bool(status_flag) and not need_full
             with self.app.lock:
                 cur = self.app.rev
                 mode = self.app.mode
-                cur_doc = deepcopy(self.app.doc) if (not accepted and mode != core.MODE_PC) else None
+                cur_doc = _clone_doc_shallow(self.app.doc) if ((not accepted and not need_full and mode != core.MODE_PC) or merged) else None
                 cur_cleared = self.app.cleared_seq
                 cur_page_id = self.app.page_id
             resp = {"ok": True, "rev": cur, "mode": mode,
                     "accepted": accepted, 'clearedSeq': cur_cleared,
                     'pageId': cur_page_id}
+            if need_full:
+                resp["needFull"] = True
+            if merged:
+                resp["merged"] = True
             if cur_doc is not None:
                 resp["doc"] = cur_doc
             return self._json(200, resp)
@@ -1857,16 +2084,40 @@ class Handler(BaseHTTPRequestHandler):
         pages_enabled = bool(self.app.cfg.get('pages_enabled') or is_paragraph)
         inject = ("<script>window.AIRTEX_TOKEN=%s;window.AIRTEX_PROTOCOL=%d;window.AIRTEX_PARAGRAPH=%s;"
                   "window.AIRTEX_PAGES=%s;window.AIRTEX_NAME=%s;</script>"
-                  % (json.dumps(token), PROTOCOL_VERSION, json.dumps(is_paragraph),
-                     json.dumps(pages_enabled), json.dumps(core.APP_NAME)))
+                  % (json.dumps(token).replace("<", "\\u003c"), PROTOCOL_VERSION, json.dumps(is_paragraph),
+                     json.dumps(pages_enabled), json.dumps(core.APP_NAME).replace("<", "\\u003c")))
         html = html.replace(b"<!--AIRTEX_BOOT-->", inject.encode("utf-8"))
-        self._send(200, html, "text/html; charset=utf-8")
+        extra = {}
+        sc = self._session_cookie_header()
+        if sc:
+            extra["Set-Cookie"] = sc
+        self._send(200, html, "text/html; charset=utf-8", extra=extra)
 
     # ---------- WebSocket ----------
 
     def handle_ws(self, query):
+        origin = (self.headers.get("Origin") or "").strip()
+        is_pc_monitor = (query.get("role") or [""])[0] == "pc"
+        if origin:
+            o_parsed = urllib.parse.urlsplit(origin)
+            req_host = (self.headers.get("Host") or "").strip().lower()
+            o_host = (o_parsed.netloc or "").lower()
+            o_hostname = (o_parsed.hostname or "").lower()
+            allowed_origin = (o_host == req_host) or (is_pc_monitor and o_hostname in ("127.0.0.1", "localhost"))
+            if not allowed_origin:
+                self.close_connection = True
+                return self._json(403, {"error": "不允许的 WebSocket 来源"})
+        ws_slots = getattr(self.server, "ws_slots", None)
+        ws_acquired = False
+        if ws_slots is not None:
+            ws_acquired = ws_slots.acquire(blocking=False)
+            if not ws_acquired:
+                self.close_connection = True
+                return self._json(503, {"error": "WebSocket 连接数已达上限"})
         key = self.headers.get("Sec-WebSocket-Key", "")
         if not key or "websocket" not in self.headers.get("Upgrade", "").lower():
+            if ws_acquired:
+                ws_slots.release()
             return self._json(400, {"error": "不是有效的 WebSocket 请求"})
         accept = base64.b64encode(
             hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode()
@@ -1879,7 +2130,6 @@ class Handler(BaseHTTPRequestHandler):
         sock = self.connection
         sock.settimeout(None)
         app = self.app
-        is_pc_monitor = (query.get("role") or [""])[0] == "pc"
         if not is_pc_monitor:
             app.touch(device=core.guess_device_name(self._ua()),
                       ip=self._client_ip())
@@ -1949,6 +2199,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             log(f"WebSocket 异常（#{wid}）：{exc!r}")
         finally:
+            if ws_acquired:
+                ws_slots.release()
             app.unregister_ws(wid)
             log(f"WebSocket 断开（#{wid}）")
             try:
@@ -2015,7 +2267,7 @@ class Handler(BaseHTTPRequestHandler):
 # 启动 / 停止
 # --------------------------------------------------------------------------
 
-def _quiet_server_error(request, client_address):
+def _quiet_server_error(server, request, client_address):
     """socketserver 的默认错误处理会打印堆栈；断连类错误直接忽略。"""
     import sys
     exc = sys.exc_info()[1]
@@ -2025,7 +2277,7 @@ def _quiet_server_error(request, client_address):
     if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (
             10053, 10054, 10058):
         return
-    ThreadingHTTPServer.handle_error(request, client_address)
+    ThreadingHTTPServer.handle_error(server, request, client_address)
 
 
 class _AirtexHTTPServer(ThreadingHTTPServer):
@@ -2037,11 +2289,20 @@ class AirtexServer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.app = AppCore(cfg)
+        self.app.lan_allowed = True
         host = str(cfg.get("host", "0.0.0.0"))
+        token = str(cfg.get("token", "") or "").strip()
+        if not token and host not in ("127.0.0.1", "localhost", "::1") and not cfg.get("allow_unauth_lan"):
+            log("警告：token 为空时拒绝监听非回环地址，已自动回退到 127.0.0.1")
+            host = "127.0.0.1"
         port = int(cfg.get("port", 8765))
         self.httpd = _AirtexHTTPServer((host, port), Handler)
+        self.httpd.http_slots = threading.BoundedSemaphore(48)
+        self.httpd.ws_slots = threading.BoundedSemaphore(12)
+        self.httpd.auth_failures = {}
+        self.httpd.auth_lock = threading.Lock()
         # 关标签页/切后台导致的断连不打印堆栈（默认会刷一屏）
-        self.httpd.handle_error = _quiet_server_error
+        self.httpd.handle_error = lambda req, addr: _quiet_server_error(self.httpd, req, addr)
         self.httpd.app = self.app
         self.port = self.httpd.server_address[1]
         self.thread = None

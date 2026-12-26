@@ -10,14 +10,16 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import threading
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from tools.common_manager import atomic_write_text
+from tools.common_manager import atomic_write_text, file_lock
 
 _LOCK = threading.RLock()
 
@@ -443,8 +445,9 @@ def format_snippet_to_js(item: dict) -> str:
     is_regex = item.get("is_regex", False) or "r" in item.get("options", "")
     regex_flags = _normalize_regex_flags(item.get("regex_flags", ""))
     has_template_var = "${" in trig
+    has_unsafe_line_term = any(ch in trig for ch in ("\n", "\r", "\u2028", "\u2029", "\x00"))
     used_regex_literal = False
-    if is_regex and trig and not has_template_var and not trig.startswith("/"):
+    if is_regex and trig and not has_template_var and not has_unsafe_line_term and not trig.startswith("/"):
         parts.append(f"trigger: /{_escape_regex_slashes(trig)}/{regex_flags}")
         used_regex_literal = True
     else:
@@ -496,6 +499,16 @@ def compute_revision(doc: dict) -> str:
     raw = json.dumps(doc.get("snippets", []), sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
+def _backup_corrupt_file(path: Path):
+    try:
+        if path.exists():
+            stamp = int(time.time())
+            corrupt_path = path.with_name(f"{path.stem}.corrupt-{stamp}{path.suffix}")
+            shutil.copy2(path, corrupt_path)
+    except Exception:
+        pass
+
+
 def load_data() -> dict:
     """Load snippets data, preferring .snippet-manager/snippets.json.
     If snippets.json does not exist, initialize from static/config.js."""
@@ -508,7 +521,7 @@ def load_data() -> dict:
                     data["revision"] = compute_revision(data)
                     return data
             except Exception:
-                pass
+                _backup_corrupt_file(json_path)
 
         # Fallback to config.js
         snippets = read_from_config_js()
@@ -533,6 +546,14 @@ def save_data(snippets: list[dict], current_revision: str | None = None) -> dict
         if current_revision and current.get("revision") != current_revision:
             raise StorageError("快捷键配置已被其他操作修改，请重新加载后再保存。")
 
+        # Only pre-existing built-in function replacements are allowed to stay is_function=True,
+        # preventing arbitrary JavaScript injection into static/config.js via API or import.
+        existing_func_map = {
+            (s.get("id"), s.get("replacement"))
+            for s in current.get("snippets", [])
+            if isinstance(s, dict) and s.get("is_function")
+        }
+
         # Validate snippets
         validated = []
         for i, snip in enumerate(snippets):
@@ -541,17 +562,22 @@ def save_data(snippets: list[dict], current_revision: str | None = None) -> dict
             trigger = str(snip.get("trigger", ""))
             if not trigger.strip() and not snip.get("is_regex"):
                 continue
+            snip_id = snip.get("id") or f"snip_{uuid.uuid4().hex[:8]}"
+            replacement = str(snip.get("replacement", ""))
+            want_func = bool(snip.get("is_function"))
+            if want_func and (snip_id, replacement) not in existing_func_map:
+                raise StorageError("出于安全原因，禁止通过界面或导入新增原生 JS 函数类型快捷键。")
             entry = {
-                "id": snip.get("id") or f"snip_{uuid.uuid4().hex[:8]}",
+                "id": snip_id,
                 "trigger": trigger,
                 "is_regex": bool(snip.get("is_regex")),
-                "replacement": str(snip.get("replacement", "")),
-                "is_function": bool(snip.get("is_function")),
+                "replacement": replacement,
+                "is_function": want_func,
                 "options": str(snip.get("options", "")),
                 "description": str(snip.get("description", "")),
                 "priority": int(snip.get("priority", 0)),
                 "enabled": bool(snip.get("enabled", True)),
-                "category": str(snip.get("category") or categorize_snippet(trigger, snip.get("replacement", ""), snip.get("options", "")))
+                "category": str(snip.get("category") or categorize_snippet(trigger, replacement, snip.get("options", "")))
             }
             flags = _normalize_regex_flags(snip.get("regex_flags", ""))
             if flags:
@@ -580,24 +606,25 @@ def save_data(snippets: list[dict], current_revision: str | None = None) -> dict
         # 3. Synchronize with static/config.js (preserve existing line endings verbatim)
         cfg_path = config_js_path()
         if cfg_path.exists():
-            cfg_text = cfg_path.read_bytes().decode("utf-8-sig")
-            eol = "\r\n" if "\r\n" in cfg_text else "\n"
-            s, e = find_array_bounds(cfg_text)
+            with file_lock(cfg_path.parent / ".config.js.lock"):
+                cfg_text = cfg_path.read_bytes().decode("utf-8-sig")
+                eol = "\r\n" if "\r\n" in cfg_text else "\n"
+                s, e = find_array_bounds(cfg_text)
 
-            new_js_block = generate_snippets_js(validated)
-            if eol != "\n":
-                new_js_block = new_js_block.replace("\r\n", "\n").replace("\n", eol)
-            prefix = "const LATEX_SNIPPETS = ["
-            prefix_idx = cfg_text.find(prefix)
-            
-            # Replace from prefix_idx to e + 1 (the closing bracket)
-            # Find the following semicolon if present
-            end_pos = e + 1
-            if end_pos < len(cfg_text) and cfg_text[end_pos] == ';':
-                end_pos += 1
+                new_js_block = generate_snippets_js(validated)
+                if eol != "\n":
+                    new_js_block = new_js_block.replace("\r\n", "\n").replace("\n", eol)
+                prefix = "const LATEX_SNIPPETS = ["
+                prefix_idx = cfg_text.find(prefix)
 
-            new_cfg_text = cfg_text[:prefix_idx] + new_js_block + cfg_text[end_pos:]
-            _atomic_write(cfg_path, new_cfg_text, newline="")
+                # Replace from prefix_idx to e + 1 (the closing bracket)
+                # Find the following semicolon if present
+                end_pos = e + 1
+                if end_pos < len(cfg_text) and cfg_text[end_pos] == ';':
+                    end_pos += 1
+
+                new_cfg_text = cfg_text[:prefix_idx] + new_js_block + cfg_text[end_pos:]
+                _atomic_write(cfg_path, new_cfg_text, newline="")
 
         return new_doc
 
@@ -637,12 +664,14 @@ def import_snippets(data: list | dict, mode: str = "merge", current_revision: st
             opts = str(item.get("options", ""))
             if not trig.strip():
                 continue
+            if item.get("is_function"):
+                raise StorageError("出于安全原因，禁止导入包含可执行 JavaScript 函数（is_function）的快捷键条目。")
             item_entry = {
                 "id": item.get("id") or f"snip_{uuid.uuid4().hex[:8]}",
                 "trigger": trig,
                 "is_regex": bool(item.get("is_regex") or "r" in opts),
                 "replacement": rep,
-                "is_function": bool(item.get("is_function")),
+                "is_function": False,
                 "options": opts,
                 "description": str(item.get("description", "")),
                 "priority": int(item.get("priority", 0)),

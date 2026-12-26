@@ -51,8 +51,8 @@ function fixture(studio) {
             results.push(JSON.parse(body));
             return res.end('{}');
         }
-        res.writeHead(200, {'Content-Type': 'text/html'});
-        res.end('<button id="deepseek-chat-btn">chat</button>');
+        res.writeHead(200, {'Content-Type': 'text/html', 'X-Reader-Root': 'a'.repeat(64)});
+        res.end(req.method === 'HEAD' ? '' : '<button id="deepseek-chat-btn">chat</button>');
     });
     // If an early navigation beats Playwright attaching, never go online.
     local.on('connect', (_, socket) => socket.destroy());

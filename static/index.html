@@ -26,8 +26,8 @@
     <script src="./lib/katex/contrib/auto-render.min.js"></script>
     <script src="./lib/katex/contrib/mhchem.min.js"></script>
 
-    <!-- PDF-Lib -->
-    <script src="./lib/pdf-lib.min.js"></script>
+    <!-- PDF-Lib (defer 异步下载，不阻塞首屏渲染) -->
+    <script src="./lib/pdf-lib.min.js" defer></script>
     <script src="./lib/localforage.min.js"></script>
 
     <script src="./config.js"></script>
@@ -89,7 +89,7 @@
                     <i class="ph ph-eye text-[20px]"></i>
                 </button>
 
-                <button id="hand-tool-btn" class="p-1.5 hover:bg-white hover:shadow-sm rounded-lg text-gray-600 transition" title="抓手模式 (按住右键拖拽屏幕)">
+                <button id="hand-tool-btn" class="p-1.5 hover:bg-white hover:shadow-sm rounded-lg text-gray-600 transition" title="抓手模式 (按住左键/中键或空格键拖拽屏幕)">
                     <i class="ph ph-hand-palm text-[20px]"></i>
                 </button>
 
@@ -309,7 +309,7 @@
             </svg>
         </button>
 
-        <div id="outline-panel" class="absolute left-1/2 top-full transform -translate-x-1/2 mt-6 w-[480px] max-h-[80vh] bg-white/95 backdrop-blur-md border border-gray-200 shadow-2xl rounded-xl z-50 flex flex-col overflow-hidden transition-all duration-300 ease-out origin-top opacity-0 invisible scale-y-95 -translate-y-3 pointer-events-none">
+        <div id="outline-panel" class="absolute left-1/2 top-full transform -translate-x-1/2 mt-6 w-[480px] max-h-[80vh] bg-white border border-gray-200 shadow-2xl rounded-xl z-50 flex flex-col overflow-hidden transition-all duration-300 ease-out origin-top opacity-0 invisible scale-y-95 -translate-y-3 pointer-events-none">
             <div class="px-4 py-2 border-b border-gray-100 bg-gray-50/80 flex justify-between items-center shrink-0">
                 <span class="text-xs font-bold text-gray-500 uppercase flex items-center gap-1.5"><button id="outline-locate-current-page" type="button" class="flex items-center justify-center rounded p-0.5 text-blue-500 hover:text-blue-600 hover:bg-blue-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500 transition-colors" title="定位当前页目录" aria-label="定位当前页目录"><i class="ph ph-list-dashes text-sm" aria-hidden="true"></i></button> 目录</span>
                 <button id="close-outline-btn" class="text-gray-400 hover:text-red-500 hover:bg-red-50 rounded p-0.5 transition"><i class="ph ph-x"></i></button>
@@ -318,7 +318,7 @@
             <div id="outline-content" class="flex-1 overflow-y-auto p-3 text-[16px] text-gray-700 pb-4 custom-scrollbar"></div>
         </div>
 
-        <div id="time-panel" class="time-panel-card absolute left-1/2 top-full transform -translate-x-1/2 mt-6 w-[272px] bg-white/95 backdrop-blur-md rounded-xl z-50 flex flex-col overflow-hidden transition-all duration-300 ease-out origin-top opacity-0 invisible scale-y-95 -translate-y-3 pointer-events-none">
+        <div id="time-panel" class="time-panel-card absolute left-1/2 top-full transform -translate-x-1/2 mt-6 w-[272px] bg-white rounded-xl z-50 flex flex-col overflow-hidden transition-all duration-300 ease-out origin-top opacity-0 invisible scale-y-95 -translate-y-3 pointer-events-none">
             <div class="time-panel-header px-3.5 py-2 flex justify-between items-center shrink-0">
                 <span class="time-panel-title text-[11px] font-semibold tracking-wide flex items-center gap-1.5 select-none"><i class="ph ph-clock time-panel-title-icon text-[13px]" aria-hidden="true"></i> 时间</span>
                 <button id="close-time-btn" type="button" class="time-panel-close-btn w-5 h-5 rounded-md flex items-center justify-center transition-colors cursor-pointer"><i class="ph ph-x text-xs"></i></button>
@@ -373,7 +373,7 @@
                     <span id="tab-snippets" class="cursor-pointer text-gray-400 hover:text-orange-500 transition-colors">素材库</span>
                 </h3>                
                 <div class="flex items-center gap-1.5">
-                    <button id="recover-draft-btn" class="hidden p-1 text-amber-600 rounded" title="恢复冲突草稿" aria-label="恢复冲突草稿">
+                    <button id="recover-draft-btn" class="hidden p-1 text-orange-600 rounded" title="恢复冲突草稿" aria-label="恢复冲突草稿">
                         <i class="ph ph-clock-counter-clockwise text-lg"></i>
                     </button>
                     <button id="import-anno-btn" class="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition" title="导入批注文件 (.json)">
@@ -565,12 +565,12 @@
         </main>
     </div>
 
-    <button id="back-jump-btn" class="fixed bottom-8 right-8 w-12 h-12 bg-white rounded-full flex items-center justify-center text-blue-600 transition-all duration-300 z-50 transform translate-y-24 opacity-0 pointer-events-none border border-gray-200" title="返回跳转前位置">
+    <button id="back-jump-btn" class="fixed bottom-8 right-8 w-12 h-12 bg-white rounded-full flex items-center justify-center text-blue-600 transition-all duration-300 transform translate-y-24 opacity-0 pointer-events-none border border-gray-200" title="返回跳转前位置">
         <i class="ph ph-arrow-u-up-left text-[24px]"></i>
     </button>
 
     <!-- 笔记弹窗 -->
-    <div id="note-modal" class="hidden fixed z-50 bg-white rounded-lg shadow-xl border border-gray-200 note-popup flex flex-col ring-1 ring-black/5" style="resize: both; overflow: hidden; min-width: 260px; min-height: 200px;">
+    <div id="note-modal" class="hidden fixed bg-white rounded-lg shadow-xl border border-gray-200 note-popup flex flex-col ring-1 ring-black/5" style="resize: both; overflow: hidden; min-width: 260px; min-height: 200px;">
         <div class="note-modal-resize-nw" title="拖动调整大小"></div>
         <div class="relative flex justify-between items-center px-3 py-1.5 border-b bg-gray-50 rounded-t-lg cursor-move select-none shrink-0" id="note-header">
             <span class="text-xs font-bold text-gray-500 uppercase flex items-center gap-1 min-w-0 truncate">
@@ -702,7 +702,10 @@
     <script src="./js/formula-input.js"></script>   <!-- 编辑框内的手写、手机和图片公式输入 -->
     <script src="./js/handwriting-whiteboard.js"></script>
     <script src="./js/cloud-sync.js"></script>      <!-- ⑦ 云端批注库：保存时把批注 JSON 覆盖同步到 GitHub / Gitee 私有仓库（只传批注，不传 PDF） -->
+    <script src="./js/mindmap-model.js"></script>
     <script src="./js/mindmap-router.js"></script>
+    <script src="./js/mindmap-svg.js"></script>
+    <script src="./js/mindmap-dock.js"></script>
     <script src="./js/mindmap.js"></script>         <!-- ⑦ 逻辑思维导图：左侧纵向结构树与页面定位 -->
     <script src="./js/extras.js"></script>          <!-- ⑦ 附加：导出/无界草稿本/抓手工具/素材库/跳转 -->
     <script src="./js/sidecar-handwriting.js"></script> <!-- ⑦ 无界草稿本手机手写映射与转 LaTeX 段落 -->

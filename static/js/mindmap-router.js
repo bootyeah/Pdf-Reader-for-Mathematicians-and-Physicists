@@ -299,9 +299,8 @@
                 const revK = lastIdx - k;
                 for (let i = 0; i < nMerges; i++) {
                     const mrPts = localMergeRoutes[i].pts;
-                    const checkIndices = revK === k ? [k] : [k, revK];
-                    for (let c = 0; c < checkIndices.length; c++) {
-                        const mrPt = mrPts[checkIndices[c]];
+                    for (let pass = 0; pass < (revK === k ? 1 : 2); pass++) {
+                        const mrPt = mrPts[pass === 0 ? k : revK];
                         if (!mrPt) continue;
                         const dx = px - mrPt.x;
                         if (dx <= -12 || dx >= 12) continue;

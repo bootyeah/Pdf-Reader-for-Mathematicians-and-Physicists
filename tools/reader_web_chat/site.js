@@ -192,7 +192,7 @@ async function readerPrepareChat(site, job) {
         }
     }
 
-    const compact = s => s.replace(/[\s\u200b]/g, '');
+    const compact = s => s.replace(/[\s\u00ad\u200b\u200c\u200d\ufeff]/g, '');
     const valueOf = el => compact(el.value || el.innerText || '');
     function fill(el, text) {
         el.focus();
@@ -208,6 +208,11 @@ async function readerPrepareChat(site, job) {
             document.execCommand('insertText', false, text);
             if (valueOf(el) !== compact(text)) {
                 try {
+                    const sel = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
                     const dt = new DataTransfer();
                     dt.setData('text/plain', text);
                     el.dispatchEvent(new ClipboardEvent('paste', {bubbles: true, cancelable: true, clipboardData: dt}));

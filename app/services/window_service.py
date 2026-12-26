@@ -6,11 +6,13 @@ import threading
 _LOCK = threading.Lock()
 _PINNED_HWNDS = set()
 _PIN_OWNERS = {}
+_PIN_PIDS = {}
 
 
 def _forget_pin(hwnd):
     _PINNED_HWNDS.discard(hwnd)
     _PIN_OWNERS.pop(hwnd, None)
+    _PIN_PIDS.pop(hwnd, None)
 
 
 GWL_STYLE = -16
@@ -308,10 +310,15 @@ def list_windows(owner=None):
     tray_candidates = []
     pid_app_cache = {}
     use_pid_cache = (_process_app_name is _DEFAULT_PROCESS_APP_NAME)
+    try:
+        from . import web_chat_window as _wcw
+        web_chat_hwnds = _wcw.hidden_warm_hwnds()
+    except Exception:
+        web_chat_hwnds = set()
 
     def _visit(raw_hwnd, _):
         hwnd = int(raw_hwnd or 0)
-        if not hwnd or hwnd == console_hwnd:
+        if not hwnd or hwnd == console_hwnd or hwnd in web_chat_hwnds:
             return True
 
         cls_buf = ctypes.create_unicode_buffer(128)
@@ -412,13 +419,34 @@ def list_windows(owner=None):
     return pinned_list + normal_list
 
 
+def _hwnd_pid(ctypes, wintypes, user32, hwnd):
+    pid = wintypes.DWORD(0)
+    try:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    except Exception:
+        return 0
+    return int(pid.value)
+
+
+def _is_managed_user_hwnd(hwnd, owner=None):
+    with _LOCK:
+        if hwnd in _PINNED_HWNDS:
+            return True
+    try:
+        return any(w.get('hwnd') == hwnd for w in list_windows(owner))
+    except Exception:
+        return False
+
+
 def _activate_window(ctypes, wintypes, user32, kernel32, hwnd):
     message = wintypes.MSG()
     user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
     own_thread = kernel32.GetCurrentThreadId()
     foreground = user32.GetForegroundWindow()
-    fg_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
-    target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+    fg_hung = bool(foreground and user32.IsHungAppWindow(foreground))
+    target_hung = bool(user32.IsHungAppWindow(hwnd))
+    fg_thread = user32.GetWindowThreadProcessId(foreground, None) if (foreground and not fg_hung) else 0
+    target_thread = user32.GetWindowThreadProcessId(hwnd, None) if not target_hung else 0
 
     attached_fg = bool(
         fg_thread and fg_thread != own_thread
@@ -455,6 +483,9 @@ def pin_window(hwnd, owner=None):
             _forget_pin(hwnd)
         return {'ok': False, 'error': '目标窗口已关闭'}
 
+    if not _is_managed_user_hwnd(hwnd, owner):
+        return {'ok': False, 'error': '不允许操作该系统或隐藏窗口'}
+
     if not user32.IsWindowVisible(hwnd):
         user32.ShowWindow(hwnd, SW_SHOW)
     if user32.IsIconic(hwnd):
@@ -468,10 +499,13 @@ def pin_window(hwnd, owner=None):
 
     ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     is_topmost = bool(ex_style & WS_EX_TOPMOST)
+    pid = _hwnd_pid(ctypes, wintypes, user32, hwnd)
     with _LOCK:
         if is_topmost:
             _PINNED_HWNDS.add(hwnd)
             _PIN_OWNERS[hwnd] = owner
+            if pid:
+                _PIN_PIDS[hwnd] = pid
 
     return {
         'ok': True,
@@ -491,12 +525,19 @@ def unpin_window(hwnd, sink=True):
     apis = _win32_apis()
     if apis is None:
         return {'ok': False, 'error': '当前系统不支持桌面窗口控制'}
-    _, _, user32, _, _, _ = apis
+    ctypes, wintypes, user32, _, _, _ = apis
 
     with _LOCK:
+        saved_pid = _PIN_PIDS.get(hwnd)
+        was_pinned = hwnd in _PINNED_HWNDS
         _forget_pin(hwnd)
 
     if not user32.IsWindow(hwnd):
+        return {'ok': True, 'action': 'unpin', 'hwnd': hwnd, 'pinned': False}
+
+    if not was_pinned and not _is_managed_user_hwnd(hwnd):
+        return {'ok': False, 'error': '不允许操作该系统或隐藏窗口'}
+    if saved_pid and _hwnd_pid(ctypes, wintypes, user32, hwnd) not in (0, saved_pid):
         return {'ok': True, 'action': 'unpin', 'hwnd': hwnd, 'pinned': False}
 
     user32.SetWindowPos(
@@ -534,6 +575,9 @@ def toggle_window(hwnd, owner=None):
             _forget_pin(hwnd)
         return {'ok': False, 'error': '目标窗口已关闭'}
 
+    if not _is_managed_user_hwnd(hwnd, owner):
+        return {'ok': False, 'error': '不允许操作该系统或隐藏窗口'}
+
     ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     is_active_pinned = bool(
         (ex_style & WS_EX_TOPMOST)
@@ -548,22 +592,25 @@ def toggle_window(hwnd, owner=None):
 def unpin_all(owner=None):
     """Only process shutdown and legacy callers release pins across windows."""
     with _LOCK:
-        targets = [h for h in _PINNED_HWNDS if owner is None or _PIN_OWNERS.get(h) == owner]
-        for hwnd in targets:
+        targets = [(h, _PIN_PIDS.get(h)) for h in _PINNED_HWNDS if owner is None or _PIN_OWNERS.get(h) == owner]
+        for hwnd, _ in targets:
             _forget_pin(hwnd)
 
     apis = _win32_apis()
     count = 0
     if apis is not None:
-        _, _, user32, _, _, _ = apis
-        for hwnd in targets:
+        ctypes, wintypes, user32, _, _, _ = apis
+        for hwnd, saved_pid in targets:
             try:
-                if user32.IsWindow(int(hwnd)):
-                    user32.SetWindowPos(
-                        int(hwnd), HWND_NOTOPMOST, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    )
-                    count += 1
+                if not user32.IsWindow(int(hwnd)):
+                    continue
+                if saved_pid and _hwnd_pid(ctypes, wintypes, user32, int(hwnd)) not in (0, saved_pid):
+                    continue
+                user32.SetWindowPos(
+                    int(hwnd), HWND_NOTOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+                count += 1
             except Exception:
                 pass
     return {'ok': True, 'action': 'unpin_all', 'unpinned': count}

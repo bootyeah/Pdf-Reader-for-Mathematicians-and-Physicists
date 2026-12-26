@@ -690,7 +690,12 @@
                                     emptyErr.retryable = true;
                                     throw emptyErr;
                                 }
-                                return trimmed;
+                                if (!/^[A-Za-z0-9+/=\s]+$/.test(trimmed)) {
+                                    const badErr = new Error('后端返回了非法的 SVG 编码数据');
+                                    badErr.retryable = false;
+                                    throw badErr;
+                                }
+                                return trimmed.replace(/\s+/g, '');
                             });
                         }
                         const retryHeader = response.headers ? response.headers.get('X-Tikz-Retryable') : null;
@@ -967,7 +972,11 @@
                         const prevH = anno.imgH;
                         anno.imgH = img.naturalHeight;
                         if (prevH !== img.naturalHeight) {
-                            saveAnnotationsToStorage();
+                            if (window._tikzHeightSaveTimer) clearTimeout(window._tikzHeightSaveTimer);
+                            window._tikzHeightSaveTimer = setTimeout(() => {
+                                window._tikzHeightSaveTimer = null;
+                                saveAnnotationsToStorage();
+                            }, 300);
                         }
                     }
                     if (pageNum) {
@@ -1469,7 +1478,6 @@
                 }
                 for (const node of [...container.childNodes]) {
                     if (!retainedNodes.has(node)) {
-                        if (node.matches?.('.text-annotation')) globalTextResizeObserver.unobserve(node);
                         node.remove();
                     }
                 }
@@ -1481,7 +1489,6 @@
             const ids = new Set(list.map(anno => anno.id));
             const remove = entry => {
                 for (const node of entry.nodes) {
-                    if (node.matches?.('.text-annotation')) globalTextResizeObserver.unobserve(node);
                     node.remove();
                 }
             };
@@ -1515,7 +1522,13 @@
                 }
             }
             if (list.length) annotationPages.add(pageNum); else annotationPages.delete(pageNum);
-            window.SidecarHandwriting?.notifyAnnotationsChanged?.(pageNum);
+            const annoContentKey = `${state.loadToken}|${list.length}|` + list.map(a =>
+                `${a.id}:${a.type}:${a.x ?? ''}:${a.y ?? ''}:${a.width ?? ''}:${a.height ?? ''}:${a.fontSizeScale ?? ''}:${a.size ?? ''}:${a.color ?? ''}:${a.imgH ?? ''}:${a.bubbleOffset?.x ?? ''},${a.bubbleOffset?.y ?? ''}:${a.start?.x ?? ''},${a.start?.y ?? ''},${a.end?.x ?? ''},${a.end?.y ?? ''}:${a.angle ?? ''}:${a.thickness ?? ''}:${a.text ?? ''}\x1f${a.note ?? ''}`
+            ).join('\x1e');
+            if (view.lastSidecarAnnoKey !== annoContentKey) {
+                view.lastSidecarAnnoKey = annoContentKey;
+                window.SidecarHandwriting?.notifyAnnotationsChanged?.(pageNum);
+            }
         }
 
         function appendAnnotationNodes(anno, pageNum, container, w, h, currentScale, layoutScale = currentScale) {
@@ -1555,7 +1568,6 @@
                     applyTextAnnotationSize(div, anno, w, h);
 
                     textResizeDataMap.set(div, { anno, w, h, scale: currentScale, isFirstResize: true });
-                    globalTextResizeObserver.observe(div);
 
                     const isPlaceholder = !anno.text || anno.text === '点击编辑文本';
                     if (isPlaceholder) {
@@ -1677,10 +1689,10 @@
                     }
 
                     if (ax !== undefined) {
-                        if (!anno.bubbleOffset) anno.bubbleOffset = { x: 0, y: 0 };
+                        const bubbleOffset = anno.bubbleOffset || { x: 0, y: 0 };
                         
-                        const cx = (ax + anno.bubbleOffset.x) * w;
-                        const cy = (ay + anno.bubbleOffset.y) * h;
+                        const cx = (ax + bubbleOffset.x) * w;
+                        const cy = (ay + bubbleOffset.y) * h;
                         const absAx = ax * w;
                         const absAy = ay * h;
 
@@ -1713,8 +1725,8 @@
                                 isPressed: true, isDragging: false,
                                 anno: anno, pageNum: pageNum,
                                 startX: e.clientX, startY: e.clientY,
-                                baseRx: anno.bubbleOffset.x,
-                                baseRy: anno.bubbleOffset.y,
+                                baseRx: anno.bubbleOffset?.x ?? 0,
+                                baseRy: anno.bubbleOffset?.y ?? 0,
                                 ax: ax, ay: ay,
                                 el: indicator, tail: tailPath,
                                 wrapperW: w, wrapperH: h

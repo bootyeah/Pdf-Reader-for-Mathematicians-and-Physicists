@@ -18,7 +18,7 @@ _PENDING = {}
 _LOCK = threading.Lock()
 _WARM_LOCK = threading.Lock()
 _WARM_SESSION = {}  # {'warm_id', 'session_id', 'site', 'conv_hash'}
-_MAX_IMAGES_B64 = 58 * 1024 * 1024
+_MAX_IMAGES_B64 = 30 * 1024 * 1024
 
 
 def choices():
@@ -92,7 +92,10 @@ def _request(handler, key, queue, seq_box, op, **payload):
             reply = queue.get(timeout=0.35)
         except Empty:
             sock = handler.connection
-            if select.select([sock], [], [], 0)[0] and not sock.recv(1, socket.MSG_PEEK):
+            try:
+                if sock is not None and select.select([sock], [], [], 0)[0] and not sock.recv(1, socket.MSG_PEEK):
+                    raise ConnectionAbortedError
+            except (OSError, ValueError):
                 raise ConnectionAbortedError
             continue
         if reply.get('error'):

@@ -41,11 +41,13 @@ const pdfBitmapBudget = (() => {
             Math.sqrt(available / (4 * width * height)));
         const w = Math.max(1, Math.floor(width * scale));
         const h = Math.max(1, Math.floor(height * scale));
-        if (used + w * h * 4 > limit) return 0;
+        const prevBytes = allocations.get(canvas) || 0;
+        const nextBytes = w * h * 4;
+        if (used - prevBytes + nextBytes > limit) return 0;
         canvas.width = w;
         canvas.height = h;
-        allocations.set(canvas, w * h * 4);
-        used += w * h * 4;
+        allocations.set(canvas, nextBytes);
+        used = used - prevBytes + nextBytes;
         return scale;
     }
     return { allocate, release, limit, get used() { return used; }, get count() { return allocations.size; } };
@@ -197,7 +199,9 @@ function refreshDetachedArrows(knownMetrics = null) {
         const { layer } = entry;
         setPdfStyle(layer, 'top', top + 'px');
         setPdfStyle(layer, 'left', Math.max(0, (pdfWindowWidth - w) / 2) + 'px');
-        const signature = JSON.stringify([w, h, state.scale, visible]);
+        const signature = `${w.toFixed(2)}|${h.toFixed(2)}|${state.scale}|` + visible.map(({ anno, start, end }) =>
+            `${anno.id}:${anno.type}:${anno.color || ''}:${anno.note || ''}:${anno.bubbleOffset?.x ?? 0},${anno.bubbleOffset?.y ?? 0}:${start.x.toFixed(1)},${start.y.toFixed(1)},${end.x.toFixed(1)},${end.y.toFixed(1)}:${anno.thickness || ''}:${anno.localX || ''}:${anno.lineOffset || ''}:${anno.angle ?? ''}`
+        ).join(';');
         if (signature === entry.signature) continue;
         layer.style.setProperty('--annotation-page-width', w + 'px');
         layer.style.setProperty('--annotation-page-height', h + 'px');
@@ -248,7 +252,7 @@ function pdfPageAtOffset(offset) {
 }
 function updatePdfPageDimensions(pageNum, width, height) {
     const previous = state.pageDimensions[pageNum - 1];
-    if (previous.width === width && previous.height === height) return;
+    if (Math.abs(previous.width - width) < 0.05 && Math.abs(previous.height - height) < 0.05) return;
     state.pageDimensions[pageNum - 1] = { width, height };
     for (let i = pageNum; i < pdfHeightIndex.length; i += i & -i) pdfHeightIndex[i] += height - previous.height;
     layoutPdfWindow();
@@ -357,12 +361,6 @@ function ensurePdfPage(pageNum) {
     window.SidecarHandwriting?.mountPage?.(pageNum, wrapper);
     if (wrapper._annotationView?.entries.size) annotationPages.add(pageNum);
     renderAnnotations(pageNum);
-    for (const node of wrapper.querySelectorAll('.text-annotation')) {
-        // 只重新挂上观察，不再重置 isFirstResize：
-        // 这里是"缓存页重新入窗"，重置会吞掉紧接着的一次真实尺寸变化，
-        // 让批注里存的比例落后于屏幕，等下次缩放重排时文本框就会突然跳变。
-        globalTextResizeObserver.observe(node);
-    }
     observer.observe(wrapper);
     return wrapper;
 }
@@ -382,7 +380,6 @@ function evictCachedPdfPage(pageNum) {
 }
 function disposePdfWrapper(wrapper) {
     window.SidecarHandwriting?.unmountWrapper?.(wrapper);
-    for (const node of wrapper.querySelectorAll('.text-annotation')) globalTextResizeObserver.unobserve(node);
     pdfBitmapBudget.release(wrapper._pdfCanvas || wrapper.querySelector('canvas.block'));
     wrapper.replaceChildren();
     wrapper._annotationView = null;
@@ -396,7 +393,6 @@ function detachPdfPage(pageNum, allowCache = true) {
     cancelPdfDetail(pageNum);
     cancelPageRendering(pageNum);
     observer.unobserve(wrapper);
-    for (const node of wrapper.querySelectorAll('.text-annotation')) globalTextResizeObserver.unobserve(node);
     wrapper.querySelector('#search-highlight-layer')?.remove();
     for (const node of wrapper.querySelectorAll('.fallback-highlight')) {
         node.style.backgroundColor = '';

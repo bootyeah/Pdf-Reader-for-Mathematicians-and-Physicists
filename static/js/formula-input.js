@@ -146,6 +146,7 @@
         panel.querySelectorAll('[data-formula-pane]').forEach(p => p.hidden = p.dataset.formulaPane !== mode);
         if (mode === 'handwriting') requestAnimationFrame(() => draw($('pad'), doc));
         if (mode === 'phone') {
+            window.SidecarHandwriting?.pauseToBoard?.();
             phoneResult = '';
             phoneWasOnline = !!phone.state?.online;
             if (phoneWasOnline) { phoneHasConnected = true; showPairing(false); }
@@ -174,10 +175,13 @@
         $('image-hint').hidden = false; $('image-file').value = '';
     }
     window.FormulaInput = { reset };
-    new MutationObserver(() => {
+    const syncFormulaBar = () => {
         bar.hidden = !editing();
         if (!editing() && expanded) reset();
-    }).observe(modal, { attributes: true, subtree: true, attributeFilter: ['class'] });
+    };
+    const modalObserver = new MutationObserver(syncFormulaBar);
+    modalObserver.observe(modal, { attributes: true, attributeFilter: ['class'] });
+    modalObserver.observe(input, { attributes: true, attributeFilter: ['class'] });
     bar.hidden = true;
     bar.addEventListener('click', e => { const b = e.target.closest('[data-mode]'); if (b) expanded && activeMode === b.dataset.mode ? collapse() : open(b.dataset.mode); });
     $('collapse').onclick = collapse;
@@ -207,86 +211,9 @@
         const r = canvas.getBoundingClientRect(), s = Math.max(0.01, Math.min(r.width / bw, r.height / bh));
         return { r, s, x: (r.width - bw * s) / 2, y: (r.height - bh * s) / 2 };
     }
-    const padStaticCache = new WeakMap();
     let padDrawRaf = 0;
-    function drawPadStroke(ctx, st) {
-        PhoneHandwriting.drawStroke(ctx, st, { eraserMode: 'fill', eraserColor: '#ffffff', defaultColor: '#172033' });
-    }
-    function draw(canvas, board, view = null) {
-        const frame = view || { x: 0, y: 0, w: board.w, h: board.h };
-        const { r, s, x, y } = mapping(canvas, frame); if (!r.width || !r.height) return;
-        const dpr = devicePixelRatio || 1;
-        const targetW = Math.round(r.width * dpr), targetH = Math.round(r.height * dpr);
-        if (canvas.width !== targetW) canvas.width = targetW;
-        if (canvas.height !== targetH) canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        const strokes = board.strokes || [];
-        const applyBoardTransform = (tctx) => {
-            tctx.scale(dpr, dpr);
-            tctx.translate(x, y); tctx.scale(s, s); tctx.translate(-frame.x, -frame.y);
-            tctx.beginPath(); tctx.rect(0, 0, board.w, board.h); tctx.clip();
-        };
-        const paintBase = (tctx) => {
-            tctx.save();
-            tctx.scale(dpr, dpr);
-            tctx.fillStyle = view ? 'white' : '#f1f5f9'; tctx.fillRect(0, 0, r.width, r.height);
-            tctx.translate(x, y); tctx.scale(s, s); tctx.translate(-frame.x, -frame.y);
-            tctx.fillStyle = 'white'; tctx.fillRect(0, 0, board.w, board.h);
-            tctx.restore();
-        };
-        if (!view && strokes.length > 1) {
-            const completedCount = strokes.length - 1;
-            const geomKey = `${targetW}x${targetH}|${dpr}|${board.w}x${board.h}|${x.toFixed(2)},${y.toFixed(2)},${s.toFixed(5)}`;
-            const firstRef = strokes[0], lastDoneRef = strokes[completedCount - 1];
-            let cache = padStaticCache.get(canvas);
-            if (!cache) {
-                cache = { layer: document.createElement('canvas'), geomKey: '', count: 0, firstRef: null, lastRef: null };
-                padStaticCache.set(canvas, cache);
-            }
-            const layer = cache.layer;
-            if (layer.width !== targetW) layer.width = targetW;
-            if (layer.height !== targetH) layer.height = targetH;
-            const lctx = layer.getContext('2d');
-            if (cache.geomKey === geomKey && cache.count === completedCount && cache.firstRef === firstRef && cache.lastRef === lastDoneRef) {
-                // Static completed strokes unchanged
-            } else if (cache.geomKey === geomKey && cache.count === completedCount - 1 && cache.firstRef === firstRef && cache.lastRef === strokes[completedCount - 2]) {
-                lctx.save();
-                lctx.setTransform(1, 0, 0, 1, 0, 0);
-                applyBoardTransform(lctx);
-                drawPadStroke(lctx, lastDoneRef);
-                lctx.restore();
-                cache.count = completedCount;
-                cache.lastRef = lastDoneRef;
-            } else {
-                lctx.setTransform(1, 0, 0, 1, 0, 0);
-                lctx.clearRect(0, 0, targetW, targetH);
-                paintBase(lctx);
-                lctx.save();
-                applyBoardTransform(lctx);
-                for (let i = 0; i < completedCount; i++) drawPadStroke(lctx, strokes[i]);
-                lctx.restore();
-                cache.geomKey = geomKey;
-                cache.count = completedCount;
-                cache.firstRef = firstRef;
-                cache.lastRef = lastDoneRef;
-            }
-            ctx.clearRect(0, 0, targetW, targetH);
-            ctx.drawImage(layer, 0, 0);
-            ctx.save();
-            applyBoardTransform(ctx);
-            drawPadStroke(ctx, strokes[completedCount]);
-            ctx.restore();
-            return;
-        }
-        ctx.clearRect(0, 0, targetW, targetH);
-        paintBase(ctx);
-        if (strokes.length > 0) {
-            ctx.save();
-            applyBoardTransform(ctx);
-            for (const st of strokes) drawPadStroke(ctx, st);
-            ctx.restore();
-        }
+    function draw(canvas, board) {
+        PhoneHandwriting.draw(canvas, board, true);
     }
     let phoneDrawFrame = 0;
     function drawPhone() {
@@ -328,7 +255,12 @@
         }
         draw(pad, doc);
     }
-    function point(e) { const m = mapping(pad, doc); return [Math.max(0, Math.min(doc.w, (e.clientX - m.r.left - m.x) / m.s)), Math.max(0, Math.min(doc.h, (e.clientY - m.r.top - m.y) / m.s))]; }
+    function point(e) {
+        const m = mapping(pad, doc);
+        const x = Math.max(0, Math.min(doc.w, (e.clientX - m.r.left - m.x) / m.s));
+        const y = Math.max(0, Math.min(doc.h, (e.clientY - m.r.top - m.y) / m.s));
+        return [Math.round(x * 100) / 100, Math.round(y * 100) / 100];
+    }
     pad.addEventListener('pointerdown', e => {
         if (e.button !== 0 || stroke) return; e.preventDefault(); cancelRequest(); clearResult(); status();
         pad.focus({ preventScroll: true });
@@ -339,8 +271,16 @@
     pad.addEventListener('pointermove', e => {
         if (!stroke || stroke.pointer !== e.pointerId) return;
         const points = e.getCoalescedEvents?.();
-        for (const p of (points?.length ? points : [e])) stroke.p.push(point(p));
-        schedulePadDraw();
+        let added = false;
+        for (const p of (points?.length ? points : [e])) {
+            const pt = point(p);
+            const prev = stroke.p[stroke.p.length - 1];
+            if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= 1.5) {
+                stroke.p.push(pt);
+                added = true;
+            }
+        }
+        if (added) schedulePadDraw();
     });
     for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(event, e => {
         if (stroke?.pointer === e.pointerId) {
@@ -655,6 +595,6 @@
         if (expanded && activeMode === 'handwriting' && panel.contains(e.target) && e.target.tagName !== 'TEXTAREA' && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
             e.preventDefault(); e.stopImmediatePropagation(); $('undo').click(); return;
         }
-        if (e.key === 'Escape' && expanded) { e.preventDefault(); e.stopImmediatePropagation(); collapse(); input.focus(); }
+        if (e.key === 'Escape' && expanded && !window.SidecarHandwriting?.isRegionSelecting?.()) { e.preventDefault(); e.stopImmediatePropagation(); collapse(); input.focus(); }
     }, true);
 })();

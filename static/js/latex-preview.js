@@ -86,14 +86,20 @@
             followCursor = true;
             if (!positioning) schedulePosition();
         }
-        let followCursor = false, lastLayout;
+        let followCursor = false, lastLayout, lastSyncedKey = '';
         function syncCursor() {
             const phantom = body.querySelector('#latex-preview-phantom, #latex-preview-phantom-block');
             cursor.hidden = !phantom;
             if (!phantom) {
                 innerCursor.hidden = true;
+                lastSyncedKey = '';
                 return;
             }
+            const syncKey = `${lastText?.length ?? 0}:${lastCursor}:${Math.round(body.scrollTop)}:${lastPosition || ''}`;
+            if (!followCursor && syncKey === lastSyncedKey && phantom === lastSyncedPhantom) {
+                return;
+            }
+            lastSyncedPhantom = phantom;
             const isBlock = phantom.id === 'latex-preview-phantom-block';
             let rect = phantom.getBoundingClientRect();
             let innerRect = isBlock && typeof window.formulaCursorRect === 'function'
@@ -135,6 +141,7 @@
                 }
                 followCursor = false;
             }
+            lastSyncedKey = `${lastText?.length ?? 0}:${lastCursor}:${Math.round(body.scrollTop)}:${lastPosition || ''}`;
             const origin = viewport.getBoundingClientRect();
             paintVirtualCursor(cursor, rect, !isBlock, origin);
             if (innerRect) {
@@ -144,6 +151,7 @@
                 innerCursor.hidden = true;
             }
         }
+        let lastSyncedPhantom = null;
         function update() {
             clearTimeout(timer);
             const hasGraphics = LATEX_CONFIG.environments.some(env => input.value.includes(`\\begin{${env}}`));
@@ -208,6 +216,13 @@
         const onSelectionChange = () => {
             if (document.activeElement === input) schedulePosition();
         };
+        const onWindowScroll = (e) => {
+            const t = e && e.target;
+            // Ignore scroll inside our own preview panel or unrelated containers that don't contain anchor.
+            if (t === body || (t && panel.contains(t))) return;
+            if (t && t !== document && t !== window && typeof t.contains === 'function' && !t.contains(anchor)) return;
+            schedulePosition();
+        };
         const inputSyncEvents = ['keyup', 'mouseup', 'click', 'focus', 'select'];
         const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(schedulePosition) : null;
         const mutationObserver = typeof MutationObserver === 'function' ? new MutationObserver(schedulePosition) : null;
@@ -220,7 +235,7 @@
             inputSyncEvents.forEach(ev => input.removeEventListener(ev, schedulePosition));
             document.removeEventListener('selectionchange', onSelectionChange);
             window.removeEventListener('resize', schedulePosition);
-            window.removeEventListener('scroll', schedulePosition, true);
+            window.removeEventListener('scroll', onWindowScroll, true);
             resizeObserver?.disconnect();
             mutationObserver?.disconnect();
             panel.remove();
@@ -230,11 +245,21 @@
         inputSyncEvents.forEach(ev => input.addEventListener(ev, schedulePosition));
         document.addEventListener('selectionchange', onSelectionChange);
         window.addEventListener('resize', schedulePosition);
-        window.addEventListener('scroll', schedulePosition, { capture: true, passive: true });
+        window.addEventListener('scroll', onWindowScroll, { capture: true, passive: true });
         resizeObserver?.observe(anchor);
         if (input !== anchor) resizeObserver?.observe(input);
         mutationObserver?.observe(anchor, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
-        if (anchor.parentElement) mutationObserver?.observe(anchor.parentElement, { childList: true });
+        if (anchor.parentElement && anchor.parentElement !== document.body && anchor.parentElement !== document.documentElement) {
+            mutationObserver?.observe(anchor.parentElement, { childList: true });
+        }
+        const mmPanel = anchor.closest?.('#mindmap-panel');
+        if (mmPanel && mmPanel !== anchor) {
+            mutationObserver?.observe(mmPanel, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+        }
+        const mmCanvas = anchor.closest?.('#mindmap-canvas');
+        if (mmCanvas && mmCanvas !== anchor) {
+            mutationObserver?.observe(mmCanvas, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+        }
         active = close;
         paint();
         position();

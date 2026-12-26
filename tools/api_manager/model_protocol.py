@@ -1,6 +1,6 @@
 """Small, shared Chat Completions capability table and response checks.
 
-Known models follow their official protocol (sources in docs/ai-review-2026-11-13.md).
+Known models follow their official protocol (summary in docs/optimization-summary-2026-12-26.md).
 Unrecognized gateway models retain the existing custom-parameter path.
 """
 import re

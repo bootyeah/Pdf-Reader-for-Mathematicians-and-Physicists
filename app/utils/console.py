@@ -3,6 +3,16 @@ import os
 import sys
 
 
+def _isolated_dll(name):
+    import ctypes
+    shared = getattr(ctypes.windll, name, None)
+    # Use a private WinDLL in production so argtypes/restype stay isolated, while
+    # preserving unittest MagicMock patching of ctypes.windll.<name>.
+    if isinstance(shared, ctypes.WinDLL):
+        return ctypes.WinDLL(name, use_last_error=True)
+    return shared if shared is not None else ctypes.WinDLL(name, use_last_error=True)
+
+
 def _console_ancestor_pids():
     """Restrict terminal fallback to the launcher process and its own hosts."""
     import ctypes
@@ -15,7 +25,7 @@ def _console_ancestor_pids():
                     ('parent', wintypes.DWORD), ('priority', wintypes.LONG),
                     ('flags', wintypes.DWORD), ('exe', wintypes.WCHAR * 260)]
 
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _isolated_dll('kernel32')
     kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
     kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ProcessEntry)]
@@ -57,8 +67,8 @@ def hide_console_window():
         # ⚠️ GetConsoleWindow 由 kernel32 导出（user32 里取不到，会报
         #    "function 'GetConsoleWindow' not found" 而静默失效）；
         #    ShowWindow 才是 user32 的。两处分属不同 DLL，别写混。
-        kernel32 = ctypes.windll.kernel32
-        user32 = ctypes.windll.user32
+        kernel32 = _isolated_dll('kernel32')
+        user32 = _isolated_dll('user32')
         # ⚠️ 与下面同理：默认 restype 为 32 位 int，64 位句柄会被截断成无效值
         kernel32.GetConsoleWindow.restype = ctypes.c_void_p
         user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]

@@ -117,6 +117,7 @@ function pumpRepaints() {
         if (repaintCount >= 1) break;
         repaintQueue.splice(i, 1);
         repaintCount++;
+        repaintBytes += entry.job.bytes || 0;
         // Pixel bytes are reserved only after the job reaches the head.
         entry.job.acquired = true;
         entry.resolve(true);
@@ -138,9 +139,8 @@ function schedulePumpRepaints() {
 function releaseRepaint(job, deferPump = false) {
     if (!job.acquired) return;
     job.acquired = false;
-    repaintBytes -= job.repaintBytes || 0;
     repaintCount--;
-    job.repaintBytes = 0;
+    repaintBytes -= job.bytes || 0;
     if (deferPump && repaintQueue.length > 0 && !isHandDragBusy()) {
         schedulePumpRepaints();
     } else {
@@ -377,8 +377,6 @@ async function drawPdfPage(job) {
                 job.preview ? 1 : Math.max(window.devicePixelRatio || 1, 2),
                 job.preview ? 4 : 64, job.isVisible ? 0 : 72, job.isVisible ? queuePdfWindowRefresh : null);
             if (!outputScale) return false;
-            job.repaintBytes = targetCanvas.width * targetCanvas.height * 4;
-            repaintBytes += job.repaintBytes;
             targetCanvas.style.width = viewport.width + 'px';
             targetCanvas.style.height = viewport.height + 'px';
             const targetCtx = targetCanvas.getContext('2d');

@@ -61,7 +61,9 @@ async function readerContentHash(buffer) {
     }
     // Local-network HTTP has no SubtleCrypto. Same SHA-256, without a second
     // full-file copy; normally runs inside the annotation worker.
-    const data = new Uint8Array(buffer);
+    const data = ArrayBuffer.isView(buffer)
+        ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+        : new Uint8Array(buffer);
     const constants = SHA256_CONSTANTS.k;
     const hash = SHA256_CONSTANTS.h0.slice();
     const words = new Int32Array(64);

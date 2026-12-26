@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import os
+import queue
 import re
 import select
 import shutil
@@ -631,8 +632,24 @@ def _ws_client_send(sock, send_lock, payload, opcode=0x1):
         hdr += struct.pack('!Q', n)
     hdr += mask
     if n:
-        mask_rep = (mask * ((n // 4) + 1))[:n]
-        masked = (int.from_bytes(data, 'big') ^ int.from_bytes(mask_rep, 'big')).to_bytes(n, 'big')
+        # Chunk XOR into 64 KiB slices to avoid allocating multi-megabyte Python big-ints on large payloads.
+        chunk_sz = 65536
+        if n <= chunk_sz:
+            mask_rep = (mask * ((n // 4) + 1))[:n]
+            masked = (int.from_bytes(data, 'big') ^ int.from_bytes(mask_rep, 'big')).to_bytes(n, 'big')
+        else:
+            full_mask_int = int.from_bytes(mask * (chunk_sz // 4), 'big')
+            out = bytearray(n)
+            mv = memoryview(data)
+            for off in range(0, n, chunk_sz):
+                seg = mv[off:off + chunk_sz]
+                seg_len = len(seg)
+                if seg_len == chunk_sz:
+                    out[off:off + seg_len] = (int.from_bytes(seg, 'big') ^ full_mask_int).to_bytes(seg_len, 'big')
+                else:
+                    seg_mask = (mask * ((seg_len // 4) + 1))[:seg_len]
+                    out[off:off + seg_len] = (int.from_bytes(seg, 'big') ^ int.from_bytes(seg_mask, 'big')).to_bytes(seg_len, 'big')
+            masked = bytes(out)
     else:
         masked = b''
     frame = bytes(hdr) + masked
@@ -871,10 +888,13 @@ class QuickTunnel:
         if process and process.poll() is None:
             try:
                 process.terminate()
-                process.wait(timeout=3)
+                process.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait(timeout=3)
+                try:
+                    process.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    pass
             except OSError:
                 pass
 
@@ -893,7 +913,7 @@ class QuickTunnel:
     def _run_cloudflared_simple(self, tool, tool_dir):
         """Legacy single-shot cloudflared path (used when offline probe is disabled)."""
         tool_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='session-', dir=tool_dir) as cwd:
+        with tempfile.TemporaryDirectory(prefix='session-', dir=tool_dir, ignore_cleanup_errors=True) as cwd:
             config = Path(cwd) / 'config.yml'
             config.write_text('{}\n', encoding='utf-8')
             command = [tool, 'tunnel', '--config', str(config), '--no-autoupdate',
@@ -988,7 +1008,7 @@ class QuickTunnel:
     def _run_cloudflared_verified_attempt(self, tool, tool_dir, env, creds=None):
         """Run one Cloudflare quick-tunnel attempt; returns (outcome, detail)."""
         tool_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='session-', dir=tool_dir) as cwd:
+        with tempfile.TemporaryDirectory(prefix='session-', dir=tool_dir, ignore_cleanup_errors=True) as cwd:
             config = Path(cwd) / 'config.yml'
             if creds:
                 creds_file = Path(cwd) / 'creds.json'
@@ -1127,10 +1147,13 @@ class QuickTunnel:
             return 'cancelled', ''
 
         self._progress('connecting', '主通道暂不可用，正在自动切换备用远程通道…')
+        tool_dir = Path(getattr(sys.modules.get('phone_tunnel'), 'TOOL_DIR', TOOL_DIR))
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        known_hosts = tool_dir / 'lhr_known_hosts'
         command = [
             ssh, '-T',
-            '-o', 'StrictHostKeyChecking=no',
-            '-o', f'UserKnownHostsFile={os.devnull}',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            '-o', f'UserKnownHostsFile={known_hosts}',
             '-o', 'BatchMode=yes',
             '-o', 'ConnectTimeout=10',
             '-o', 'ServerAliveInterval=15',
@@ -1225,7 +1248,7 @@ class QuickTunnel:
                 pass
             self._clear_process(process)
 
-    def _forward_tunnelmole_request(self, sock, send_lock, msg, dead_peer=None):
+    def _forward_tunnelmole_request(self, sock, send_lock, msg, dead_peer=None, conn_pool=None):
         if self._stopped_or_failed() or (dead_peer is not None and dead_peer.is_set()):
             return
         req_id = str(msg.get('requestId') or '')
@@ -1257,12 +1280,36 @@ class QuickTunnel:
             req_headers['Content-Length'] = str(len(req_body))
 
         conn = None
+        reused = False
+        keep_conn = False
         try:
-            # Strictly forward ONLY to the dedicated AirtexServer port on 127.0.0.1.
-            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=25.0)
-            conn.request(method, url, body=req_body if (req_body or method in ('POST', 'PUT', 'PATCH')) else None, headers=req_headers)
-            resp = conn.getresponse()
-            resp_body = resp.read()
+            body_arg = req_body if (req_body or method in ('POST', 'PUT', 'PATCH')) else None
+            # Strictly forward ONLY to the dedicated AirtexServer port on 127.0.0.1, reusing Keep-Alive sockets.
+            for attempt in range(2):
+                conn = None
+                reused = False
+                if attempt == 0 and conn_pool is not None:
+                    try:
+                        conn = conn_pool.get_nowait()
+                        reused = True
+                    except queue.Empty:
+                        conn = None
+                if conn is None:
+                    conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=25.0)
+                try:
+                    conn.request(method, url, body=body_arg, headers=req_headers)
+                    resp = conn.getresponse()
+                    resp_body = resp.read()
+                    keep_conn = (not resp.will_close) and (conn_pool is not None)
+                    break
+                except (http.client.HTTPException, OSError):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                    if not reused or attempt == 1:
+                        raise
             resp_headers = {}
             for k, v in resp.getheaders():
                 lk = k.lower()
@@ -1289,10 +1336,17 @@ class QuickTunnel:
             }
         finally:
             if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                if keep_conn and conn_pool is not None and not self._stopped_or_failed():
+                    try:
+                        conn_pool.put_nowait(conn)
+                        conn = None
+                    except queue.Full:
+                        pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
         if self._stopped_or_failed() or (dead_peer is not None and dead_peer.is_set()):
             return
         try:
@@ -1326,6 +1380,7 @@ class QuickTunnel:
         pump_exited = threading.Event()
         last_rx = [time.monotonic()]
         state = {'url': ''}
+        conn_pool = queue.Queue(maxsize=8)
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=TMOLE_MAX_WORKERS, thread_name_prefix='tmole-fwd')
         reader = None
 
@@ -1365,7 +1420,7 @@ class QuickTunnel:
                             assigned.set()
                     elif mtype == 'forwardedRequest':
                         try:
-                            executor.submit(self._forward_tunnelmole_request, sock, send_lock, msg, dead_peer)
+                            executor.submit(self._forward_tunnelmole_request, sock, send_lock, msg, dead_peer, conn_pool)
                         except RuntimeError:
                             break
             except Exception:
@@ -1467,6 +1522,14 @@ class QuickTunnel:
                 if self._dead_peer is dead_peer:
                     self._dead_peer = None
             executor.shutdown(wait=False)
+            while True:
+                try:
+                    pooled = conn_pool.get_nowait()
+                    pooled.close()
+                except queue.Empty:
+                    break
+                except Exception:
+                    pass
 
     def _run(self):
         tool_dir = _current_tool_dir()

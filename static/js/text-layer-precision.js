@@ -530,7 +530,7 @@
 
     function isTextSelectionAllowed(textLayer) {
         if (textLayer.classList.contains('cp-text-layer')) {
-            return !textLayer.closest('.cp-hand-mode');
+            return !textLayer.closest('.cp-hand-active, .cp-hand-grabbing');
         }
         if (typeof state !== 'undefined' && state && state.currentTool) {
             return state.currentTool === 'cursor' ||
@@ -723,49 +723,30 @@
             };
         }, true);
 
-        document.addEventListener('mousemove', (e) => {
+        let moveRafId = 0;
+        let pendingMove = null;
+        function processDragMove(ev) {
             if (!dragState) return;
-            if ((e.buttons & 1) === 0) {
-                finishDrag();
-                return;
-            }
             const { textLayer, endOfContent, anchor, startedOnBlank } = dragState;
             if (!textLayer.isConnected || !endOfContent.isConnected) {
                 dragState = null;
                 return;
             }
-            dragState.moveCount++;
-            const movedDist = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
             const sel = window.getSelection();
             const containerAnchored = hasContainerAnchor(sel, textLayer, endOfContent);
-            const onBlank = isBlankLayerTarget(e.target, textLayer, endOfContent);
-
-            // 单击微小抖动（<= 4px）期间不激活 endOfContent，也不从空白/容器锚点扩展选区，
-            // 避免自动分格页或空白缝隙处轻点一下就把半页内容框选中。
-            if (!dragState.dragging) {
-                if (movedDist <= DRAG_THRESHOLD) {
-                    if (startedOnBlank || containerAnchored || onBlank) {
-                        e.preventDefault();
-                    }
-                    return;
-                }
-                dragState.dragging = true;
-                endOfContent.classList.add('active');
-            }
+            const onBlank = isBlankLayerTarget(ev.target, textLayer, endOfContent);
 
             // 1. 起点在空白区 / Blink 锚点落在 textLayer 容器上 / 拖动 > 4px 仍折叠
-            //    （独立空格 span / 词首亚像素边缘 / 留白起拖触发 Blink 丢锚点或锚到页尾），由起点锚点接管。
             if (anchor && anchor.node.isConnected && sel &&
                 (dragState.recovering || startedOnBlank || containerAnchored ||
                  (dragState.moveCount >= 2 && sel.isCollapsed))) {
                 dragState.recovering = true;
-                e.preventDefault();
                 let focus = null;
                 if (onBlank) {
-                    focus = placementToCaretPoint(findNearestEndPlacement(textLayer, e.clientX, e.clientY), false);
+                    focus = placementToCaretPoint(findNearestEndPlacement(textLayer, ev.clientX, ev.clientY), false);
                 } else {
-                    const targetLayer = e.target?.closest?.('.textLayer') || textLayer;
-                    focus = resolveCaretPoint(targetLayer, e.clientX, e.clientY, false);
+                    const targetLayer = ev.target?.closest?.('.textLayer') || textLayer;
+                    focus = resolveCaretPoint(targetLayer, ev.clientX, ev.clientY, false);
                 }
                 if (focus && focus.node.isConnected && typeof sel.setBaseAndExtent === 'function') {
                     try {
@@ -777,7 +758,7 @@
 
             // 2. 指针落入空白背景（而非具体 span）时，稳定选区终点到光标同行/就近文字边界
             if (onBlank) {
-                const placement = findNearestEndPlacement(textLayer, e.clientX, e.clientY);
+                const placement = findNearestEndPlacement(textLayer, ev.clientX, ev.clientY);
                 if (placement) {
                     if (placement.ref !== endOfContent && placement.ref !== endOfContent.nextSibling) {
                         textLayer.insertBefore(endOfContent, placement.ref || null);
@@ -785,7 +766,6 @@
                     const textNode = placement.span?.firstChild;
                     if (sel && sel.anchorNode && !containerAnchored && textLayer.contains(sel.anchorNode) &&
                         textNode && textNode.nodeType === 3 && typeof sel.extend === 'function') {
-                        e.preventDefault();
                         const offset = placement.toEnd ? textNode.nodeValue.length : 0;
                         if (sel.focusNode !== textNode || sel.focusOffset !== offset) {
                             try { sel.extend(textNode, offset); } catch (_) {}
@@ -793,9 +773,55 @@
                     }
                 }
             }
+        }
+
+        document.addEventListener('mousemove', (e) => {
+            if (!dragState) return;
+            if ((e.buttons & 1) === 0) {
+                finishDrag();
+                return;
+            }
+            const { textLayer, endOfContent, startedOnBlank } = dragState;
+            if (!textLayer.isConnected || !endOfContent.isConnected) {
+                dragState = null;
+                return;
+            }
+            dragState.moveCount++;
+            const movedDist = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
+            const sel = window.getSelection();
+            const containerAnchored = hasContainerAnchor(sel, textLayer, endOfContent);
+            const onBlank = isBlankLayerTarget(e.target, textLayer, endOfContent);
+
+            if (!dragState.dragging) {
+                if (movedDist <= DRAG_THRESHOLD) {
+                    if (startedOnBlank || containerAnchored || onBlank) {
+                        e.preventDefault();
+                    }
+                    return;
+                }
+                dragState.dragging = true;
+                endOfContent.classList.add('active');
+            }
+            if (dragState.recovering || startedOnBlank || containerAnchored || onBlank) {
+                e.preventDefault();
+            }
+            pendingMove = { target: e.target, clientX: e.clientX, clientY: e.clientY };
+            if (!moveRafId) {
+                moveRafId = requestAnimationFrame(() => {
+                    moveRafId = 0;
+                    const ev = pendingMove;
+                    pendingMove = null;
+                    if (ev) processDragMove(ev);
+                });
+            }
         }, false);
 
         function finishDrag() {
+            if (moveRafId) {
+                cancelAnimationFrame(moveRafId);
+                moveRafId = 0;
+            }
+            pendingMove = null;
             if (!dragState) return;
             const entry = dragState;
             dragState = null;

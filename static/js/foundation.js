@@ -169,14 +169,7 @@
             currentPhysicalPage: 1,  // 记录当前屏幕中心的物理页
             toolbarCollapsed: false, // 顶部工具栏是否折叠为细条
             pageHudHidden: false,    // 三段折叠循环中是否同时收起右上角页码浮窗
-            cloudSync: { phase: 'idle', text: '', detail: '' }, // 云端批注库状态镜像（实现见 cloud-sync.js）
-            isProgrammaticScroll: false,
-            lastRenderedScale: 1.0,
-            pinchCurrentScale: null,
-            activeOutlineUrl: null,
-            draggingMarker: null,
-            activeBubblePageNum: null,
-            isMouseDownOnViewer: false
+            cloudSync: { phase: 'idle', text: '', detail: '' } // 云端批注库状态镜像（实现见 cloud-sync.js）
         };
 
         // 过滤只在内存渲染期使用的临时 TikZ 位图字段，避免写入撤销栈、本地缓存、PDF 嵌入层或云端。
@@ -194,7 +187,20 @@
             const cleaned = {};
             Object.keys(annotations).forEach((key) => {
                 const val = annotations[key];
-                cleaned[key] = Array.isArray(val) ? val.map(stripTransientAnnotationFields) : val;
+                if (key === 'mindmap' && val && typeof val === 'object' && Array.isArray(val.pages) && val.pages.length > 0) {
+                    // Canonicalize mindmap persistence to pages[].nodes only (eliminating 2x-4x JSON duplication from root/nodes aliases).
+                    const { root, nodes, ...restMap } = val;
+                    cleaned[key] = {
+                        ...restMap,
+                        pages: val.pages.map(p => {
+                            if (!p || typeof p !== 'object') return p;
+                            const { root: _pageRoot, ...restPage } = p;
+                            return restPage;
+                        })
+                    };
+                } else {
+                    cleaned[key] = Array.isArray(val) ? val.map(stripTransientAnnotationFields) : val;
+                }
             });
             return cleaned;
         }

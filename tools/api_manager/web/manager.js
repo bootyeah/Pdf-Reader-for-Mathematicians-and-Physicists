@@ -262,14 +262,36 @@ function renderPromptContexts() {
     $('prompt-context').replaceChildren(...options.map(([value, label]) => new Option(label, value)));
 }
 
+let promptPreviewTimer = 0;
+
+function documentForPreview() {
+    if (!doc || !doc.features) return doc;
+    // 提示词预览只需模板与来源引用，不发送明文 API Key。
+    const features = {};
+    for (const [fid, cfg] of Object.entries(doc.features)) {
+        features[fid] = { ...cfg, api_key: '' };
+    }
+    return { ...doc, features };
+}
+
+function schedulePromptPreview(fill = false) {
+    clearTimeout(promptPreviewTimer);
+    promptPreviewTimer = setTimeout(() => {
+        promptPreviewTimer = 0;
+        syncPromptPreview(fill);
+    }, 250);
+}
+
 async function syncPromptPreview(fill = true) {
+    clearTimeout(promptPreviewTimer);
+    promptPreviewTimer = 0;
     if (!doc) return;
     const request = ++promptRequest;
     const context = selected === 'formula_whiteboard' ? null : $('prompt-context').value;
     promptReadonly = selected.startsWith('formula_') && selected !== 'formula_whiteboard' && context === 'whiteboard';
     syncPolicyControls();
     try {
-        const preview = await api('prompt-preview', {document: doc, feature: selected, context});
+        const preview = await api('prompt-preview', {document: documentForPreview(), feature: selected, context});
         if (request !== promptRequest) return;
         if (fill) $('prompt').value = preview.editable_text;
         promptReadonly = preview.readonly;
@@ -435,7 +457,7 @@ fields.forEach(key => {
         if (key === 'model' || key === 'thinking' || key === 'base_url') syncTemperaturePolicy();
         if (key === 'web_search') syncPolicyControls();
         if (key === 'prompt') {
-            syncPromptPreview(false);
+            schedulePromptPreview(false);
         }
         updateStatus();
     });
@@ -607,8 +629,24 @@ $('fetch-models').onclick = () => {
 };
 
 // 保存配置
+function validateAllFeatures() {
+    if (!doc || !doc.features) return true;
+    for (const [fid, cfg] of Object.entries(doc.features)) {
+        const name = metadata[fid]?.[0] || fid;
+        if (!String(cfg.base_url || '').trim() || !String(cfg.model || '').trim()) {
+            selected = fid;
+            renderNav();
+            renderEditor();
+            $('editor').reportValidity();
+            notice(`「${name}」缺少接口地址或主要模型，请补全后再保存。`, true);
+            return false;
+        }
+    }
+    return true;
+}
+
 function save() {
-    if (closed || !doc || doc.revision.startsWith('invalid:') || !dirty() || !$('editor').reportValidity()) return;
+    if (closed || !doc || doc.revision.startsWith('invalid:') || !dirty() || !$('editor').reportValidity() || !validateAllFeatures()) return;
     action(async () => {
         accept(await api('save', { document: doc }));
         notice('设置已保存！阅读器后续请求自动生效。');

@@ -94,11 +94,88 @@ def handle_ai_config(handler):
         handler._json_response(503, {'ok': False, 'error': str(exc)})
 
 
+def _is_unsafe_local_path(raw_path):
+    """Reject empty, NUL, UNC network shares (\\host\\share, //host/share), and Windows device paths."""
+    if not isinstance(raw_path, str):
+        return True
+    s = raw_path.strip()
+    if not s or '\x00' in s:
+        return True
+    if s.startswith(('\\\\', '//', '\\?', '//?')):
+        return True
+    return False
+
+
+def _read_bounded_body(handler, max_bytes, *, allow_empty=False, plain_error=False):
+    """Read HTTP POST body safely: rejects negative or oversized Content-Length."""
+    raw_len = handler.headers.get('Content-Length')
+    try:
+        content_length = int(raw_len) if raw_len is not None and str(raw_len).strip() != '' else 0
+    except ValueError:
+        content_length = -1
+    if content_length < 0 or (content_length == 0 and not allow_empty):
+        msg = '请求体为空或长度无效'
+        if plain_error:
+            body = msg.encode('utf-8')
+            handler.send_response(400)
+            handler.send_header('Content-type', 'text/plain; charset=utf-8')
+            handler.send_header('Content-Length', str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+        else:
+            handler._json_response(400, {'ok': False, 'error': msg})
+        return None
+    if content_length > max_bytes:
+        handler.close_connection = True
+        msg = f'请求体过大（超过 {max_bytes // 1024} KB 限制）'
+        if plain_error:
+            body = msg.encode('utf-8')
+            handler.send_response(413)
+            handler.send_header('Content-type', 'text/plain; charset=utf-8')
+            handler.send_header('Content-Length', str(len(body)))
+            handler.send_header('Connection', 'close')
+            handler.end_headers()
+            handler.wfile.write(body)
+            try:
+                handler.wfile.flush()
+            except OSError:
+                pass
+        else:
+            handler._json_response(413, {'ok': False, 'error': msg})
+        # Briefly discard up to 1 MiB in constant memory so clients (esp. on Windows TCP)
+        # receive the 413 cleanly instead of getting a socket RST on unread recv-buffer bytes.
+        conn = getattr(handler, 'connection', None)
+        old_timeout = None
+        try:
+            if conn is not None:
+                old_timeout = conn.gettimeout()
+                conn.settimeout(0.25)
+            remaining = min(content_length, 1024 * 1024)
+            while remaining > 0:
+                chunk = handler.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            if conn is not None and old_timeout is not None:
+                try:
+                    conn.settimeout(old_timeout)
+                except OSError:
+                    pass
+        return None
+    return handler.rfile.read(content_length) if content_length > 0 else b''
+
+
 def handle_read_file(handler, head=False):
     query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
     file_path = query.get('path', [''])[0]
     if not file_path:
         handler._json_response(400, {'ok': False, 'error': '未提供文件路径'})
+        return
+    if _is_unsafe_local_path(file_path):
+        handler._json_response(403, {'ok': False, 'error': '不允许访问网络路径或非法路径'})
         return
     file_path = os.path.normpath(file_path)
     if os.path.splitext(file_path)[1].lower() != '.pdf':
@@ -204,6 +281,9 @@ def handle_pdf_meta_get(handler):
     if not file_path:
         handler._json_response(400, {'ok': False, 'error': '未提供文件路径'})
         return
+    if _is_unsafe_local_path(file_path):
+        handler._json_response(403, {'ok': False, 'error': '不允许访问网络路径或非法路径'})
+        return
     file_path = os.path.normpath(file_path)
     if os.path.splitext(file_path)[1].lower() != '.pdf':
         handler._json_response(403, {'ok': False, 'error': '此接口只允许读取 PDF 文件'})
@@ -220,12 +300,15 @@ def handle_pdf_meta_get(handler):
 
 def handle_pdf_meta_post(handler):
     try:
-        content_length = int(handler.headers.get('Content-Length') or 0)
-        if content_length <= 0 or content_length > 65536:
-            handler._json_response(400, {'ok': False, 'error': '请求大小无效'})
+        raw = _read_bounded_body(handler, 65536, allow_empty=False)
+        if raw is None:
             return
-        payload = json.loads(handler.rfile.read(content_length).decode('utf-8'))
-        file_path = os.path.normpath(str(payload.get('path') or '').strip())
+        payload = json.loads(raw.decode('utf-8'))
+        raw_path = str(payload.get('path') or '').strip()
+        if _is_unsafe_local_path(raw_path):
+            handler._json_response(403, {'ok': False, 'error': '不允许访问网络路径或非法路径'})
+            return
+        file_path = os.path.normpath(raw_path)
         fingerprint = str(payload.get('fingerprint') or '').strip()
         if not file_path or os.path.splitext(file_path)[1].lower() != '.pdf':
             handler._json_response(400, {'ok': False, 'error': '无效的 PDF 路径'})
@@ -238,11 +321,10 @@ def handle_pdf_meta_post(handler):
 
 def handle_save_pdf_meta(handler):
     try:
-        content_length = int(handler.headers.get('Content-Length') or 0)
-        if content_length <= 0:
-            handler._json_response(400, {'ok': False, 'error': '请求体为空'})
+        raw = _read_bounded_body(handler, 64 * 1024 * 1024, allow_empty=False)
+        if raw is None:
             return
-        payload = json.loads(handler.rfile.read(content_length).decode('utf-8'))
+        payload = json.loads(raw.decode('utf-8'))
         if not isinstance(payload, dict):
             handler._json_response(400, {'ok': False, 'error': '请求格式无效'})
             return
@@ -250,12 +332,23 @@ def handle_save_pdf_meta(handler):
         if not target_path:
             handler._json_response(400, {'ok': False, 'error': '未指定保存路径'})
             return
+        if _is_unsafe_local_path(target_path):
+            handler._json_response(403, {'ok': False, 'error': '不允许保存到网络路径或非法路径'})
+            return
         target_path = os.path.abspath(os.path.normpath(target_path))
         if os.path.splitext(target_path)[1].lower() != '.pdf':
             handler._json_response(403, {'ok': False, 'error': '此接口只允许保存 PDF 文件'})
             return
-        annotations_str = str(payload.get('annotations') or '{}')
-        page_grids_str = str(payload.get('pageGrids') or '{}')
+        raw_annos = payload.get('annotations')
+        if isinstance(raw_annos, (dict, list)):
+            annotations_str = json.dumps(raw_annos, ensure_ascii=False)
+        else:
+            annotations_str = str(raw_annos or '{}')
+        raw_grids = payload.get('pageGrids')
+        if isinstance(raw_grids, (dict, list)):
+            page_grids_str = json.dumps(raw_grids, ensure_ascii=False)
+        else:
+            page_grids_str = str(raw_grids or '{}')
         fingerprint = str(payload.get('fingerprint') or '')
         result = pdf_meta_service.save_pdf_meta_incremental(
             target_path, annotations_str, page_grids_str, fingerprint, payload.get('expectedEtag') or handler.headers.get('If-Match')
@@ -372,8 +465,9 @@ def handle_formula(handler):
 
 def handle_cloud_anno_post(handler):
     try:
-        content_length = int(handler.headers.get('Content-Length') or 0)
-        raw = handler.rfile.read(content_length) if content_length > 0 else b''
+        raw = _read_bounded_body(handler, 32 * 1024 * 1024, allow_empty=True)
+        if raw is None:
+            return
         try:
             payload = json.loads(raw.decode('utf-8')) if raw else {}
         except Exception:
@@ -408,11 +502,9 @@ def handle_cloud_anno_post(handler):
 
 
 def handle_render_tikz(handler):
-    try:
-        content_length = int(handler.headers.get('Content-Length') or 0)
-    except Exception:
-        content_length = 0
-    post_data = handler.rfile.read(content_length) if content_length > 0 else b''
+    post_data = _read_bounded_body(handler, 256 * 1024, allow_empty=True, plain_error=True)
+    if post_data is None:
+        return
     tex_code = post_data.decode('utf-8', errors='replace')
 
     if not tex_code.strip():
@@ -452,10 +544,13 @@ def handle_render_tikz(handler):
 
 
 def handle_translate(handler):
+    post_data = _read_bounded_body(handler, 256 * 1024, allow_empty=False)
+    if post_data is None:
+        return
     try:
-        content_length = int(handler.headers.get('Content-Length', 0))
-        post_data = handler.rfile.read(content_length)
         req_data = json.loads(post_data.decode('utf-8'))
+        if not isinstance(req_data, dict):
+            raise ValueError('not object')
     except Exception:
         handler._json_response(400, {'ok': False, 'error': '请求体解析失败'})
         return
@@ -481,12 +576,11 @@ def handle_translate(handler):
 
 
 def handle_chat(handler):
+    raw = _read_bounded_body(handler, 64 * 1024 * 1024, allow_empty=False)
+    if raw is None:
+        return
     try:
-        content_length = int(handler.headers.get('Content-Length', 0))
-        if content_length <= 0:
-            handler._json_response(400, {'ok': False, 'error': '请求体为空'})
-            return
-        req_data = json.loads(handler.rfile.read(content_length).decode('utf-8'))
+        req_data = json.loads(raw.decode('utf-8'))
     except Exception:
         handler._json_response(400, {'ok': False, 'error': '请求体解析失败'})
         return
@@ -676,18 +770,26 @@ def handle_page_grid(handler):
 
 def handle_open_folder(handler):
     try:
-        content_length = int(handler.headers.get('Content-Length', 0))
-        post_data = handler.rfile.read(content_length)
+        post_data = _read_bounded_body(handler, 64 * 1024, allow_empty=False)
+        if post_data is None:
+            return
         req_data = json.loads(post_data.decode('utf-8'))
         folder_path = (req_data.get('path') or '').strip()
         if not folder_path:
             handler._json_response(400, {'ok': False, 'error': '未指定文件夹路径'})
             return
+        if _is_unsafe_local_path(folder_path):
+            handler._json_response(403, {'ok': False, 'error': '不允许打开网络路径或非法路径'})
+            return
         folder_path = os.path.normpath(folder_path)
         if not os.path.isdir(folder_path):
             handler._json_response(400, {'ok': False, 'error': f'文件夹不存在: {folder_path}'})
             return
-        os.startfile(folder_path)
+        if os.name == 'nt':
+            import subprocess
+            subprocess.Popen(['explorer.exe', folder_path], shell=False)
+        else:
+            os.startfile(folder_path)
         print(f"[快捷文件夹] 已在资源管理器中打开: {folder_path}")
         handler._json_response(200, {'ok': True, 'message': '已打开文件夹', 'path': folder_path})
     except Exception as e:
@@ -697,11 +799,12 @@ def handle_open_folder(handler):
 
 def handle_check_folder(handler):
     try:
-        content_length = int(handler.headers.get('Content-Length', 0))
-        post_data = handler.rfile.read(content_length) if content_length > 0 else b'{}'
+        post_data = _read_bounded_body(handler, 64 * 1024, allow_empty=True)
+        if post_data is None:
+            return
         req_data = json.loads(post_data.decode('utf-8')) if post_data else {}
         target = (req_data.get('path') or '').strip()
-        exists = bool(target) and os.path.isdir(os.path.normpath(target))
+        exists = bool(target) and not _is_unsafe_local_path(target) and os.path.isdir(os.path.normpath(target))
         handler._json_response(200, {'ok': True, 'exists': exists})
     except Exception as e:
         handler._json_response(500, {'ok': False, 'error': str(e)})
@@ -710,11 +813,12 @@ def handle_check_folder(handler):
 def handle_pick_folder(handler):
     dialog_lock = handler._get_dialog_lock()
     try:
-        content_length = int(handler.headers.get('Content-Length', 0))
-        post_data = handler.rfile.read(content_length) if content_length > 0 else b'{}'
+        post_data = _read_bounded_body(handler, 64 * 1024, allow_empty=True)
+        if post_data is None:
+            return
         req_data = json.loads(post_data.decode('utf-8')) if post_data else {}
         initial_dir = (req_data.get('initial_dir') or '').strip()
-        if not os.path.isdir(initial_dir):
+        if _is_unsafe_local_path(initial_dir) or not os.path.isdir(initial_dir):
             initial_dir = None
 
         if not dialog_lock.acquire(blocking=False):
@@ -746,10 +850,13 @@ def handle_pick_folder(handler):
 def handle_pick_file(handler):
     dialog_lock = handler._get_dialog_lock()
     try:
-        content_length = int(handler.headers.get('Content-Length', 0))
-        post_data = handler.rfile.read(content_length) if content_length > 0 else b'{}'
+        post_data = _read_bounded_body(handler, 64 * 1024, allow_empty=True)
+        if post_data is None:
+            return
         req_data = json.loads(post_data.decode('utf-8')) if post_data else {}
         folder = (req_data.get('folder') or '').strip()
+        if _is_unsafe_local_path(folder):
+            folder = ''
         if folder and os.path.isfile(folder):
             folder = os.path.dirname(folder)
         if not folder or not os.path.isdir(folder):
@@ -799,15 +906,22 @@ def handle_save_file(handler):
         if not target_path:
             handler._json_response(400, {'ok': False, 'error': '未指定保存路径'})
             return
+        if _is_unsafe_local_path(target_path):
+            handler.close_connection = True
+            handler._json_response(403, {'ok': False, 'error': '不允许保存到网络路径或非法路径'})
+            return
         target_path = os.path.abspath(os.path.normpath(target_path))
         if os.path.splitext(target_path)[1].lower() != '.pdf':
-            from app.services.formula_service import _drain_request
-            _drain_request(handler)
+            handler.close_connection = True
             handler._json_response(403, {'ok': False, 'error': '此接口只允许保存 PDF 文件'})
             return
         content_length = int(handler.headers.get('Content-Length', 0))
         if content_length <= 0:
             handler._json_response(400, {'ok': False, 'error': '文件数据为空'})
+            return
+        if content_length > 1024 * 1024 * 1024:
+            handler.close_connection = True
+            handler._json_response(413, {'ok': False, 'error': '保存文件超过 1 GB 安全上限'})
             return
 
         fd, temp_target = tempfile.mkstemp(prefix='.reader-save-', suffix='.tmp',
@@ -827,9 +941,10 @@ def handle_save_file(handler):
                 if signature != b'%PDF-':
                     raise ValueError('上传内容不是 PDF，原文件未修改')
                 f.flush()
+                os.fsync(f.fileno())
             os_replace = getattr(sys.modules.get('server'), 'os', os).replace
             with pdf_meta_service._get_file_op_lock(target_path):
-                for delay in (0.04, 0.1, 0.2, 0.0):
+                for delay in (0.04, 0.1, 0.2, 0.4, 0.0):
                     try:
                         pdf_meta_service.check_version(target_path, handler.headers.get('If-Match'))
                         os_replace(temp_target, target_path)
@@ -849,7 +964,10 @@ def handle_save_file(handler):
             return
         finally:
             if os.path.exists(temp_target):
-                os.unlink(temp_target)
+                try:
+                    os.unlink(temp_target)
+                except OSError:
+                    pass
 
         print(f"[本地保存] 原位覆盖保存成功: {target_path} ({saved_bytes} bytes)")
         handler._json_response(200, {
@@ -872,7 +990,6 @@ GET_ROUTES = {
     '/api/pdf-meta': handle_pdf_meta_get,
     '/api/ai-config': handle_ai_config,
     '/api/windows': window_service.handle_get,
-    '/api/shutdown': handle_shutdown,
     '/.well-known/appspecific/com.chrome.devtools.json': handle_chrome_devtools,
 }
 

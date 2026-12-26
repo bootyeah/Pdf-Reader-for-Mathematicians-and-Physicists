@@ -64,6 +64,10 @@
                 alert("请先打开一个 PDF 文件，再导入批注！");
                 return false;
             }
+            if (state.annotationsLoading) {
+                alert("当前文档批注仍在加载中，请稍候片刻再导入。");
+                return false;
+            }
             // 校验是否是合法的批注文件
             if (!importedData || importedData.app !== "PDFReaderPro" || !isAnnotationTable(importedData.annotations)) {
                 alert("无效的批注文件格式，解析失败！");
@@ -268,7 +272,7 @@
             const baseName = state.fileName ? state.fileName.replace(/\.[^/.]+$/, "") : "document";
             a.download = `${baseName}_annotations.json`;
             a.click();
-            URL.revokeObjectURL(url);
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
         });
 
         // 2. 触发导入弹窗

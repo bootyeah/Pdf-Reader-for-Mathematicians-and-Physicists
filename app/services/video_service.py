@@ -102,8 +102,8 @@ def serve(handler, head=False):
                     break
                 handler.wfile.write(chunk)
                 remaining -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            handler.close_connection = True
 
 
 def handle_picker(handler, dialog_lock):

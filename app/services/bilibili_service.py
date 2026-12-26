@@ -481,7 +481,9 @@ def serve(handler, head=False):
             handler.send_error(502, 'Bilibili media unavailable')
         error.close()
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-        pass
+        handler.close_connection = True
     except (OSError, ValueError, urllib.error.URLError):
-        if not headers_sent:
+        if headers_sent:
+            handler.close_connection = True
+        else:
             handler.send_error(502, 'Bilibili media unavailable')

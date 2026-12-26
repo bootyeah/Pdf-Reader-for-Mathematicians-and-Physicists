@@ -138,16 +138,24 @@ def save_config(cfg):
 
 
 def prepare_image(cfg, img):
-    """把 PIL 图片转成接口需要的 base64 PNG 字符串，超长边先等比缩小。"""
+    """把 PIL 图片转成接口需要的 base64 字符串（超长边等比缩小；PNG 超过 2 MiB 时自动转高质量 JPEG 提速降带宽）。"""
     max_side = int(cfg.get("max_side", 4096) or 4096)
     w, h = img.size
     if max(w, h) > max_side:
         scale = max_side / float(max(w, h))
         img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))),
                          Image.LANCZOS)
+    rgb = img.convert("RGB")
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+    rgb.save(buf, format="PNG")
+    raw = buf.getvalue()
+    if len(raw) > 2 * 1024 * 1024:
+        jbuf = io.BytesIO()
+        rgb.save(jbuf, format="JPEG", quality=92, optimize=True)
+        jraw = jbuf.getvalue()
+        if len(jraw) < len(raw):
+            return "data:image/jpeg;base64," + base64.b64encode(jraw).decode("ascii")
+    return base64.b64encode(raw).decode("ascii")
 
 
 class ApiError(RuntimeError):
@@ -169,6 +177,7 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token
         cancel_token.raise_if_cancelled()
     url = api_settings.completion_url(str(cfg.get("base_url", "")))
     text_prompt = cfg.get("prompt", "") if prompt is None else prompt
+    img_url = img_b64 if str(img_b64).startswith("data:image/") else ("data:image/png;base64," + img_b64)
     payload = {
         "model": model,
         "stream": False,
@@ -178,7 +187,7 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token
                 "content": [
                     {"type": "text", "text": text_prompt},
                     {"type": "image_url",
-                     "image_url": {"url": "data:image/png;base64," + img_b64}},
+                     "image_url": {"url": img_url}},
                 ],
             }
         ],
@@ -210,7 +219,9 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token
         with cm as resp:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
-            raw_bytes = resp.read()
+            raw_bytes = resp.read(8 * 1024 * 1024 + 1)
+            if len(raw_bytes) > 8 * 1024 * 1024:
+                raise RuntimeError("模型返回内容过大")
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             data = json.loads(raw_bytes.decode("utf-8"))
@@ -221,25 +232,31 @@ def _post_chat(cfg, img_b64, model, is_fallback=False, prompt=None, cancel_token
             raise CancelledError("已取消识别") from exc
         detail = ""
         code = ""
+        raw_err = ""
         try:
-            body = json.loads(exc.read().decode("utf-8", errors="replace"))
-            if isinstance(body, list) and body and isinstance(body[0], dict):
-                body = body[0]
-            if isinstance(body, dict):
-                err_obj = body.get("error") if isinstance(body.get("error"), dict) else {}
-                detail = err_obj.get("message", "") or body.get("message", "") or str(body)
-                code = str(err_obj.get("code", ""))
-            else:
-                detail = str(body)
+            raw_err = exc.read(512 * 1024).decode("utf-8", errors="replace")
         except Exception:
-            pass
-        detail = api_settings.redact(detail or exc.reason, cfg)
+            raw_err = ""
+        if raw_err:
+            try:
+                body = json.loads(raw_err)
+                if isinstance(body, list) and body and isinstance(body[0], dict):
+                    body = body[0]
+                if isinstance(body, dict):
+                    err_obj = body.get("error") if isinstance(body.get("error"), dict) else {}
+                    detail = err_obj.get("message", "") or body.get("message", "") or str(body)
+                    code = str(err_obj.get("code", ""))
+                else:
+                    detail = str(body)
+            except Exception:
+                detail = raw_err.strip()
+        detail = api_settings.redact(detail or exc.reason, cfg)[:600]
         raise ApiError(f"HTTP {exc.code}: {detail}",
                        http_status=exc.code, code=code)
     except Exception as exc:
         if cancel_token is not None and cancel_token.is_cancelled:
             raise CancelledError("已取消识别") from exc
-        raise RuntimeError(f"网络请求失败：{exc}")
+        raise RuntimeError(f"网络请求失败：{api_settings.redact(str(exc), cfg)}")
     try:
         content = api_settings.protocol.completion_text(data, allow_empty=True)
         return content.strip(), data.get("model", "")

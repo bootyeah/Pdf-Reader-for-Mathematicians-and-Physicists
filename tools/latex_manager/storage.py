@@ -11,7 +11,7 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from tools.common_manager import atomic_write_text
+from tools.common_manager import atomic_write_text, file_lock
 
 LOCK = threading.RLock()
 LIST_FIELDS = ('packages', 'tikzLibraries', 'pgfplotsLibraries', 'environments')
@@ -140,14 +140,15 @@ def save(config, revision):
     validated = validate(config)
     with LOCK:
         path = config_path()
-        text = path.read_bytes().decode('utf-8')
-        current, start, end = parse(text)
-        if not revision or hashlib.sha256(text.encode('utf-8')).hexdigest() != revision:
-            raise StorageError('配置已被其他操作修改，请重新加载后再保存。')
-        current.update(validated)
-        replacement = json.dumps(current, ensure_ascii=False, indent=4)
-        atomic_write(storage_dir() / 'config.js.previous', text)
-        atomic_write(path, text[:start] + replacement + text[end:])
+        with file_lock(path.parent / '.config.js.lock'):
+            text = path.read_bytes().decode('utf-8')
+            current, start, end = parse(text)
+            if not revision or hashlib.sha256(text.encode('utf-8')).hexdigest() != revision:
+                raise StorageError('配置已被其他操作修改，请重新加载后再保存。')
+            current.update(validated)
+            replacement = json.dumps(current, ensure_ascii=False, indent=4)
+            atomic_write(storage_dir() / 'config.js.previous', text)
+            atomic_write(path, text[:start] + replacement + text[end:])
         return snapshot()
 
 

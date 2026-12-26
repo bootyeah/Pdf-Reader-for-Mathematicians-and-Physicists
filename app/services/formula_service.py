@@ -246,7 +246,6 @@ def _close(sid, *, idle_unpaired_only=False):
         entry['tunnel'].stop()
     app = entry['server'].app
     app.cancel_recognize()
-    app.set_mode('pc', save=False)
     with app.ws_lock:
         clients = list(app.ws_clients.values())
     for sock, _ in clients:
@@ -281,6 +280,7 @@ def _set_connection(entry, connection, retry=False):
         if entry.get('closed'):
             raise ValueError('手机连接已结束，请重新扫码')
         entry['connection'] = connection
+        entry['server'].app.lan_allowed = (connection == 'lan')
         tunnel = entry.get('tunnel')
         if connection == 'lan':
             old, entry['tunnel'] = tunnel, None
@@ -393,7 +393,30 @@ def phone(body, deepseek=None):
                     require_page_token=True)
         if unified:
             base['pages_enabled'] = True
-        cfg = _purpose_config(_apply_engine(base, engine, deepseek), start_purpose)
+        try:
+            cfg = _purpose_config(_apply_engine(base, engine, deepseek), start_purpose)
+        except RuntimeError:
+            # 第二模型未配置 Key 时不阻断手机扫码手写配对；点击识别时由 _phone_config 正常校验提示。
+            cfg = _purpose_config(dict(base), start_purpose)
+        evict_sid = None
+        with _lock:
+            if len(_sessions) >= 4:
+                now = time.monotonic()
+                stale = []
+                for old_sid, old_entry in _sessions.items():
+                    app_obj = old_entry['server'].app
+                    with app_obj.ws_lock:
+                        has_pc_ws = any(cid == '__pc_monitor__' for _, cid in app_obj.ws_clients.values())
+                    idle_s = now - old_entry['seen']
+                    if not has_pc_ws and idle_s > 600:
+                        stale.append((idle_s, old_sid))
+                if stale:
+                    stale.sort(reverse=True)
+                    evict_sid = stale[0][1]
+                else:
+                    raise ValueError('手机连接过多，请先关闭其他编辑框后重试')
+        if evict_sid:
+            _close(evict_sid)
         with _lock:
             if len(_sessions) >= 4:
                 raise ValueError('手机连接过多，请先关闭其他编辑框后重试')

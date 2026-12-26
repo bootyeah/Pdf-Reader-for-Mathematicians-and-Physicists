@@ -86,6 +86,15 @@
 
         // 注意：原有的 saveHistory 函数被彻底删除，其逻辑已被融入 performAction 的增量追踪中！
 
+        function rehydrateMindMapAliases(map) {
+            if (!map || typeof map !== 'object' || !Array.isArray(map.pages) || !map.pages.length) return;
+            const activePage = map.pages.find(p => p && p.id === map.activePageId) || map.pages[0];
+            if (!activePage || !Array.isArray(activePage.nodes)) return;
+            activePage.root = activePage.nodes[0] || null;
+            map.nodes = activePage.nodes;
+            map.root = activePage.root;
+        }
+
         function applyHistoryDelta(delta) {
             if (!delta) return;
             Object.keys(delta).forEach(k => {
@@ -97,6 +106,7 @@
                         delete state.annotations[k];
                     } else {
                         state.annotations[k] = parsed;
+                        if (k === 'mindmap') rehydrateMindMapAliases(parsed);
                     }
                 }
             });
@@ -109,6 +119,7 @@
                     || Boolean((step.backward && 'mindmap' in step.backward) || (step.forward && 'mindmap' in step.forward));
                 if (step.type === 'FULL') {
                     state.annotations = JSON.parse(step.data);
+                    if (state.annotations?.mindmap) rehydrateMindMapAliases(state.annotations.mindmap);
                 } else {
                     applyHistoryDelta(step.backward);
                 }
@@ -131,6 +142,7 @@
                     || Boolean((step.backward && 'mindmap' in step.backward) || (step.forward && 'mindmap' in step.forward));
                 if (step.type === 'FULL') {
                     state.annotations = JSON.parse(step.data);
+                    if (state.annotations?.mindmap) rehydrateMindMapAliases(state.annotations.mindmap);
                 } else {
                     applyHistoryDelta(step.forward);
                 }
@@ -300,7 +312,6 @@
             }
             if (isStale()) return;
             state.fingerprint = session.fingerprint = fingerprint;
-            showRecoveryButton(fingerprint);
             if (!isAnnotationTable(embeddedAnnos)) embeddedAnnos = {};
             if (typeof isPageGridTable === 'function' && !isPageGridTable(embeddedGrids)) embeddedGrids = {};
 
@@ -371,7 +382,11 @@
             Object.assign(restoredGrids, liveEditsBeforeRestore);
             state.pageGrids = restoredGrids;
             if (Object.keys(state.pageGrids).length > 0) {
-                state.pagesRendered.forEach(pageNum => {
+                const mountedPages = new Set(state.pagesRendered);
+                if (typeof pageWrappers !== 'undefined' && pageWrappers?.keys) {
+                    for (const p of pageWrappers.keys()) mountedPages.add(p);
+                }
+                mountedPages.forEach(pageNum => {
                     if (state.pageGrids[pageNum]) window.PageAutoGrid?.refreshPageTextLayer?.(pageNum);
                 });
             }
@@ -400,6 +415,7 @@
             restoreAnnotationsPreservingEdits(cleanAnnosMap(restored));
             updateCrossPageArrows();
             state.annotationsLoading = false;
+            showRecoveryButton(fingerprint);
 
             if (state.annotations['settings'] && typeof state.annotations['settings'].pageOffset === 'number') {
                 state.pageOffset = state.annotations['settings'].pageOffset;
@@ -419,8 +435,12 @@
 
             updateSidebar();
 
-            // 4. 时空空降：在当前用户正看着的（已渲染的）页面上，瞬间叠加批注！
-            state.pagesRendered.forEach(pageNum => {
+            // 4. 时空空降：在当前用户正看着的所有已挂载页面上，瞬间叠加批注！
+            const pagesToAnnotate = new Set(state.pagesRendered);
+            if (typeof pageWrappers !== 'undefined' && pageWrappers?.keys) {
+                for (const p of pageWrappers.keys()) pagesToAnnotate.add(p);
+            }
+            pagesToAnnotate.forEach(pageNum => {
                 renderAnnotations(pageNum);
             });
             window.MindMap?.onAnnotationsLoaded?.();
@@ -651,10 +671,17 @@
             }
         }
 
+        let recoveringConflict = false;
         recoveryButton?.addEventListener('click', async () => {
+            if (recoveringConflict) return;
             const session = draftSession;
+            if (state.annotationsLoading) {
+                try { await state.annotationsReady; } catch (_) {}
+                if (session !== draftSession || state.annotationsLoading) return;
+            }
             if (session.conflict) return alert('请先重新打开文档，加载其他窗口保存的版本。');
             const key = 'pdf_conflicts_' + session.fingerprint;
+            recoveringConflict = true;
             try {
                 const branches = await localforage.getItem(key) || {};
                 for (const [id, branch] of Object.entries(branches)) {
@@ -665,12 +692,12 @@
                         const { __readerLocalState: meta, ...incoming } = branch.annos;
                         window.MindMap?.commitActiveEdit?.();
                         if (state.isEditingNote) commitNoteEdit();
-                        performAction(() => applyAnnotationChanges(state.annotations, JSON.parse(meta.base || '{}'), incoming));
+                        performAction(() => applyAnnotationChanges(state.annotations, JSON.parse(meta?.base || '{}'), incoming));
                         window.MindMap?.onAnnotationsLoaded?.();
                     }
                     if (branch.grids) {
                         const { __readerLocalState: meta, ...incoming } = branch.grids;
-                        const base = JSON.parse(meta.base || '{}');
+                        const base = JSON.parse(meta?.base || '{}');
                         for (const n of new Set([...Object.keys(base), ...Object.keys(incoming)])) {
                             if (JSON.stringify(incoming[n]) === JSON.stringify(base[n])) continue;
                             if (incoming[n]) state.pageGrids[n] = incoming[n];
@@ -691,6 +718,7 @@
                 }
                 if (session === draftSession) showRecoveryButton(session.fingerprint);
             } catch (error) { alert('冲突草稿仍保留在本机。' + error.message); }
+            finally { recoveringConflict = false; }
         });
 
         async function writeDraft(key, { snapshot, session, kind, file }) {
@@ -720,7 +748,9 @@
                 }
                 // An unedited reopen must not advance the revision or steal
                 // ownership from a tab that is still editing the same draft.
-                if (prior && prior.unsaved === meta.unsaved && prior.base === meta.base) {
+                // Skip expensive double JSON.stringify when this session already owns an active dirty draft.
+                const isOwnActiveDirty = Boolean(prior && prior.revision === session[kind] && meta.unsaved && prior.unsaved && prior.base === meta.base);
+                if (!isOwnActiveDirty && prior && prior.unsaved === meta.unsaved && prior.base === meta.base) {
                     delete previous.__readerLocalState;
                     const { __readerLocalState, ...data } = snapshot;
                     if (JSON.stringify(previous) === JSON.stringify(data)) return;

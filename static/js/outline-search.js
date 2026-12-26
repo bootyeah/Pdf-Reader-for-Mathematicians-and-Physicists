@@ -29,18 +29,19 @@
                                 order
                             });
                             outlineMapNeedsSort = true;
-                            if (!outlineMapSortFrame) {
-                                outlineMapSortFrame = requestAnimationFrame(() => {
-                                    outlineMapSortFrame = 0;
-                                    if (state.loadToken !== loadToken || state.pdfDoc !== pdfDoc) return;
-                                    updateCurrentOutline();
-                                });
-                            }
                         } catch (_) { /* 解析失败忽略 */ }
                     }));
                 } finally {
                     outlineDestPumping = false;
-                    if (outlineDestQueue.length > 0) pumpOutlineDestQueue();
+                    if (outlineDestQueue.length > 0) {
+                        pumpOutlineDestQueue();
+                    } else if (outlineMapNeedsSort && !outlineMapSortFrame) {
+                        // 队列解析完毕后一次性排序并高亮当前目录，避免每 12 条重复全表排序。
+                        outlineMapSortFrame = requestAnimationFrame(() => {
+                            outlineMapSortFrame = 0;
+                            updateCurrentOutline();
+                        });
+                    }
                 }
             }, 0);
         }
@@ -522,6 +523,9 @@
         els.searchPrev.addEventListener('click', () => navigateSearch(-1));
         // =========================================================================
 
+        const MAX_SEARCH_MATCHES = 5000;
+        let searchResultsTruncated = false;
+
         async function executeSearch() {
             const query = els.searchInput.value.trim().toLowerCase();
             if (!query || !state.pdfDoc) return;
@@ -533,6 +537,7 @@
             state.searchMatches = [];
             state.searchQuery = query;
             state.currentMatchIndex = -1;
+            searchResultsTruncated = false;
             clearSearchHighlights();
             setSidebarMode('search');
             els.searchCount.textContent = '搜索中';
@@ -552,6 +557,10 @@
                 regex.lastIndex = 0;
                 let match, pageMatchIndex = 0;
                 while ((match = regex.exec(lower)) !== null) {
+                    if (state.searchMatches.length >= MAX_SEARCH_MATCHES) {
+                        searchResultsTruncated = true;
+                        break;
+                    }
                     state.searchMatches.push({ pageNum, pageMatchIndex: pageMatchIndex++,
                         snippet: fullText.substring(Math.max(0, match.index - 15), match.index + match[0].length + 15).replace(/\s+/g, ' ') });
                     if (pageMatchIndex % 256 === 0 && performance.now() - sliceStart >= 8) {
@@ -560,6 +569,7 @@
                         sliceStart = performance.now();
                     }
                 }
+                if (searchResultsTruncated) break;
                 if (performance.now() - lastRefresh >= 50) {
                     renderSearchSidebar();
                     els.searchCount.textContent = `0/${state.searchMatches.length}`;
@@ -607,12 +617,13 @@
                 list.append(header, host);
                 view = searchSidebarView = { header, host, count, rows: new Map(), matches: state.searchMatches };
             }
-            view.count.textContent = `检索结果 (${state.searchMatches.length})`;
+            view.count.textContent = `检索结果 (${state.searchMatches.length}${searchResultsTruncated ? '+' : ''})`;
             const scrollTop = Math.max(0, list.scrollTop - view.host.offsetTop);
             const start = Math.max(0, Math.floor(scrollTop / SEARCH_ROW_HEIGHT) - 3);
             const end = Math.min(state.searchMatches.length, start + Math.ceil(list.clientHeight / SEARCH_ROW_HEIGHT) + 7);
             setPdfStyle(view.host, 'height', state.searchMatches.length * SEARCH_ROW_HEIGHT + 'px');
             for (const [index, row] of view.rows) if (index < start || index >= end) { row.remove(); view.rows.delete(index); }
+            const query = state.searchQuery || els.searchInput.value.trim().toLowerCase();
             for (let index = start; index < end; index++) {
                 let row = view.rows.get(index);
                 if (!row) {
@@ -627,10 +638,10 @@
                     const snippet = document.createElement('div');
                     snippet.className = 'pdf-search-snippet';
                     snippet.title = match.snippet;
-                    const query = state.searchQuery || els.searchInput.value.trim().toLowerCase();
                     const text = '...' + match.snippet + '...';
+                    const lowerText = query ? text.toLowerCase() : '';
                     let from = 0, at;
-                    while (query && (at = text.toLowerCase().indexOf(query, from)) >= 0) {
+                    while (query && (at = lowerText.indexOf(query, from)) >= 0) {
                         snippet.append(document.createTextNode(text.slice(from, at)));
                         const mark = document.createElement('mark');
                         mark.textContent = text.slice(at, at + query.length);

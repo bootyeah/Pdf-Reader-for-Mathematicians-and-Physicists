@@ -17,6 +17,14 @@ _WARM_WINDOWS = {}       # warm_id -> (hwnd, pid)
 _ACTIVE_TOPMOST = {}     # hwnd -> pid
 
 
+def hidden_warm_hwnds():
+    """Return HWNDs of active/parked web-chat helper windows so the reader pin list skips them."""
+    with _LOCK:
+        out = {hwnd for hwnd, _pid in _WARM_WINDOWS.values() if hwnd}
+        out.update(hwnd for hwnd in _ACTIVE_TOPMOST if hwnd)
+        return out
+
+
 def _configure_extra_win32(ctypes, wintypes, user):
     if getattr(user, '_is_real_win32', None) is not True or getattr(user, '_web_chat_extra_ready', False):
         return

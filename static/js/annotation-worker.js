@@ -150,6 +150,7 @@ async function inflateBytes(rawU8) {
 }
 
 function decodePngPredictorJS(raw, columns, predictor) {
+    if (predictor > 1 && predictor < 10) return null; // TIFF Predictor 2 -> fall back to pdf-lib
     if (predictor < 10 || columns <= 0) return raw;
     const rowLen = columns + 1;
     if (raw.length % rowLen !== 0) return raw;
@@ -345,6 +346,11 @@ async function tryFastReadFromBlobTail(blob) {
 }
 
 function parseInfoDictLatin1(dictInner) {
+    // If an external PDF editor promoted any ReaderPro field to an indirect object (e.g. `42 0 R`),
+    // bail out to null so the worker falls back to pdf-lib and dereferences it cleanly instead of returning {}.
+    if (/\/ReaderPro(?:Annos|Grids|Fp)\s+\d+\s+\d+\s+R\b/.test(dictInner)) {
+        return null;
+    }
     const out = { tailParsed: true, fingerprint: '', annotations: {}, pageGrids: {} };
     const fpM = /\/ReaderProFp\s*<([0-9a-fA-F\s]+)>/.exec(dictInner);
     if (fpM) {
@@ -475,11 +481,25 @@ self.onmessage = async event => {
         const buffer = await resolveInputBuffer(msg);
         const doc = await PDFLib.PDFDocument.load(buffer, { ignoreEncryption: true });
         const info = doc.getInfoDict();
-        const fpObj = info.get(PDFLib.PDFName.of('ReaderProFp'));
+        const readInfoEntryText = (keyName) => {
+            let entry = info.get(PDFLib.PDFName.of(keyName));
+            if (entry && typeof doc.context?.lookup === 'function') entry = doc.context.lookup(entry);
+            if (!entry) return null;
+            if (entry instanceof PDFLib.PDFHexString || (typeof entry.value === 'string' && /^[0-9a-fA-F\s]*$/.test(entry.value) && !(entry instanceof PDFLib.PDFString))) {
+                return { kind: 'hex', value: entry.value };
+            }
+            if (typeof entry.asBytes === 'function') return { kind: 'bytes', value: entry.asBytes() };
+            if (typeof entry.value === 'string') return { kind: 'hex', value: entry.value };
+            return null;
+        };
+        const fpEntry = readInfoEntryText('ReaderProFp');
+        const fpVal = fpEntry?.kind === 'hex'
+            ? fpEntry.value.replace(/\s+/g, '')
+            : (fpEntry?.kind === 'bytes' ? new TextDecoder().decode(fpEntry.value).trim() : '');
         let fingerprint = '';
         if (includeIdentity) {
-            if (fpObj?.value && /^[a-f0-9]{32}$/i.test(fpObj.value)) {
-                fingerprint = fpObj.value.toLowerCase();
+            if (fpVal && /^[a-f0-9]{32}$/i.test(fpVal)) {
+                fingerprint = fpVal.toLowerCase();
             } else {
                 fingerprint = await readerDocumentFingerprint(doc);
             }
@@ -488,21 +508,25 @@ self.onmessage = async event => {
             }
         }
 
-        const obj = info.get(PDFLib.PDFName.of('ReaderProAnnos'));
+        const annoEntry = readInfoEntryText('ReaderProAnnos');
         let annotations = {};
         let annotationError;
         try {
-            if (obj?.value) {
-                annotations = decodeHexJson(obj.value);
+            if (annoEntry?.kind === 'hex' && annoEntry.value) {
+                annotations = decodeHexJson(annoEntry.value);
+            } else if (annoEntry?.kind === 'bytes' && annoEntry.value.length) {
+                annotations = JSON.parse(new TextDecoder().decode(annoEntry.value));
             }
         } catch (error) {
             annotationError = String(error.message || error);
         }
-        const gridObj = info.get(PDFLib.PDFName.of('ReaderProGrids'));
+        const gridEntry = readInfoEntryText('ReaderProGrids');
         let pageGrids = {};
         try {
-            if (gridObj?.value) {
-                pageGrids = decodeHexJson(gridObj.value);
+            if (gridEntry?.kind === 'hex' && gridEntry.value) {
+                pageGrids = decodeHexJson(gridEntry.value);
+            } else if (gridEntry?.kind === 'bytes' && gridEntry.value.length) {
+                pageGrids = JSON.parse(new TextDecoder().decode(gridEntry.value));
             }
         } catch (_) {}
 

@@ -302,6 +302,7 @@
             if (!response.ok) throw new Error('API 配置无法读取，请打开独立管理工具检查。');
             const cfg = await response.json();
             if (!cfg.model || !Array.isArray(cfg.models)) return;
+            const prevDefaultModel = MODELS[0]?.id;
             const changed = apiRevision !== cfg.revision;
             modelThinking = cfg.model_thinking || {};
             modelCapabilities = cfg.model_capabilities || {};
@@ -320,11 +321,12 @@
             if (isWeb(model)) {
                 if (!MODELS.some(m => m.id === model)) throw new Error('当前服务不支持网页版，请重启本目录阅读器。');
                 setModel(model);
-            } else if (changed) {
-                setModel(cfg.model);
-                setThinking(isThinkingModeEnabled(modelThinking[model] || cfg.thinking));
             } else if (!MODELS.some(function (m) { return m.id === model; })) {
                 setModel(cfg.model);
+                setThinking(isThinkingModeEnabled(modelThinking[model] || cfg.thinking));
+            } else if (changed && model === prevDefaultModel) {
+                setModel(cfg.model);
+                setThinking(isThinkingModeEnabled(modelThinking[model] || cfg.thinking));
             } else {
                 syncThinkingAvailability();
             }
@@ -562,23 +564,31 @@
 
     function inlineMarkdown(text, tokens) {
         const codes = [];
+        const stash = function (fragment) {
+            codes.push(fragment);
+            return '\u0000DSCODE' + (codes.length - 1) + '\u0000';
+        };
         const html = escapeHtml(text)
             // 行内代码：先占位，免得里面的 * _ 被当成强调符
             .replace(/`([^`]+)`/g, function (m, code) {
-                codes.push('<code class="ds-code-inline">' + restoreMath(code, tokens, true) + '</code>');
-                return '\u0000DSCODE' + (codes.length - 1) + '\u0000';
+                return stash('<code class="ds-code-inline">' + restoreMath(code, tokens, true) + '</code>');
             })
             .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, function (m, alt, src) {
                 const safeSrc = restoreMath(src, tokens, true);
                 const safeAlt = restoreMath(alt, tokens, true);
-                return /^(https?:|data:image\/)/i.test(safeSrc)
-                    ? '<img class="ds-chat-img" src="' + safeSrc + '" alt="' + safeAlt + '">'
-                    : m;
+                if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(safeSrc)) {
+                    return stash('<img class="ds-chat-img" src="' + safeSrc + '" alt="' + safeAlt + '">');
+                }
+                if (/^https?:\/\//i.test(safeSrc)) {
+                    // Never auto-fetch arbitrary http(s) URLs via <img> (prevents same-origin CSRF & external leaks).
+                    return stash('<a href="' + safeSrc + '" target="_blank" rel="noreferrer">' + (safeAlt || safeSrc) + '</a>');
+                }
+                return m;
             })
             .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (m, label, href) {
                 const safeHref = restoreMath(href, tokens, true);
                 return /^(https?:|mailto:)/i.test(safeHref)
-                    ? '<a href="' + safeHref + '" target="_blank" rel="noreferrer">' + label + '</a>'
+                    ? stash('<a href="' + safeHref + '" target="_blank" rel="noreferrer">' + label + '</a>')
                     : label;
             })
             .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
@@ -828,11 +838,12 @@
     function renderMathIn(el) {
         if (!el) return;
         try {
-            if (window.renderMathInElement) {
+            const renderFn = window.renderMathInElementCached || window.renderMathInElement;
+            if (renderFn) {
                 // 已由 tokenizeMath 预渲染并标记 ds-math-rendered 的公式会被 ignoredClasses O(1) 跳过；仅在仍含潜在未分词分隔符时扫描
                 const text = el.textContent || '';
                 if (text.indexOf('$') === -1 && text.indexOf('\\(') === -1 && text.indexOf('\\[') === -1) return;
-                renderMathInElement(el, MATH_OPTIONS);
+                renderFn(el, MATH_OPTIONS);
             }
         } catch (e) { /* KaTeX 渲染异常时保留原 HTML 内容 */ }
     }
@@ -1362,6 +1373,10 @@
             const bubble = wrap.querySelector('.ds-bubble');
             if (bubble) renderUserBubble(bubble, newText, imgs);
         } else {
+            // Editing assistant text invalidates its original reasoning_content.
+            delete entry.reasoning_content;
+            const reasoningEl = wrap.querySelector('.ds-reasoning');
+            if (reasoningEl) reasoningEl.remove();
             const contentEl = wrap.querySelector('.ds-content');
             if (contentEl) paintMessageBody(contentEl, newText, {});
         }
@@ -1451,7 +1466,8 @@
                 scheduleScroll(false);
             });
         };
-        const minGap = (state.text.length + state.reasoning.length) > 2000 ? 48 : 0;
+        const totalLen = state.text.length + state.reasoning.length;
+        const minGap = totalLen > 4000 ? 110 : (totalLen > 1200 ? 64 : 16);
         const wait = minGap > 0 && state.lastPaintAt ? Math.max(0, minGap - (performance.now() - state.lastPaintAt)) : 0;
         if (wait > 0) {
             state.renderTimer = setTimeout(flush, wait);
@@ -1475,12 +1491,15 @@
     // 把当前累积的文本铺进气泡：思考块（若有）在上，正文在下
     function paintStream(state) {
         if (state.headEl && state.reasoning && state.renderedReasoningLen !== state.reasoning.length) {
-            state.renderedReasoningLen = state.reasoning.length;
+            const now = performance.now();
             state.headEl.style.display = '';
             state.headEl._rawReasoning = state.reasoning;
             if (state.headEl.classList.contains('collapsed')) {
+                state.renderedReasoningLen = state.reasoning.length;
                 state.headEl._reasoningDirty = true;
-            } else {
+            } else if (!state.lastReasoningPaintAt || now - state.lastReasoningPaintAt >= 150 || state.text) {
+                state.lastReasoningPaintAt = now;
+                state.renderedReasoningLen = state.reasoning.length;
                 renderReasoningBodyNow(state.headEl, state.reasoning);
             }
         }
@@ -1516,6 +1535,10 @@
         const retry = el.bubble.querySelector('.ds-chat-retry');
         if (retry) {
             retry.addEventListener('click', function () {
+                if (streaming || webSync) {
+                    flashHint('正在生成回答或同步模型，请先停止后再重试');
+                    return;
+                }
                 el.wrap.remove();
                 if (typeof retryAction === 'function') retryAction();
                 else if (retryAction) send(retryAction, []);
@@ -1529,23 +1552,36 @@
     // =========================================================================
     function saveState() {
         if (!panel || restoringState) return;
+        const base = {
+            left: panel ? panel.style.left : '',
+            top: panel ? panel.style.top : '',
+            width: panel ? panel.style.width : '',
+            height: panel ? panel.style.height : '',
+            model: model,
+            apiRevision: apiRevision,
+            webSettings: webSettings,
+            thinking: thinking,
+            fontScale: fontScale
+        };
+        const fullHistory = history.slice(-MAX_HISTORY).map(function (m) {
+            return storedEntry(m, false);
+        }).filter(function (m) { return m.content; });
         try {
-            const data = {
-                left: panel ? panel.style.left : '',
-                top: panel ? panel.style.top : '',
-                width: panel ? panel.style.width : '',
-                height: panel ? panel.style.height : '',
-                model: model,
-                apiRevision: apiRevision,
-                webSettings: webSettings,
-                thinking: thinking,
-                fontScale: fontScale,
-                // 只存纯文本历史（图片 data URL 体积太大，绝不写进 localStorage）
-                history: history.slice(-MAX_HISTORY).map(function (m) {
-                    return storedEntry(m);
-                }).filter(function (m) { return m.content; })
-            };
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.assign({}, base, { history: fullHistory })));
+            return;
+        } catch (e) { /* QuotaExceededError: drop reasoning_content first, then trim older turns */ }
+        try {
+            const compactHistory = history.slice(-MAX_HISTORY).map(function (m) {
+                return storedEntry(m, true);
+            }).filter(function (m) { return m.content; });
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.assign({}, base, { history: compactHistory })));
+            return;
+        } catch (e) { /* try smaller slice */ }
+        try {
+            const tinyHistory = history.slice(-6).map(function (m) {
+                return storedEntry(m, true);
+            }).filter(function (m) { return m.content; });
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.assign({}, base, { history: tinyHistory })));
         } catch (e) { /* 存储不可用时静默 */ }
     }
 
@@ -1622,15 +1658,20 @@
         restoringState = false;
     }
 
-    function storedEntry(m) {
+    function storedEntry(m, omitReasoning) {
         let text = typeof m.content === 'string' ? m.content : getEntryText(m);
         if (!text && Array.isArray(m.content) && m.content.some(function (p) { return p && p.type === 'image_url'; })) {
             text = '[图片]';
         }
         const entry = { role: m.role, content: text };
         if (m.role === 'assistant') {
-            for (const key of ['reasoning_content', '_reader_model']) {
-                if (typeof m[key] === 'string') entry[key] = m[key];
+            if (typeof m._reader_model === 'string') entry._reader_model = m._reader_model;
+            const cap = m._reader_model ? modelCapabilities[m._reader_model] : null;
+            const needReasoning = !omitReasoning && (!cap || cap.retain_reasoning !== false);
+            if (needReasoning && typeof m.reasoning_content === 'string' && m.reasoning_content) {
+                entry.reasoning_content = m.reasoning_content.length > 32768
+                    ? m.reasoning_content.slice(0, 32768)
+                    : m.reasoning_content;
             }
         }
         return entry;
@@ -1661,6 +1702,7 @@
             history = [];
             clearBody();
             showWelcome();
+            releaseWarmSession();
             saveState();
         });
         thinkingBtn.addEventListener('click', function (e) {
@@ -3585,6 +3627,10 @@
     // =========================================================================
     function submit() {
         const text = inputEl.value.trim();
+        if (pendingImages > 0) {
+            flashHint('图片仍在读取中，请稍候片刻再发送');
+            return;
+        }
         if (!text && !attachments.length) return;
         if (webSync) { flashHint('正在同步模型，可点同步按钮取消'); return; }
         // 正在生成时不要把用户敲的字吞掉：提示他先停一下，输入原样留在框里
@@ -3592,6 +3638,7 @@
             flashHint('正在生成回答，先点停止或等它说完');
             return;
         }
+        if (modelMenu) modelMenu.classList.remove('show');
         if (cropModalOpen) closeImageCropModal();
         if (pdfPickerOpen) closePdfPicker();
         const images = attachments.slice();
@@ -3610,6 +3657,7 @@
 
     function setStreaming(on, hasError) {
         streaming = on;
+        if (on && modelMenu) modelMenu.classList.remove('show');
         lockWebBar();
         sendBtn.style.display = on ? 'none' : '';
         stopBtn.style.display = on ? '' : 'none';
@@ -3687,12 +3735,50 @@
                     state.localImages && state.localImages.size ? { local_files: true } : null
                 )
                 : undefined;
+            // Cap cumulative images across multi-turn history to prevent OOM / 413 payload bloat while keeping newest attachments intact.
+            const wireMessages = (function buildWireHistory(list) {
+                const MAX_TOTAL_IMGS = 8;
+                const MAX_TOTAL_CHARS = 24 * 1024 * 1024;
+                let usedImgs = 0;
+                let usedChars = 0;
+                const out = new Array(list.length);
+                for (let i = list.length - 1; i >= 0; i--) {
+                    const entry = list[i];
+                    if (!entry || !Array.isArray(entry.content)) {
+                        out[i] = entry;
+                        continue;
+                    }
+                    const kept = [];
+                    let omittedCount = 0;
+                    for (let j = entry.content.length - 1; j >= 0; j--) {
+                        const part = entry.content[j];
+                        if (part && part.type === 'image_url') {
+                            const url = String(part.image_url?.url || '');
+                            if (usedImgs < MAX_TOTAL_IMGS && (usedChars + url.length <= MAX_TOTAL_CHARS || i === list.length - 1)) {
+                                usedImgs++;
+                                usedChars += url.length;
+                                kept.push(part);
+                            } else {
+                                omittedCount++;
+                            }
+                        } else if (part) {
+                            kept.push(part);
+                        }
+                    }
+                    kept.reverse();
+                    if (omittedCount > 0 && !kept.some(p => p.type === 'text')) {
+                        kept.push({ type: 'text', text: `[已省略 ${omittedCount} 张较早历史图片]` });
+                    }
+                    out[i] = Object.assign({}, entry, { content: kept });
+                }
+                return out;
+            })(history);
             const resp = await fetch(API_URL, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 signal: abortController.signal,
                 body: JSON.stringify({
-                    messages: history,
+                    messages: wireMessages,
                     model: reqModel,
                     stream: true,
                     thinking: reqThinking,

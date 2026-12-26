@@ -57,13 +57,29 @@
             this.bindEvents();
         }
 
+        _computeSnippetListStamp(rawList) {
+            let stamp = `${rawList.length}`;
+            for (let i = 0; i < rawList.length; i++) {
+                const s = rawList[i];
+                if (!s) continue;
+                const trig = s.trigger instanceof RegExp ? `/${s.trigger.source}/${s.trigger.flags}` : String(s.trigger ?? '');
+                const repl = typeof s.replacement === 'function' ? '[fn]' : String(s.replacement ?? '');
+                stamp += `\x1e${s.enabled === false ? 0 : (s.enabled ? 1 : 2)}:${s.priority || 0}:${s.options || ''}:${s.is_regex ? 1 : 0}:${s.regex_flags || ''}:${trig}\x1f${repl}`;
+            }
+            return stamp;
+        }
+
         _compileSnippets(rawList) {
-            const canCache = !this._snippetsFn && Array.isArray(rawList);
+            const canCache = Array.isArray(rawList);
+            const cacheKey = this._onlyEnabled ? 'enabled' : 'all';
+            const dynamicStamp = (canCache && this._snippetsFn) ? this._computeSnippetListStamp(rawList) : null;
             if (canCache) {
                 const cachedByMode = COMPILED_SNIPPETS_CACHE.get(rawList);
-                const cacheKey = this._onlyEnabled ? 'enabled' : 'all';
                 const hit = cachedByMode && cachedByMode[cacheKey];
-                if (hit && hit.len === rawList.length && hit.first === rawList[0] && hit.last === rawList[rawList.length - 1]) {
+                if (hit && hit.len === rawList.length
+                    && (dynamicStamp !== null
+                        ? hit.stamp === dynamicStamp
+                        : (hit.first === rawList[0] && hit.last === rawList[rawList.length - 1]))) {
                     return hit.compiled;
                 }
             }
@@ -117,10 +133,11 @@
                     cachedByMode = {};
                     COMPILED_SNIPPETS_CACHE.set(rawList, cachedByMode);
                 }
-                cachedByMode[this._onlyEnabled ? 'enabled' : 'all'] = {
+                cachedByMode[cacheKey] = {
                     len: rawList.length,
                     first: rawList[0],
                     last: rawList[rawList.length - 1],
+                    stamp: dynamicStamp,
                     compiled
                 };
             }
@@ -260,8 +277,10 @@
         findMatchingSnippet(textBefore, manualTab = false) {
             const ctx = this.getContextMode(textBefore);
             if (ctx.inTextCommand) return null;
-            if (this.RE_BEGIN_END_ARG.test(textBefore)) return null;
-            const inBackslashCmd = this.RE_ODD_BACKSLASH_CMD.test(textBefore);
+            // All regex/suffix triggers match at the end of textBefore; slice tail to avoid O(N) full-document regex scans per keystroke.
+            const tail = textBefore.length > 96 ? textBefore.slice(-96) : textBefore;
+            if (this.RE_BEGIN_END_ARG.test(tail)) return null;
+            const inBackslashCmd = this.RE_ODD_BACKSLASH_CMD.test(tail);
 
             const snippets = this.getSnippets();
             for (const snip of snippets) {
@@ -278,7 +297,7 @@
                 if (snip._isRegex) {
                     const regex = snip._compiledRegex;
                     if (!regex) continue;
-                    const matchResult = textBefore.match(regex);
+                    const matchResult = tail.match(regex);
                     if (!matchResult) continue;
                     if (snip._isAutoSpace) {
                         const candidate = (matchResult[1] || '') + (matchResult[2] || '');
@@ -287,8 +306,8 @@
                     return { snip, matchResult, matchLength: matchResult[0].length };
                 } else {
                     const trig = String(snip.trigger || '');
-                    if (!trig || !textBefore.endsWith(trig)) continue;
-                    const prefix = textBefore.slice(0, -trig.length);
+                    if (!trig || !tail.endsWith(trig)) continue;
+                    const prefix = tail.slice(0, -trig.length);
                     if (!snip._expectsBackslash && this.RE_ODD_TRAILING_BACKSLASH.test(prefix)) continue;
                     if ((trig === '(' || trig === '[' || trig === '{') && this.RE_DELIMITER_MODIFIER.test(prefix)) continue;
                     if (opts.includes('w')) {

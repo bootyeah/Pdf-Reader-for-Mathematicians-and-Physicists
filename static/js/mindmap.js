@@ -42,9 +42,9 @@
         didPanMove = rightPanMoved = suppressPanClick = false;
         updateCanvasCursor();
     }
-    // 仅用于视图排版，不写入批注；撤销、保存仍沿用原始树与连线模型。
-    let convergenceLayouts = [];
-    // 规范化缓存、DOM 脏标记、SVG 预览上下文缓存与公式 HTML 缓存
+    // 按导图页 ID 缓存运行期视口状态（panX / panY / zoom），避免平移缩放污染 state.annotations['mindmap'] 导致误判未保存
+    const pageViewportCache = new Map();
+    // 规范化缓存、DOM 脏标记与公式 HTML 缓存
     let _lastNormalizedMindmapData = null;
     let _lastNormalizedPageCount = -1;
     let _lastNormalizedActivePageId = null;
@@ -57,7 +57,6 @@
     let _lastHighlightedPdfPage = -1;
     let _lastHighlightedRenderRef = null;
     let _lastHighlightedActivePageVal = undefined;
-    let _svgLayoutCache = null;
     const _nodeContentHtmlCache = new Map();
     const MAX_NODE_CONTENT_CACHE = 500;
 
@@ -77,17 +76,18 @@
     let reparentMouseX = 0;
     let reparentMouseY = 0;
 
-    // 罗马数字辅助（用于主链编号：主链 I, II, III...）
-    const ROMAN_NUMS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
-    function toRoman(num) {
-        return ROMAN_NUMS[num] || String(num + 1);
-    }
-
-    function escapeMindMapText(text) {
-        return String(text).replace(/[&<>"']/g, char => ({
-            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-        }[char]));
-    }
+    // 纯数据与图遍历工具（来自 mindmap-model.js）
+    const MM = window.MindMapModel;
+    const {
+        toRoman,
+        escapeMindMapText,
+        isMindMapPlaceholderText,
+        migrateLegacyLateralNode,
+        countNodesInSingle,
+        isNodeInSubtree,
+        collectSubtreeIds,
+        wouldCreateConvergeCycle
+    } = MM;
 
     // DOM 元素缓存
     let _cachedEls = null;
@@ -126,7 +126,8 @@
     // 1. 数据存取与多主链 + 自由分支合并模型规范
     // ==========================================
 
-    // 数学理论角色体系标签库
+    // 数学理论角色体系标签库（供节点徽标与命令栏角色抽屉共用）
+    const DOCK_TAG_TRAY_LABELS = { title: '数学理论角色', clear: '清除角色' };
     const MATH_TAGS = {
         axiom: { label: '公理', color: 'amber', icon: 'ph-compass' },
         def: { label: '定义', color: 'blue', icon: 'ph-bookmark-simple' },
@@ -139,182 +140,20 @@
         counter: { label: '反例', color: 'rose', icon: 'ph-warning' }
     };
 
-    const MINDMAP_PLACEHOLDER_TEXTS = new Set([
-        '新节点', '新建子节点', '新建同级', '进一步子节点', '推演结论', '未命名节点',
-        '主逻辑分支 1', '主逻辑分支 2', '论证细节 / 辅助引理', '汇合定理 / 综合结论',
-        '并行支线 1', '并行支线 2', '核心主题 / 总定理体系', '§1 核心概念与起点'
-    ]);
-
-    function isMindMapPlaceholderText(text) {
-        if (!text) return true;
-        return MINDMAP_PLACEHOLDER_TEXTS.has(text) ||
-            /^§\d+\s+主干推演阶段/.test(text) ||
-            /^并行分支\s+[A-Z]$/.test(text) ||
-            /^主链\s+[IVX\d]+：/.test(text);
-    }
-
     function createDefaultRootNode(customText = null) {
-        const now = Date.now();
-        const rand = Math.random().toString(36).slice(2, 6);
-        return {
-            id: 'mm_root_' + now + '_' + rand,
-            text: customText || (state.fileName ? state.fileName.replace(/\.pdf$/i, '') : '主链 I：核心理论脉络'),
-            page: null, // 默认无关联页面
-            collapsed: false,
-            mergeTo: [],
-            children: [],
-            branches: []
-        };
+        return MM.createDefaultRootNode(customText, state.fileName || '');
     }
 
     function createDefaultMindMapPage(index = 0, options = {}) {
-        const now = Date.now();
-        const rand = Math.random().toString(36).slice(2, 6);
-        const pageNum = index + 1;
-        const defaultRootTitle = index === 0
-            ? (state.fileName ? state.fileName.replace(/\.pdf$/i, '') : '主链 I：核心理论脉络')
-            : `第 ${pageNum} 页：核心理论脉络`;
-        const rootNode = options.root || createDefaultRootNode(options.rootText || defaultRootTitle);
-        const nodes = Array.isArray(options.nodes) && options.nodes.length > 0 ? options.nodes : [rootNode];
-        const pdfPage = (options.page && Number(options.page) > 0) ? parseInt(options.page, 10) : null;
-        return {
-            id: options.id || ('mm_page_' + now + '_' + rand),
-            title: (typeof options.title === 'string' && options.title.trim()) ? options.title.trim() : `第 ${pageNum} 页`,
-            page: pdfPage, // 导图页绑定的 PDF 页码（默认 null，与节点一致）
-            zoom: Number.isFinite(Number(options.zoom)) ? Number(options.zoom) : 1.0,
-            panX: Number.isFinite(Number(options.panX)) ? Number(options.panX) : null,
-            panY: Number.isFinite(Number(options.panY)) ? Number(options.panY) : null,
-            root: nodes[0],
-            nodes: nodes
-        };
+        return MM.createDefaultMindMapPage(index, options, state.fileName || '');
     }
 
-    // 将旧版非主干节点的横向并行分支 (branches / convergeChildren) 一次性规范化迁移至统一的 children + convergeTo 模型
-    function migrateLegacyLateralNode(node) {
-        if (!node || typeof node !== 'object') return node;
-        if (Array.isArray(node.children)) {
-            node.children.forEach(ch => migrateLegacyLateralNode(ch));
-        }
-        const tracks = Array.isArray(node.branches)
-            ? node.branches.filter(t => Array.isArray(t) && t.length > 0)
-            : [];
-        const convList = Array.isArray(node.convergeChildren)
-            ? node.convergeChildren.filter(Boolean)
-            : [];
-        if (!tracks.length && !convList.length) {
-            if ('convergeChildren' in node) delete node.convergeChildren;
-            return node;
-        }
-        if (!Array.isArray(node.children)) node.children = [];
-        const trackTails = [];
-        for (const track of tracks) {
-            let prevTail = null;
-            for (let i = 0; i < track.length; i++) {
-                const step = track[i];
-                if (!step) continue;
-                const stepTail = migrateLegacyLateralNode(step);
-                if (i === 0) {
-                    if (!node.children.some(c => c && c.id === step.id)) node.children.push(step);
-                } else if (prevTail) {
-                    if (!Array.isArray(prevTail.children)) prevTail.children = [];
-                    if (!prevTail.children.some(c => c && c.id === step.id)) prevTail.children.push(step);
-                }
-                prevTail = stepTail || step;
-            }
-            if (prevTail) trackTails.push(prevTail);
-        }
-        let effectiveTail = trackTails.length === 1 ? trackTails[0] : node;
-        if (convList.length > 0) {
-            let convTail = null;
-            for (let i = 0; i < convList.length; i++) {
-                const cNode = convList[i];
-                const tail = migrateLegacyLateralNode(cNode);
-                if (i > 0 && convTail) {
-                    if (!Array.isArray(convTail.children)) convTail.children = [];
-                    if (!convTail.children.some(c => c && c.id === cNode.id)) convTail.children.push(cNode);
-                }
-                convTail = tail || cNode;
-            }
-            const convHead = convList[0];
-            if (trackTails.length > 0 && node.forkConverge !== false) {
-                const leadTail = trackTails[0];
-                if (!Array.isArray(leadTail.children)) leadTail.children = [];
-                if (!leadTail.children.some(c => c && c.id === convHead.id)) leadTail.children.push(convHead);
-                for (let t = 1; t < trackTails.length; t++) {
-                    const otherTail = trackTails[t];
-                    if (otherTail.id === convHead.id) continue;
-                    if (!Array.isArray(otherTail.convergeTo)) otherTail.convergeTo = [];
-                    if (!otherTail.convergeTo.includes(convHead.id)) otherTail.convergeTo.push(convHead.id);
-                }
-            } else if (!node.children.some(c => c && c.id === convHead.id)) {
-                node.children.push(convHead);
-            }
-            effectiveTail = convTail || convHead;
-        }
-        node.branches = [];
-        delete node.convergeChildren;
-        delete node.forkConverge;
-        return effectiveTail;
-    }
-
-    function migrateLegacySpineNode(node, isChainRoot) {
-        if (!node || typeof node !== 'object') return;
-        if (Array.isArray(node.convergeChildren) && node.convergeChildren.length > 0) {
-            if (!Array.isArray(node.children)) node.children = [];
-            node.convergeChildren.forEach(c => {
-                if (c && !node.children.some(ex => ex && ex.id === c.id)) node.children.push(c);
-            });
-        }
-        if ('convergeChildren' in node) delete node.convergeChildren;
-        if (Array.isArray(node.branches)) {
-            node.branches.forEach(track => {
-                if (Array.isArray(track)) track.forEach(bn => migrateLegacySpineNode(bn, false));
-            });
-        }
-        if (Array.isArray(node.children)) {
-            node.children.forEach(ch => {
-                if (isChainRoot) migrateLegacySpineNode(ch, false);
-                else migrateLegacyLateralNode(ch);
-            });
-        }
-    }
-
-    function normalizeChainNodes(container) {
-        if (!container || typeof container !== 'object') return;
-        if (!Array.isArray(container.nodes) || container.nodes.length === 0) {
-            container.nodes = container.root ? [container.root] : [createDefaultRootNode()];
-        }
-        // JSON 快照会将 root 与 nodes[0] 反序列化为两个对象。
-        // 用持久化 ID 恢复别名，不能用对象引用判断是否是另一条主链。
-        if (container.root && !container.nodes.some(node => node && node.id === container.root.id)) {
-            container.nodes.unshift(container.root);
-        }
-        const seen = new Set();
-        const uniqueNodes = container.nodes.filter(node => {
-            if (!node || seen.has(node.id)) return false;
-            seen.add(node.id);
-            return true;
-        });
-        // 查找/移动节点会持有 nodes 列表引用；正常读取不能替换该数组。
-        if (uniqueNodes.length !== container.nodes.length) container.nodes = uniqueNodes;
-        if (container.nodes.length === 0) {
-            container.nodes.push(createDefaultRootNode());
-        }
-        container.nodes.forEach(chainRoot => migrateLegacySpineNode(chainRoot, true));
-        container.root = container.nodes[0];
+    function normalizeChainNodes(container, forceMigrate = false) {
+        return MM.normalizeChainNodes(container, { fileName: state.fileName || '', forceMigrate });
     }
 
     function createDefaultMindMapData() {
-        const firstPage = createDefaultMindMapPage(0);
-        return {
-            version: 4,
-            activePageId: firstPage.id,
-            pages: [firstPage],
-            page: firstPage.page,
-            zoom: firstPage.zoom,
-            root: firstPage.root,
-            nodes: firstPage.nodes
-        };
+        return MM.createDefaultMindMapData(state.fileName || '');
     }
 
     function getMindMapData(options = {}) {
@@ -364,7 +203,7 @@
         _ephemeralMindmapData = null;
 
         if (!hasPages) {
-            normalizeChainNodes(data);
+            normalizeChainNodes(data, true);
             const firstPage = createDefaultMindMapPage(0, {
                 id: data.activePageId || ('mm_page_' + Date.now()),
                 page: (data.page && Number(data.page) > 0) ? parseInt(data.page, 10) : null,
@@ -372,6 +211,7 @@
                 root: data.root,
                 nodes: data.nodes
             });
+            data.version = 4;
             data.pages = [firstPage];
             data.activePageId = firstPage.id;
             data.page = firstPage.page;
@@ -422,22 +262,37 @@
         const activePage = data.pages.find(p => p.id === data.activePageId) || data.pages[0];
         data.activePageId = activePage.id;
 
-        const belongsToOtherPage = data.pages.some(other => other !== activePage && other.nodes === data.nodes);
-        if (!belongsToOtherPage && Array.isArray(data.nodes) && data.nodes.length > 0) {
-            normalizeChainNodes(data);
-            activePage.nodes = data.nodes;
-            activePage.root = data.root;
+        const needsLegacyMigration = !(Number(data.version) >= 4);
+
+        // Always treat activePage.nodes as the authoritative source whenever pages[] exists,
+        // preventing stale top-level data.nodes from overwriting merged/restored activePage nodes after JSON.parse.
+        if (Array.isArray(activePage.nodes) && activePage.nodes.length > 0) {
+            normalizeChainNodes(activePage, needsLegacyMigration);
+            data.nodes = activePage.nodes;
+            data.root = activePage.root;
+        } else if (Array.isArray(data.nodes) && data.nodes.length > 0) {
+            const belongsToOtherPage = data.pages.some(other => other !== activePage && other.nodes === data.nodes);
+            if (!belongsToOtherPage) {
+                normalizeChainNodes(data, needsLegacyMigration);
+                activePage.nodes = data.nodes;
+                activePage.root = data.root;
+            } else {
+                normalizeChainNodes(activePage, needsLegacyMigration);
+                data.nodes = activePage.nodes;
+                data.root = activePage.root;
+            }
         } else {
-            normalizeChainNodes(activePage);
+            normalizeChainNodes(activePage, needsLegacyMigration);
             data.nodes = activePage.nodes;
             data.root = activePage.root;
         }
 
         data.pages.forEach(p => {
             if (p !== activePage) {
-                normalizeChainNodes(p);
+                normalizeChainNodes(p, needsLegacyMigration);
             }
         });
+        if (needsLegacyMigration) data.version = 4;
 
         data.page = activePage.page;
         if (!Number.isFinite(Number(data.zoom))) {
@@ -510,177 +365,25 @@
         if (options.render !== false) renderTree();
     }
 
-    // 在单棵树（含纵向主干并行分支 branches 与子节点 children）内递归查找节点
-    function findNodeInSingleRoot(node, id) {
-        if (!node) return null;
-        if (node.id === id) return node;
-        if (Array.isArray(node.branches)) {
-            for (const track of node.branches) {
-                if (Array.isArray(track)) {
-                    for (const bNode of track) {
-                        const found = findNodeInSingleRoot(bNode, id);
-                        if (found) return found;
-                    }
-                }
-            }
-        }
-        if (Array.isArray(node.children)) {
-            for (const child of node.children) {
-                const found = findNodeInSingleRoot(child, id);
-                if (found) return found;
-            }
-        }
-        return null;
-    }
-
-    // 树与多主链全局遍历查找
+    // 树与多主链遍历查询委托至 mindmap-model.js
     function findNodeInTree(rootOrData, id) {
         if (!id) return null;
         if (rootOrData && Array.isArray(rootOrData.nodes)) {
-            for (const chainRoot of rootOrData.nodes) {
-                const found = findNodeInSingleRoot(chainRoot, id);
-                if (found) return found;
-            }
-            return null;
+            return MM.findNodeInTree(rootOrData, id, null);
         }
-        const primaryRoot = (rootOrData && rootOrData.root) ? rootOrData.root : rootOrData;
-        const foundInPrimary = findNodeInSingleRoot(primaryRoot, id);
-        if (foundInPrimary) return foundInPrimary;
-
-        // 同步在其余并列主链中检索
-        const data = getMindMapData();
-        if (data && Array.isArray(data.nodes)) {
-            for (const chainRoot of data.nodes) {
-                if (chainRoot === primaryRoot) continue;
-                const found = findNodeInSingleRoot(chainRoot, id);
-                if (found) return found;
-            }
-        }
-        return null;
-    }
-
-    function findParentAndListInNode(curr, id, parent = null) {
-        if (!curr) return null;
-        if (curr.id === id) {
-            return {
-                parent,
-                list: parent ? parent.children : null,
-                index: parent && parent.children ? parent.children.indexOf(curr) : 0,
-                node: curr,
-                containerType: parent ? 'children' : 'root'
-            };
-        }
-        // 搜索并行分叉轨道 branches
-        if (Array.isArray(curr.branches)) {
-            for (let tIdx = 0; tIdx < curr.branches.length; tIdx++) {
-                const track = curr.branches[tIdx];
-                if (!Array.isArray(track)) continue;
-                for (let sIdx = 0; sIdx < track.length; sIdx++) {
-                    if (track[sIdx].id === id) {
-                        return {
-                            parent: curr,
-                            list: track,
-                            index: sIdx,
-                            trackIndex: tIdx,
-                            branchesList: curr.branches,
-                            isForkTrack: true,
-                            node: track[sIdx],
-                            containerType: 'fork-track'
-                        };
-                    }
-                    const subRes = findParentAndListInNode(track[sIdx], id, curr);
-                    if (subRes) return subRes;
-                }
-            }
-        }
-        // 搜索常规子节点 children
-        if (Array.isArray(curr.children)) {
-            for (let i = 0; i < curr.children.length; i++) {
-                if (curr.children[i].id === id) {
-                    return {
-                        parent: curr,
-                        list: curr.children,
-                        index: i,
-                        node: curr.children[i],
-                        containerType: 'children'
-                    };
-                }
-                const res = findParentAndListInNode(curr.children[i], id, curr);
-                if (res) return res;
-            }
-        }
-        return null;
+        return MM.findNodeInTree(rootOrData, id, getMindMapData());
     }
 
     function findParentAndList(rootOrData, id, parent = null) {
         if (!id) return null;
-        const data = (rootOrData && Array.isArray(rootOrData.nodes)) ? rootOrData : getMindMapData();
-        const chains = getAllMainChains(data);
-        const primaryRoot = (rootOrData && !Array.isArray(rootOrData.nodes) && !rootOrData.root)
-            ? rootOrData
-            : (chains[0] || null);
-
-        // 检查是否为顶层主链根节点
-        for (let cIdx = 0; cIdx < chains.length; cIdx++) {
-            if (chains[cIdx] && chains[cIdx].id === id) {
-                return {
-                    parent: null,
-                    list: data.nodes,
-                    index: cIdx,
-                    chainIndex: cIdx,
-                    node: chains[cIdx],
-                    containerType: 'chains'
-                };
-            }
-        }
-
-        if (primaryRoot) {
-            const primaryRes = findParentAndListInNode(primaryRoot, id, parent);
-            if (primaryRes) return primaryRes;
-        }
-
-        for (let cIdx = 0; cIdx < chains.length; cIdx++) {
-            if (chains[cIdx] === primaryRoot) continue;
-            const res = findParentAndListInNode(chains[cIdx], id, null);
-            if (res) {
-                res.chainIndex = cIdx;
-                return res;
-            }
-        }
-        return null;
+        const fallback = (rootOrData && Array.isArray(rootOrData.nodes)) ? rootOrData : getMindMapData();
+        return MM.findParentAndList(rootOrData, id, parent, fallback);
     }
 
-    // 判断节点是否处于纵向主干推演流（主链根、主干一级节点、或纵向主干的并行分叉轨道）
     function isVerticalSpineNode(data, nodeId) {
         if (!nodeId) return false;
         const d = (data && Array.isArray(data.nodes)) ? data : getMindMapData();
-        const chains = getAllMainChains(d);
-        if (chains.some(c => c && c.id === nodeId)) return true;
-        const res = findParentAndList(d.root, nodeId);
-        if (!res || !res.parent) return false;
-        if (res.containerType === 'children' && chains.some(c => c && c.id === res.parent.id)) {
-            return true;
-        }
-        if (res.containerType === 'fork-track') {
-            return isVerticalSpineNode(d, res.parent.id);
-        }
-        return false;
-    }
-
-    function countNodesInSingle(node) {
-        if (!node) return 0;
-        let c = 1;
-        if (Array.isArray(node.branches)) {
-            for (const track of node.branches) {
-                if (Array.isArray(track)) {
-                    for (const bNode of track) c += countNodesInSingle(bNode);
-                }
-            }
-        }
-        if (Array.isArray(node.children)) {
-            for (const ch of node.children) c += countNodesInSingle(ch);
-        }
-        return c;
+        return MM.isVerticalSpineNode(d, nodeId);
     }
 
     function countCollapsedDescendants(node, isSpine) {
@@ -697,189 +400,26 @@
 
     function countNodes(rootOrData) {
         if (!rootOrData) return 0;
-        if (Array.isArray(rootOrData.nodes)) {
-            return rootOrData.nodes.reduce((sum, ch) => sum + countNodesInSingle(ch), 0);
+        if (Array.isArray(rootOrData.nodes) || rootOrData.root) {
+            return MM.countNodes(rootOrData, null);
         }
-        if (rootOrData.root) {
-            return countNodesInSingle(rootOrData.root);
-        }
-        const data = getMindMapData();
-        if (data && rootOrData === data.root && Array.isArray(data.nodes) && data.nodes.length > 1) {
-            return data.nodes.reduce((sum, ch) => sum + countNodesInSingle(ch), 0);
-        }
-        return countNodesInSingle(rootOrData);
+        return MM.countNodes(rootOrData, getMindMapData());
     }
 
-    // 遍历所有节点
     function walkAllNodes(data, callback) {
-        const chains = getAllMainChains(data);
-        const visit = (node, depth = 0, chainIdx = 0) => {
-            if (!node) return;
-            callback(node, depth, chainIdx);
-            if (Array.isArray(node.branches)) {
-                node.branches.forEach(track => {
-                    if (Array.isArray(track)) {
-                        track.forEach(bNode => visit(bNode, depth + 1, chainIdx));
-                    }
-                });
-            }
-            if (Array.isArray(node.children)) {
-                node.children.forEach(ch => visit(ch, depth + 1, chainIdx));
-            }
-        };
-        chains.forEach((chainRoot, cIdx) => visit(chainRoot, 0, cIdx));
+        return MM.walkAllNodes(data || getMindMapData(), callback);
     }
 
-    // 查询所有汇入 targetNodeId 的上游合并/合流源节点（优先命中 _lastRenderIndex 避免全树重复扫描）
     function getIncomingMergeSources(data, targetNodeId) {
-        if (_lastRenderIndex && _lastRenderIndex.dataRef === data) {
-            return _lastRenderIndex.incomingMergeSources.get(targetNodeId) || [];
-        }
-        const sources = [];
-        walkAllNodes(data, (n) => {
-            if ((Array.isArray(n.mergeTo) && n.mergeTo.includes(targetNodeId)) ||
-                (Array.isArray(n.convergeTo) && n.convergeTo.includes(targetNodeId))) {
-                sources.push(n);
-            }
-        });
-        return sources;
+        return MM.getIncomingMergeSources(data, targetNodeId, _lastRenderIndex);
     }
 
-    // 单次 O(N) 预扫描：收集节点表、入向连线、入向实线计数、主干集合与同级移动能力，供渲染、操作台与 SVG 复用
     function buildRenderIndex(data) {
-        const chains = getAllMainChains(data);
-        const nodeMap = new Map();
-        const incomingMergeCount = new Map();
-        const incomingMergeSources = new Map();
-        const incomingSolidCount = new Map();
-        const verticalSpineIds = new Set();
-        const moveStepFlags = new Map();
-        let total = 0;
-
-        function visit(node, isVerticalSpine, listInfo) {
-            if (!node) return;
-            total++;
-            nodeMap.set(node.id, node);
-            if (isVerticalSpine) verticalSpineIds.add(node.id);
-
-            if (listInfo) {
-                const { index, length, isForkTrack, trackIndex, trackCount } = listInfo;
-                const canUp = index > 0 || (isForkTrack && trackCount > 1 && trackIndex > 0);
-                const canDown = index + 1 < length || (isForkTrack && trackCount > 1 && trackIndex + 1 < trackCount);
-                moveStepFlags.set(node.id, { canUp, canDown });
-            }
-
-            if ((Array.isArray(node.mergeTo) && node.mergeTo.length) ||
-                (Array.isArray(node.convergeTo) && node.convergeTo.length)) {
-                const seenTargets = new Set();
-                if (Array.isArray(node.mergeTo)) {
-                    for (let i = 0; i < node.mergeTo.length; i++) seenTargets.add(node.mergeTo[i]);
-                }
-                if (Array.isArray(node.convergeTo)) {
-                    for (let i = 0; i < node.convergeTo.length; i++) {
-                        const tId = node.convergeTo[i];
-                        seenTargets.add(tId);
-                        incomingSolidCount.set(tId, (incomingSolidCount.get(tId) || 0) + 1);
-                    }
-                }
-                seenTargets.forEach(tId => {
-                    incomingMergeCount.set(tId, (incomingMergeCount.get(tId) || 0) + 1);
-                    let list = incomingMergeSources.get(tId);
-                    if (!list) { list = []; incomingMergeSources.set(tId, list); }
-                    list.push(node);
-                });
-            }
-
-            if (Array.isArray(node.branches)) {
-                const trackCount = node.branches.length;
-                for (let tIdx = 0; tIdx < trackCount; tIdx++) {
-                    const track = node.branches[tIdx];
-                    if (!Array.isArray(track)) continue;
-                    const tLen = track.length;
-                    for (let sIdx = 0; sIdx < tLen; sIdx++) {
-                        visit(track[sIdx], isVerticalSpine, {
-                            index: sIdx,
-                            length: tLen,
-                            isForkTrack: true,
-                            trackIndex: tIdx,
-                            trackCount
-                        });
-                    }
-                }
-            }
-
-            if (Array.isArray(node.children) && node.children.length) {
-                const chLen = node.children.length;
-                const childIsSpine = Boolean(listInfo && listInfo.isChainRoot);
-                for (let i = 0; i < chLen; i++) {
-                    const ch = node.children[i];
-                    if (ch) incomingSolidCount.set(ch.id, (incomingSolidCount.get(ch.id) || 0) + 1);
-                    visit(ch, childIsSpine, {
-                        index: i,
-                        length: chLen,
-                        isForkTrack: false,
-                        trackIndex: 0,
-                        trackCount: 0
-                    });
-                }
-            }
-        }
-
-        for (let cIdx = 0; cIdx < chains.length; cIdx++) {
-            const chainRoot = chains[cIdx];
-            if (chainRoot) {
-                visit(chainRoot, true, {
-                    index: cIdx,
-                    length: chains.length,
-                    isForkTrack: false,
-                    trackIndex: 0,
-                    trackCount: 0,
-                    isChainRoot: true
-                });
-            }
-        }
-
-        return { dataRef: data, total, nodeMap, incomingMergeCount, incomingMergeSources, incomingSolidCount, verticalSpineIds, moveStepFlags };
+        return MM.buildRenderIndex(data);
     }
 
-    function isNodeInSubtree(parent, searchId) {
-        if (!parent) return false;
-        if (parent.id === searchId) return true;
-        if (Array.isArray(parent.branches)) {
-            for (const track of parent.branches) {
-                if (Array.isArray(track)) {
-                    for (const bNode of track) {
-                        if (isNodeInSubtree(bNode, searchId)) return true;
-                    }
-                }
-            }
-        }
-        if (Array.isArray(parent.children)) {
-            for (const ch of parent.children) {
-                if (isNodeInSubtree(ch, searchId)) return true;
-            }
-        }
-        return false;
-    }
-
-    // 收集所有可以作为挂载父节点或合并目标的候选列表
     function getReparentCandidates(root, targetNodeId, includeSelfDescendants = false) {
-        const candidates = [];
-        const data = getMindMapData();
-        const targetNode = findNodeInTree(data.root, targetNodeId);
-        if (!targetNode) return candidates;
-
-        walkAllNodes(data, (node, depth, chainIdx) => {
-            if (node.id === targetNodeId) return;
-            if (!includeSelfDescendants && isNodeInSubtree(targetNode, node.id)) return;
-            candidates.push({
-                id: node.id,
-                text: node.text || (depth === 0 ? `主链 ${toRoman(chainIdx)}` : '未命名节点'),
-                depth: depth,
-                chainIdx: chainIdx
-            });
-        });
-        return candidates;
+        return MM.getReparentCandidates(getMindMapData(), targetNodeId, includeSelfDescendants);
     }
 
     // ==========================================
@@ -1097,42 +637,6 @@
                 }
             }, 50);
         }
-    }
-
-    // 检测新增 sourceId -> targetId 实线合流是否会在树结构 + 已有 convergeTo 中构成有向环
-    function wouldCreateConvergeCycle(data, sourceId, targetId) {
-        if (!sourceId || !targetId) return false;
-        if (sourceId === targetId) return true;
-        const adj = new Map();
-        const addEdge = (u, v) => {
-            if (!u || !v) return;
-            let set = adj.get(u);
-            if (!set) { set = new Set(); adj.set(u, set); }
-            set.add(v);
-        };
-        walkAllNodes(data, (n) => {
-            (n.children || []).forEach(ch => addEdge(n.id, ch?.id));
-            (n.branches || []).forEach(track => {
-                if (Array.isArray(track)) track.forEach(bn => addEdge(n.id, bn?.id));
-            });
-            (n.convergeTo || []).forEach(cid => addEdge(n.id, cid));
-        });
-        const visited = new Set([targetId]);
-        const queue = [targetId];
-        while (queue.length > 0) {
-            const cur = queue.shift();
-            if (cur === sourceId) return true;
-            const nexts = adj.get(cur);
-            if (!nexts) continue;
-            for (const nxt of nexts) {
-                if (nxt === sourceId) return true;
-                if (!visited.has(nxt)) {
-                    visited.add(nxt);
-                    queue.push(nxt);
-                }
-            }
-        }
-        return false;
     }
 
     // 自由合流与连接下游子节点：
@@ -1552,23 +1056,30 @@
 
     // 重新连接/更改归属（将节点挂载到新父节点下）
     function reparentNode(nodeId, newParentId) {
-        if (!nodeId || !newParentId || nodeId === newParentId) return;
+        if (!nodeId || !newParentId || nodeId === newParentId) return false;
+        let moved = false;
         commitMindMapChange((d) => {
             const res = findParentAndList(d.root, nodeId);
             const newParent = findNodeInTree(d.root, newParentId);
             if (!res || !newParent || !res.list) return;
             if (res.containerType === 'chains' && d.nodes.length <= 1) return;
-            if (isNodeInSubtree(res.node, newParentId)) return;
+            if (isNodeInSubtree(res.node, newParentId) || wouldCreateConvergeCycle(d, newParentId, nodeId)) return;
 
             const [movingNode] = res.list.splice(res.index, 1);
             if (res.containerType === 'fork-track' && res.list.length === 0 && res.branchesList) {
                 res.branchesList.splice(res.trackIndex, 1);
             }
+            const newParentIsChainRoot = Array.isArray(d.nodes) && d.nodes.some(c => c && c.id === newParent.id);
+            if (!newParentIsChainRoot) {
+                migrateLegacyLateralNode(movingNode);
+            }
             if (!newParent.children) newParent.children = [];
             newParent.children.push(movingNode);
             newParent.collapsed = false;
+            moved = true;
         });
-        selectedNodeId = nodeId;
+        if (moved) selectedNodeId = nodeId;
+        return moved;
     }
 
     // 相对移动（用于拖拽调整主干/并行分支/侧枝的前后顺序）
@@ -1673,18 +1184,22 @@
     function demoteNode(nodeId) {
         const data = getMindMapData();
         if (!canDemoteNode(data, nodeId)) return false;
+        let moved = false;
         commitMindMapChange((d) => {
             const res = findParentAndList(d.root, nodeId);
             if (!res || !res.list || res.index <= 0 || res.containerType === 'chains') return;
             const prevSibling = res.list[res.index - 1];
             if (!prevSibling) return;
+            if (isNodeInSubtree(res.node, prevSibling.id) || wouldCreateConvergeCycle(d, prevSibling.id, nodeId)) return;
             const [movingNode] = res.list.splice(res.index, 1);
+            migrateLegacyLateralNode(movingNode);
             if (!Array.isArray(prevSibling.children)) prevSibling.children = [];
             prevSibling.children.push(movingNode);
             prevSibling.collapsed = false;
+            moved = true;
         });
-        selectNode(nodeId, false);
-        return true;
+        if (moved) selectNode(nodeId, false);
+        return moved;
     }
 
     function updateCardTagBadgeInPlace(nodeId, nextTag) {
@@ -1775,7 +1290,7 @@
         if (canPatchInPlace && updateCardTagBadgeInPlace(nodeId, normalizedTag)) {
             _mindmapDomDirty = false;
             _lastRenderedMindmapRef = state.annotations['mindmap'];
-            _svgLayoutCache = null;
+            svgEngine.invalidateLayoutCache();
             renderCommandDock();
             scheduleSvgConnectionsUpdate();
         } else if (isMindmapOpen) {
@@ -1879,7 +1394,7 @@
             _mindmapDomDirty = false;
             _lastRenderedMindmapRef = state.annotations['mindmap'];
             _lastRenderIndex = buildRenderIndex(data);
-            _svgLayoutCache = null;
+            svgEngine.invalidateLayoutCache();
             renderCommandDock();
             scheduleSvgConnectionsUpdate();
         } else if (isMindmapOpen) {
@@ -1925,7 +1440,7 @@
         if (canPatchInPlace && updateCardPageBadgeInPlace(nodeId, normalizedPage)) {
             _mindmapDomDirty = false;
             _lastRenderedMindmapRef = state.annotations['mindmap'];
-            _svgLayoutCache = null;
+            svgEngine.invalidateLayoutCache();
             renderCommandDock();
             scheduleSvgConnectionsUpdate();
         } else if (isMindmapOpen) {
@@ -1962,9 +1477,7 @@
         const curData = getMindMapData();
         const prevPage = getActiveMindMapPage(curData);
         if (prevPage) {
-            prevPage.zoom = currentZoom;
-            prevPage.panX = panX;
-            prevPage.panY = panY;
+            pageViewportCache.set(prevPage.id, { panX, panY, zoom: currentZoom });
         }
 
         let createdPage = null;
@@ -2003,8 +1516,7 @@
         renderTree({ skipSvg: true });
         centerView(false, false, { skipSvg: true });
         updateSvgConnections();
-        createdPage.panX = panX;
-        createdPage.panY = panY;
+        pageViewportCache.set(createdPage.id, { panX, panY, zoom: currentZoom });
         if (selectedNodeId) selectNode(selectedNodeId, false);
         return createdPage.id;
     }
@@ -2027,9 +1539,7 @@
 
         const prevPage = getActiveMindMapPage(data);
         if (prevPage && prevPage.id !== targetPage.id) {
-            prevPage.zoom = currentZoom;
-            prevPage.panX = panX;
-            prevPage.panY = panY;
+            pageViewportCache.set(prevPage.id, { panX, panY, zoom: currentZoom });
         }
 
         data.activePageId = targetPage.id;
@@ -2037,8 +1547,10 @@
         data.nodes = targetPage.nodes;
         data.root = targetPage.root;
         data.page = targetPage.page ?? null;
-        currentZoom = Number.isFinite(Number(targetPage.zoom))
-            ? Math.min(2.5, Math.max(0.35, Number(targetPage.zoom)))
+        const cachedVp = pageViewportCache.get(targetPage.id);
+        const targetZoom = cachedVp ? cachedVp.zoom : Number(targetPage.zoom);
+        currentZoom = Number.isFinite(targetZoom)
+            ? Math.min(2.5, Math.max(0.35, targetZoom))
             : 1.0;
         data.zoom = currentZoom;
         _lastNormalizedMindmapData = null;
@@ -2046,17 +1558,18 @@
         selectedNodeId = null;
         selectedNodeIds.clear();
 
-        const hasSavedPan = Number.isFinite(targetPage.panX) && Number.isFinite(targetPage.panY);
+        const savedPanX = cachedVp ? cachedVp.panX : targetPage.panX;
+        const savedPanY = cachedVp ? cachedVp.panY : targetPage.panY;
+        const hasSavedPan = Number.isFinite(savedPanX) && Number.isFinite(savedPanY);
         if (hasSavedPan) {
-            panX = targetPage.panX;
-            panY = targetPage.panY;
+            panX = savedPanX;
+            panY = savedPanY;
             renderTree();
         } else {
             renderTree({ skipSvg: true });
             centerView(false, false, { skipSvg: true });
             updateSvgConnections();
-            targetPage.panX = panX;
-            targetPage.panY = panY;
+            pageViewportCache.set(targetPage.id, { panX, panY, zoom: currentZoom });
         }
 
         if (typeof saveAnnotationsToStorage === 'function') {
@@ -2137,11 +1650,15 @@
                     d.nodes = nextActive.nodes;
                     d.root = nextActive.root;
                     d.page = nextActive.page ?? null;
-                    currentZoom = Number.isFinite(Number(nextActive.zoom)) ? nextActive.zoom : 1.0;
+                    const nextVp = pageViewportCache.get(nextActive.id);
+                    const nextZoom = nextVp ? nextVp.zoom : Number(nextActive.zoom);
+                    currentZoom = Number.isFinite(nextZoom) ? nextZoom : 1.0;
                     d.zoom = currentZoom;
-                    if (Number.isFinite(nextActive.panX) && Number.isFinite(nextActive.panY)) {
-                        panX = nextActive.panX;
-                        panY = nextActive.panY;
+                    const nextPanX = nextVp ? nextVp.panX : nextActive.panX;
+                    const nextPanY = nextVp ? nextVp.panY : nextActive.panY;
+                    if (Number.isFinite(nextPanX) && Number.isFinite(nextPanY)) {
+                        panX = nextPanX;
+                        panY = nextPanY;
                     }
                 }
             }
@@ -2439,798 +1956,91 @@
         card?.focus({ preventScroll: true });
     }
 
+    // 底部统一命令栏与内联抽屉委托至 mindmap-dock.js
+    const dockUi = window.createMindMapDock({
+        MATH_TAGS,
+        DOCK_TAG_TRAY_LABELS,
+        getEls,
+        getState: () => ({
+            activeDockTray,
+            activeSheetTargetId,
+            dockConnectMode,
+            selectedNodeId,
+            selectedNodeIds,
+            mergingSourceNodeId,
+            mergingSourceNodeIds,
+            reparentingSourceNodeId,
+            lastRenderIndex: _lastRenderIndex
+        }),
+        setState: (patch) => {
+            if (!patch) return;
+            if ('activeDockTray' in patch) activeDockTray = patch.activeDockTray;
+            if ('activeSheetTargetId' in patch) activeSheetTargetId = patch.activeSheetTargetId;
+            if ('dockConnectMode' in patch) dockConnectMode = patch.dockConnectMode;
+        },
+        helpers: {
+            escapeMindMapText,
+            toRoman,
+            findNodeInTree,
+            findParentAndList,
+            getAllMainChains,
+            getMindMapPages,
+            getActiveMindMapPage,
+            peekMindMapData,
+            getIncomingMergeSources,
+            getReparentCandidates,
+            isVerticalSpineNode,
+            canMoveNodeStep,
+            canPromoteNode,
+            canDemoteNode
+        },
+        actions: {
+            addChildNode,
+            addMainChain,
+            addMindMapPage,
+            addSiblingNode,
+            centerView,
+            closeDockTray,
+            convergeBranches,
+            convergeNodesToNext,
+            deleteMindMapPage,
+            deleteNode,
+            demoteNode,
+            forkNodeBranch,
+            fuseNodeInto,
+            locatePdfPage,
+            moveNodeStep,
+            promoteNode,
+            refocusSelectedCard,
+            renameMindMapPage,
+            reparentNode,
+            selectNode,
+            setMindMapPagePdfPage,
+            setNodePage,
+            setNodeTag,
+            startEditingNode,
+            startInteractiveMergeMode,
+            startInteractiveReparentMode,
+            stopInteractiveMergeMode,
+            stopInteractiveReparentMode,
+            switchMindMapPage,
+            toggleAllNodes,
+            toggleConvergeLink,
+            toggleDockTray,
+            toggleMergeLink,
+            toggleMergeLinks,
+            toggleNodeCollapse
+        }
+    });
+
     function renderDockTray(data, activePage, options = {}) {
-        const els = getEls();
-        const tray = els.dockTray;
-        if (!tray) return;
-
-        if (!activeDockTray) {
-            tray.hidden = true;
-            tray.replaceChildren();
-            return;
-        }
-
-        const prevReparentQuery = tray.querySelector('#mm-reparent-search')?.value || '';
-        const prevConnectQuery = tray.querySelector('#mm-connect-search')?.value || '';
-        const curReadingPage = (state.currentPhysicalPage && state.currentPhysicalPage > 0) ? state.currentPhysicalPage : 1;
-
-        if (activeDockTray === 'sheet') {
-            const pages = getMindMapPages(data);
-            const targetPage = pages.find(p => p && p.id === (activeSheetTargetId || data.activePageId)) || activePage;
-            if (!targetPage) {
-                activeDockTray = null;
-                tray.hidden = true;
-                tray.replaceChildren();
-                return;
-            }
-            tray.hidden = false;
-            const curAssignedPage = targetPage.page || '';
-            tray.innerHTML = `
-                <div class="mm-tray-head">
-                    <span class="mm-tray-title" title="${escapeMindMapText(targetPage.title || '当前导图页')}">
-                        <i class="ph ph-bookmark-simple"></i>
-                        <span>导图页设置 · ${escapeMindMapText(targetPage.title || '当前页')}</span>
-                    </span>
-                    <button type="button" id="mm-pop-close" class="mm-tray-close" aria-label="关闭导图页设置"><i class="ph ph-x"></i></button>
-                </div>
-                <div class="mm-tray-row">
-                    <button type="button" id="mm-pop-bind-cur" class="mm-tray-btn ${targetPage.page === curReadingPage ? 'is-active' : ''}">
-                        <i class="ph ph-book-open-text"></i>
-                        <span>当前阅读页 (P.${curReadingPage})</span>
-                    </button>
-                    ${targetPage.page ? `<button type="button" id="mm-pop-locate" class="mm-tray-btn" title="跳转到 PDF 第 ${targetPage.page} 页"><i class="ph ph-arrow-square-out"></i><span>定位 P.${targetPage.page}</span></button>` : ''}
-                </div>
-                <div class="mm-tray-row">
-                    <input type="number" id="mm-pop-input" class="mm-tray-input" min="1" max="9999" value="${curAssignedPage}" placeholder="关联 PDF 页码…" aria-label="导图页关联 PDF 页码">
-                    <button type="button" id="mm-pop-clear" class="mm-tray-btn is-danger">清除</button>
-                    <button type="button" id="mm-pop-ok" class="mm-tray-btn is-primary">确定</button>
-                </div>
-                <div class="mm-tray-divider"></div>
-                <div class="mm-tray-row">
-                    <input type="text" id="mm-sheet-rename-input" class="mm-tray-input" value="${escapeMindMapText(targetPage.title || '')}" placeholder="导图页名称" aria-label="导图页名称">
-                    <button type="button" id="mm-sheet-rename-ok" class="mm-tray-btn">改名</button>
-                    <button type="button" id="mm-sheet-add-after" class="mm-tray-btn" title="在右侧新建导图页 (Alt+T)"><i class="ph ph-plus"></i><span>新页</span></button>
-                    <button type="button" id="mm-sheet-delete" class="mm-tray-btn is-danger" title="${pages.length > 1 ? '删除此导图页' : '清空重置此导图页'}" aria-label="${pages.length > 1 ? '删除此导图页' : '清空重置此导图页'}"><i class="ph ph-trash"></i></button>
-                </div>
-            `;
-
-            const input = tray.querySelector('#mm-pop-input');
-            const renameInput = tray.querySelector('#mm-sheet-rename-input');
-            const applySheetPdf = (nextPage) => {
-                setMindMapPagePdfPage(targetPage.id, nextPage);
-                closeDockTray();
-            };
-
-            tray.querySelector('#mm-pop-ok').onclick = () => {
-                const val = input.value.trim();
-                applySheetPdf(val ? parseInt(val, 10) : null);
-            };
-            tray.querySelector('#mm-pop-bind-cur').onclick = () => applySheetPdf(curReadingPage);
-            tray.querySelector('#mm-pop-clear').onclick = () => applySheetPdf(null);
-            const locateBtn = tray.querySelector('#mm-pop-locate');
-            if (locateBtn) {
-                locateBtn.onclick = () => {
-                    if (data.activePageId !== targetPage.id) {
-                        switchMindMapPage(targetPage.id, { locatePdf: true });
-                    } else if (targetPage.page) {
-                        locatePdfPage(targetPage.page);
-                    }
-                    closeDockTray();
-                };
-            }
-            const commitSheetRename = () => {
-                const nextTitle = renameInput.value.trim();
-                if (nextTitle && nextTitle !== targetPage.title) {
-                    renameMindMapPage(targetPage.id, nextTitle);
-                }
-                closeDockTray();
-            };
-            tray.querySelector('#mm-sheet-rename-ok').onclick = commitSheetRename;
-            tray.querySelector('#mm-sheet-add-after').onclick = () => {
-                closeDockTray({ silentDock: true });
-                addMindMapPage({ insertAfterId: targetPage.id });
-            };
-            tray.querySelector('#mm-sheet-delete').onclick = () => {
-                closeDockTray({ silentDock: true });
-                deleteMindMapPage(targetPage.id);
-            };
-            tray.querySelector('#mm-pop-close').onclick = () => closeDockTray();
-
-            input.onkeydown = (e) => {
-                e.stopPropagation();
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    const val = input.value.trim();
-                    applySheetPdf(val ? parseInt(val, 10) : null);
-                } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    closeDockTray();
-                }
-            };
-            renameInput.onkeydown = (e) => {
-                e.stopPropagation();
-                if (e.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    commitSheetRename();
-                } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    closeDockTray();
-                }
-            };
-            if (options.focusTrayInput) {
-                input.focus({ preventScroll: true });
-                input.select();
-            }
-            return;
-        }
-
-        const leadId = mergingSourceNodeId || reparentingSourceNodeId || selectedNodeId || [...selectedNodeIds][0] || null;
-        const idx = (_lastRenderIndex && _lastRenderIndex.dataRef === data) ? _lastRenderIndex : null;
-        const node = leadId ? (idx?.nodeMap.get(leadId) || findNodeInTree(data, leadId)) : null;
-        if (!node) {
-            activeDockTray = null;
-            tray.hidden = true;
-            tray.replaceChildren();
-            return;
-        }
-
-        if (activeDockTray === 'tag') {
-            tray.hidden = false;
-            tray.innerHTML = `
-                <div class="mm-tray-head">
-                    <span class="mm-tray-title"><i class="ph ph-tag"></i><span>数学理论角色</span></span>
-                    <div class="mm-tray-head-right">
-                        <button type="button" id="mm-tag-clear" class="mm-tray-link-danger">清除角色</button>
-                        <button type="button" id="mm-pop-close" class="mm-tray-close" aria-label="关闭角色面板"><i class="ph ph-x"></i></button>
-                    </div>
-                </div>
-                <div class="mm-tray-tag-grid">
-                    ${Object.entries(MATH_TAGS).map(([k, t]) => `
-                        <button type="button" class="mm-tag-pick-btn mm-tag-${k} ${node.tag === k ? 'is-active' : ''}" data-key="${k}">
-                            <i class="ph ${t.icon}"></i><span>${t.label}</span>
-                        </button>
-                    `).join('')}
-                </div>
-            `;
-            tray.querySelectorAll('.mm-tag-pick-btn').forEach(btn => {
-                btn.onclick = () => {
-                    const k = btn.dataset.key;
-                    closeDockTray({ silentDock: true });
-                    setNodeTag(node.id, k);
-                };
-            });
-            tray.querySelector('#mm-tag-clear').onclick = () => {
-                closeDockTray({ silentDock: true });
-                setNodeTag(node.id, null);
-            };
-            tray.querySelector('#mm-pop-close').onclick = () => {
-                closeDockTray();
-                refocusSelectedCard();
-            };
-            return;
-        }
-
-        if (activeDockTray === 'page') {
-            tray.hidden = false;
-            const curAssignedPage = node.page || '';
-            tray.innerHTML = `
-                <div class="mm-tray-head">
-                    <span class="mm-tray-title"><i class="ph ph-bookmark-simple"></i><span>设置关联页码</span></span>
-                    <button type="button" id="mm-pop-close" class="mm-tray-close" aria-label="关闭页码面板"><i class="ph ph-x"></i></button>
-                </div>
-                <div class="mm-tray-row">
-                    <button type="button" id="mm-pop-bind-cur" class="mm-tray-btn ${node.page === curReadingPage ? 'is-active' : ''}">
-                        <i class="ph ph-book-open-text"></i>
-                        <span>当前阅读页 (P.${curReadingPage})</span>
-                    </button>
-                    ${node.page ? `<button type="button" id="mm-pop-locate" class="mm-tray-btn" title="定位到 PDF 第 ${node.page} 页"><i class="ph ph-arrow-square-out"></i><span>定位 P.${node.page}</span></button>` : ''}
-                </div>
-                <div class="mm-tray-row">
-                    <input type="number" id="mm-pop-input" class="mm-tray-input" min="1" max="9999" value="${curAssignedPage}" placeholder="输入 PDF 页码…" aria-label="PDF 页码">
-                    <button type="button" id="mm-pop-clear" class="mm-tray-btn is-danger">清除</button>
-                    <button type="button" id="mm-pop-ok" class="mm-tray-btn is-primary">确定</button>
-                </div>
-            `;
-            const input = tray.querySelector('#mm-pop-input');
-            const applyNodePdf = (nextPage) => {
-                closeDockTray({ silentDock: true });
-                setNodePage(node.id, nextPage);
-                refocusSelectedCard();
-            };
-            tray.querySelector('#mm-pop-ok').onclick = () => {
-                const val = input.value.trim();
-                applyNodePdf(val ? parseInt(val, 10) : null);
-            };
-            tray.querySelector('#mm-pop-bind-cur').onclick = () => applyNodePdf(curReadingPage);
-            tray.querySelector('#mm-pop-clear').onclick = () => applyNodePdf(null);
-            const locateBtn = tray.querySelector('#mm-pop-locate');
-            if (locateBtn) {
-                locateBtn.onclick = () => {
-                    if (node.page) locatePdfPage(node.page);
-                };
-            }
-            tray.querySelector('#mm-pop-close').onclick = () => {
-                closeDockTray();
-                refocusSelectedCard();
-            };
-            input.onkeydown = (e) => {
-                e.stopPropagation();
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    const val = input.value.trim();
-                    applyNodePdf(val ? parseInt(val, 10) : null);
-                } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    closeDockTray();
-                    refocusSelectedCard();
-                }
-            };
-            if (options.focusTrayInput) {
-                input.focus({ preventScroll: true });
-                input.select();
-            }
-            return;
-        }
-
-        if (activeDockTray === 'connect') {
-            tray.hidden = false;
-            const res = findParentAndList(data, node.id);
-            const candidates = getReparentCandidates(data, node.id, true);
-            const initialSources = (mergingSourceNodeIds && mergingSourceNodeIds.length > 0)
-                ? mergingSourceNodeIds
-                : (selectedNodeIds.has(node.id) ? [...selectedNodeIds] : [node.id]);
-            const sources = new Set(initialSources);
-            sources.add(node.id);
-            const canConvergeFork = (idx ? idx.verticalSpineIds.has(node.id) : isVerticalSpineNode(data, node.id))
-                && (node.branches?.length || res?.containerType === 'fork-track');
-            let mode = dockConnectMode || (sources.size > 1 ? 'converge' : 'link');
-
-            tray.innerHTML = `
-                <div class="mm-tray-head">
-                    <span class="mm-tray-title">
-                        <i class="ph ph-git-merge"></i>
-                        <span>连接节点${sources.size > 1 ? ` · ${sources.size} 项` : ''}</span>
-                    </span>
-                    <button type="button" id="mm-pop-close" class="mm-tray-close" aria-label="关闭连接面板"><i class="ph ph-x"></i></button>
-                </div>
-                ${canConvergeFork ? '<button type="button" id="mm-pop-converge-fork" class="mm-connect-secondary"><i class="ph ph-arrows-merge"></i><span>合流当前并行分支</span></button>' : ''}
-                <div class="mm-pop-tabs" role="tablist" aria-label="连接方式">
-                    <button type="button" role="tab" data-mode="link" class="mm-pop-tab ${mode === 'link' ? 'is-active' : ''}" aria-selected="${mode === 'link'}">连线</button>
-                    <button type="button" role="tab" data-mode="converge" class="mm-pop-tab ${mode === 'converge' ? 'is-active' : ''}" aria-selected="${mode === 'converge'}">合流</button>
-                    <button type="button" role="tab" data-mode="fuse" class="mm-pop-tab ${mode === 'fuse' ? 'is-active' : ''}" aria-selected="${mode === 'fuse'}">融合</button>
-                </div>
-                <div class="mm-pop-search-wrap">
-                    <div class="mm-pop-search-field">
-                        <i class="ph ph-magnifying-glass mm-pop-search-icon"></i>
-                        <input id="mm-connect-search" class="mm-pop-search-input" type="search" placeholder="搜索节点…" aria-label="搜索节点">
-                    </div>
-                    <button type="button" id="mm-pop-pick-canvas" class="mm-pop-canvas-btn ${mergingSourceNodeId ? 'is-active' : ''}" title="在画布上直接点击目标节点连线 (快捷键 M)">
-                        <i class="ph ph-cursor-click"></i>
-                        <span>${mergingSourceNodeId ? '点选中' : '点选'}</span>
-                    </button>
-                </div>
-                ${mergingSourceNodeId ? '<div id="mm-merge-target-hint" class="mm-tray-hint is-live" role="status">点击画布目标建立连线 · 再点解除 · Esc 取消</div>' : ''}
-                <div id="mm-merge-cand-list" class="mm-connect-list custom-scrollbar"></div>
-                <button type="button" id="mm-pop-converge-next" class="mm-connect-primary"></button>
-                <div id="mm-connect-existing" style="display:none;"></div>
-            `;
-
-            const list = tray.querySelector('#mm-merge-cand-list');
-            const search = tray.querySelector('#mm-connect-search');
-            const primary = tray.querySelector('#mm-pop-converge-next');
-            const canvasPickBtn = tray.querySelector('#mm-pop-pick-canvas');
-            if (prevConnectQuery) search.value = prevConnectQuery;
-
-            function renderCandidates() {
-                canvasPickBtn.style.display = mode === 'link' ? 'inline-flex' : 'none';
-                primary.hidden = mode !== 'converge';
-                primary.textContent = `合流为新阶段 · ${sources.size} 项`;
-
-                list.replaceChildren();
-                const choices = mode === 'converge'
-                    ? [{ id: node.id, text: node.text || '当前节点', current: true }, ...candidates]
-                    : candidates;
-                const query = search.value.trim().toLocaleLowerCase();
-                choices.filter(c => String(c.text).toLocaleLowerCase().includes(query)).forEach(cand => {
-                    const row = document.createElement(mode === 'converge' ? 'label' : 'button');
-                    row.className = 'mm-connect-row';
-                    if (mode === 'converge') {
-                        const checkbox = document.createElement('input');
-                        checkbox.type = 'checkbox';
-                        checkbox.checked = sources.has(cand.id);
-                        checkbox.disabled = !!cand.current;
-                        checkbox.onchange = () => {
-                            if (checkbox.checked) sources.add(cand.id); else sources.delete(cand.id);
-                            primary.textContent = `合流为新阶段 · ${sources.size} 项`;
-                        };
-                        row.appendChild(checkbox);
-                    } else {
-                        row.type = 'button';
-                        const linked = node.mergeTo?.includes(cand.id);
-                        row.title = mode === 'fuse' ? '将当前节点内容并入此节点' : linked ? '解除此连线' : '连线到此节点';
-                        row.onclick = () => {
-                            const activeSources = [...sources];
-                            closeDockTray({ silentDock: true });
-                            if (mode === 'fuse') {
-                                fuseNodeInto(node.id, cand.id);
-                            } else if (activeSources.length > 1) {
-                                toggleMergeLinks(activeSources, cand.id);
-                            } else {
-                                toggleMergeLink(node.id, cand.id);
-                            }
-                        };
-                    }
-                    const text = document.createElement('span');
-                    text.textContent = cand.text || '未命名节点';
-                    text.title = text.textContent;
-                    const context = document.createElement('small');
-                    context.textContent = cand.current ? '当前' : `主链 ${toRoman(cand.chainIdx)}`;
-                    row.append(text, context);
-
-                    if (mode === 'link') {
-                        const linked = node.mergeTo?.includes(cand.id);
-                        const actionBadge = document.createElement('span');
-                        if (linked) {
-                            actionBadge.className = 'mm-pop-linked-tag';
-                            actionBadge.innerHTML = '<i class="ph ph-check"></i><span>已连</span>';
-                        } else {
-                            actionBadge.className = 'mm-pop-link-action';
-                            actionBadge.textContent = '连接';
-                        }
-                        row.appendChild(actionBadge);
-                    } else if (mode === 'converge' && !cand.current) {
-                        const intoBtn = document.createElement('button');
-                        intoBtn.type = 'button';
-                        intoBtn.className = 'mm-pop-link-action';
-                        intoBtn.title = '实线合流汇入此已有节点';
-                        intoBtn.textContent = '汇入';
-                        intoBtn.onclick = (ev) => {
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            const activeSources = [...sources];
-                            closeDockTray({ silentDock: true });
-                            convergeNodesToNext(activeSources, cand.id);
-                        };
-                        row.appendChild(intoBtn);
-                    } else if (mode === 'fuse') {
-                        const actionBadge = document.createElement('span');
-                        actionBadge.className = 'mm-pop-link-action';
-                        actionBadge.style.background = '#fef3c7';
-                        actionBadge.style.color = '#d97706';
-                        actionBadge.textContent = '并入';
-                        row.appendChild(actionBadge);
-                    }
-
-                    list.appendChild(row);
-                });
-                if (!list.children.length) list.innerHTML = '<p class="mm-pop-empty-text">无匹配节点</p>';
-            }
-
-            tray.querySelectorAll('[data-mode]').forEach(tab => {
-                tab.onclick = () => {
-                    mode = tab.dataset.mode;
-                    dockConnectMode = mode;
-                    if (mode !== 'link' && mergingSourceNodeId) {
-                        stopInteractiveMergeMode({ keepTray: true, silentDock: true });
-                        canvasPickBtn.classList.remove('is-active');
-                        const hintEl = tray.querySelector('#mm-merge-target-hint');
-                        if (hintEl) hintEl.remove();
-                    }
-                    tray.querySelectorAll('[data-mode]').forEach(t => {
-                        const active = (t === tab);
-                        t.setAttribute('aria-selected', String(active));
-                        t.classList.toggle('is-active', active);
-                    });
-                    renderCandidates();
-                };
-            });
-            search.oninput = renderCandidates;
-            search.onkeydown = (e) => {
-                e.stopPropagation();
-                if (e.key === 'Escape') {
-                    e.preventDefault();
-                    closeDockTray();
-                    refocusSelectedCard();
-                }
-            };
-            primary.onclick = () => {
-                const activeSources = [...sources];
-                closeDockTray({ silentDock: true });
-                convergeNodesToNext(activeSources);
-            };
-            canvasPickBtn.onclick = (e) => {
-                e.stopPropagation();
-                if (mergingSourceNodeId) {
-                    stopInteractiveMergeMode({ keepTray: true });
-                } else {
-                    startInteractiveMergeMode([...sources]);
-                }
-            };
-            const forkBtn = tray.querySelector('#mm-pop-converge-fork');
-            if (forkBtn) {
-                forkBtn.onclick = () => {
-                    closeDockTray({ silentDock: true });
-                    convergeBranches(node.id, { forceFork: true });
-                };
-            }
-
-            const links = [];
-            getIncomingMergeSources(data, node.id).forEach(src => links.push({
-                source: src.id, target: node.id, solid: src.convergeTo?.includes(node.id), text: `← ${src.text || '节点'}`
-            }));
-            [['convergeTo', true], ['mergeTo', false]].forEach(([key, solid]) => {
-                (node[key] || []).forEach(id => {
-                    const target = idx?.nodeMap.get(id) || findNodeInTree(data, id);
-                    if (target) links.push({ source: node.id, target: id, solid, text: `→ ${target.text || '节点'}` });
-                });
-            });
-            if (links.length) {
-                const bar = document.createElement('div');
-                bar.className = 'mm-pop-links-bar';
-                bar.innerHTML = '<span class="mm-pop-links-label">已连:</span>';
-                links.forEach(link => {
-                    const chip = document.createElement('span');
-                    chip.className = 'mm-pop-chip';
-                    chip.title = `${link.solid ? '合流' : '引用'}：${link.text}`;
-                    const name = document.createElement('span');
-                    name.textContent = link.text.replace(/^[←→]\s*/, '');
-                    const del = document.createElement('button');
-                    del.type = 'button';
-                    del.setAttribute('aria-label', `解除连接：${link.text}`);
-                    del.innerHTML = '×';
-                    del.onclick = (e) => {
-                        e.stopPropagation();
-                        closeDockTray({ silentDock: true });
-                        if (link.solid) toggleConvergeLink(link.source, link.target);
-                        else toggleMergeLink(link.source, link.target);
-                    };
-                    chip.append(name, del);
-                    bar.appendChild(chip);
-                });
-                const existingWrap = tray.querySelector('#mm-connect-existing');
-                existingWrap.style.display = 'block';
-                existingWrap.replaceChildren(bar);
-            }
-            tray.querySelector('#mm-pop-close').onclick = () => {
-                closeDockTray();
-                refocusSelectedCard();
-            };
-            renderCandidates();
-            return;
-        }
-
-        if (activeDockTray === 'move') {
-            tray.hidden = false;
-            const res = findParentAndList(data, node.id);
-            const chains = getAllMainChains(data);
-            const isChainRoot = Boolean(res && res.containerType === 'chains');
-            const canReparent = !(isChainRoot && chains.length <= 1);
-            const canUp = canMoveNodeStep(data, node.id, -1);
-            const canDown = canMoveNodeStep(data, node.id, 1);
-            const canPromote = canPromoteNode(data, node.id);
-            const canDemote = canDemoteNode(data, node.id);
-            const hasSub = (node.children && node.children.length > 0) || (node.branches && node.branches.length > 0);
-            const candidates = canReparent ? getReparentCandidates(data, node.id) : [];
-
-            tray.innerHTML = `
-                <div class="mm-tray-head">
-                    <span class="mm-tray-title"><i class="ph ph-arrows-out-cardinal"></i><span>顺序与层级挂载</span></span>
-                    <div class="mm-tray-head-right">
-                        ${hasSub ? `<button type="button" id="mm-move-toggle-fold" class="mm-tray-btn" style="height:21px;padding:0 6px;font-size:10.5px;">${isChainRoot ? '折叠/展开子支' : (node.collapsed ? '展开下属' : '折叠下属')}</button>` : ''}
-                        <button type="button" id="mm-pop-close" class="mm-tray-close" aria-label="关闭移动面板"><i class="ph ph-x"></i></button>
-                    </div>
-                </div>
-                <div class="mm-tray-move-grid">
-                    <button type="button" id="mm-move-up" class="mm-tray-btn" ${canUp ? '' : 'disabled'} title="同级上移 / 前移 (Alt+↑)"><i class="ph ph-arrow-up"></i><span>上移</span></button>
-                    <button type="button" id="mm-move-down" class="mm-tray-btn" ${canDown ? '' : 'disabled'} title="同级下移 / 后移 (Alt+↓)"><i class="ph ph-arrow-down"></i><span>下移</span></button>
-                    <button type="button" id="mm-move-promote" class="mm-tray-btn" ${canPromote ? '' : 'disabled'} title="提升一层级 (Alt+←)"><i class="ph ph-arrow-left"></i><span>升级</span></button>
-                    <button type="button" id="mm-move-demote" class="mm-tray-btn" ${canDemote ? '' : 'disabled'} title="挂载为上一同级的子节点 (Alt+→)"><i class="ph ph-arrow-right"></i><span>降级</span></button>
-                </div>
-                ${canReparent ? `
-                    <div class="mm-tray-divider"></div>
-                    <div class="mm-pop-search-wrap">
-                        <div class="mm-pop-search-field">
-                            <i class="ph ph-magnifying-glass mm-pop-search-icon"></i>
-                            <input id="mm-reparent-search" class="mm-pop-search-input" type="search" placeholder="搜索新父节点…" aria-label="搜索新父节点">
-                        </div>
-                        <button type="button" id="mm-reparent-pick-canvas" class="mm-pop-canvas-btn ${reparentingSourceNodeId === node.id ? 'is-active' : ''}" title="在画布上直接点击新父节点 (快捷键 R)">
-                            <i class="ph ph-cursor-click"></i>
-                            <span>${reparentingSourceNodeId === node.id ? '点选中' : '点选'}</span>
-                        </button>
-                    </div>
-                    ${reparentingSourceNodeId === node.id ? '<div id="mm-reparent-target-hint" class="mm-tray-hint is-live" role="status">直接点击画布上的新父节点完成挂载 · Esc 取消</div>' : ''}
-                    <div id="mm-reparent-list" class="mm-connect-list custom-scrollbar"></div>
-                ` : ''}
-            `;
-
-            tray.querySelector('#mm-move-up').onclick = () => moveNodeStep(node.id, -1);
-            tray.querySelector('#mm-move-down').onclick = () => moveNodeStep(node.id, 1);
-            tray.querySelector('#mm-move-promote').onclick = () => promoteNode(node.id);
-            tray.querySelector('#mm-move-demote').onclick = () => demoteNode(node.id);
-            const foldBtn = tray.querySelector('#mm-move-toggle-fold');
-            if (foldBtn) {
-                foldBtn.onclick = () => toggleNodeCollapse(node.id);
-            }
-            tray.querySelector('#mm-pop-close').onclick = () => {
-                closeDockTray();
-                refocusSelectedCard();
-            };
-
-            if (canReparent) {
-                const listEl = tray.querySelector('#mm-reparent-list');
-                const searchInput = tray.querySelector('#mm-reparent-search');
-                const canvasBtn = tray.querySelector('#mm-reparent-pick-canvas');
-                const currentParentId = res && res.parent ? res.parent.id : null;
-                if (prevReparentQuery) searchInput.value = prevReparentQuery;
-
-                const renderReparentList = () => {
-                    listEl.replaceChildren();
-                    const q = searchInput.value.trim().toLocaleLowerCase();
-                    const filtered = candidates.filter(c => String(c.text || '').toLocaleLowerCase().includes(q));
-                    filtered.forEach(cand => {
-                        const isCurParent = (cand.id === currentParentId);
-                        const btn = document.createElement('button');
-                        btn.type = 'button';
-                        btn.className = 'mm-connect-row';
-                        btn.style.paddingLeft = `${Math.min(cand.depth, 4) * 10 + 6}px`;
-                        btn.innerHTML = `
-                            <i class="ph ${cand.depth === 0 ? 'ph-compass' : 'ph-arrow-elbow-down-right'} text-gray-400 text-xs shrink-0"></i>
-                            <span class="truncate">${escapeMindMapText(cand.text)}</span>
-                            ${isCurParent ? '<small style="color:#2563eb;background:#eff6ff;">当前父级</small>' : `<small>主链 ${toRoman(cand.chainIdx)}</small>`}
-                        `;
-                        btn.onclick = () => {
-                            closeDockTray({ silentDock: true });
-                            reparentNode(node.id, cand.id);
-                        };
-                        listEl.appendChild(btn);
-                    });
-                    if (!listEl.children.length) {
-                        listEl.innerHTML = '<p class="mm-pop-empty-text">无匹配节点</p>';
-                    }
-                };
-
-                searchInput.oninput = renderReparentList;
-                searchInput.onkeydown = (e) => {
-                    e.stopPropagation();
-                    if (e.key === 'Escape') {
-                        e.preventDefault();
-                        closeDockTray();
-                        refocusSelectedCard();
-                    }
-                };
-                canvasBtn.onclick = (ev) => {
-                    ev.stopPropagation();
-                    if (reparentingSourceNodeId === node.id) {
-                        stopInteractiveReparentMode({ keepTray: true });
-                    } else {
-                        startInteractiveReparentMode(node.id);
-                    }
-                };
-                renderReparentList();
-            }
-        }
+        return dockUi.renderDockTray(data, activePage, options);
     }
 
     function renderCommandDock(options = {}) {
-        const els = getEls();
-        if (!els.dock || !els.dockBar) return;
-
-        const data = peekMindMapData();
-        const activePage = getActiveMindMapPage(data);
-        const chains = getAllMainChains(data);
-        const count = selectedNodeIds.size;
-
-        els.dock.classList.toggle('is-idle', count === 0 && activeDockTray !== 'sheet');
-
-        // 1. 多节点选中态：聚焦批量合流与批量连线
-        if (count > 1) {
-            if (activeDockTray && activeDockTray !== 'connect') {
-                activeDockTray = null;
-                activeSheetTargetId = null;
-            }
-            els.dockBar.innerHTML = `
-                <span class="mm-dock-sel-badge">已选 ${count} 项</span>
-                <button type="button" id="mm-dock-multi-converge" class="mm-dock-btn mm-dock-pill mm-dock-primary" title="将所选节点实线合流至新阶段节点 (Enter)">
-                    <i class="ph ph-arrows-merge"></i><span>合流新节点</span>
-                </button>
-                <button type="button" id="mm-dock-multi-connect" class="mm-dock-btn mm-dock-pill ${(activeDockTray === 'connect' || mergingSourceNodeId) ? 'is-active' : ''}" title="连线或合流至已有目标节点 (M)">
-                    <i class="ph ph-git-merge"></i><span>连线目标</span>
-                </button>
-                <button type="button" id="mm-dock-multi-clear" class="mm-dock-btn" title="取消多选 (Esc)" aria-label="取消多选">
-                    <i class="ph ph-x"></i>
-                </button>
-            `;
-            els.dockBar.querySelector('#mm-dock-multi-converge').onclick = () => {
-                closeDockTray({ silentDock: true });
-                convergeNodesToNext([...selectedNodeIds]);
-            };
-            els.dockBar.querySelector('#mm-dock-multi-connect').onclick = () => {
-                toggleDockTray('connect', null, { mode: 'link' });
-            };
-            els.dockBar.querySelector('#mm-dock-multi-clear').onclick = () => {
-                closeDockTray({ silentDock: true });
-                selectNode(null, false);
-            };
-            renderDockTray(data, activePage, options);
-            return;
-        }
-
-        // 2. 单节点选中态：纯图标紧凑上下文操作栏
-        const singleId = selectedNodeId || (count === 1 ? [...selectedNodeIds][0] : null);
-        const dockIdx = (_lastRenderIndex && _lastRenderIndex.dataRef === data) ? _lastRenderIndex : null;
-        const node = singleId ? (dockIdx?.nodeMap.get(singleId) || findNodeInTree(data, singleId)) : null;
-        if (node) {
-            const res = findParentAndList(data, node.id);
-            const isChainRoot = Boolean(res && res.containerType === 'chains');
-            const isPrimaryRoot = Boolean(data.root && data.root.id === node.id && chains.length <= 1);
-            const isVerticalMain = dockIdx ? dockIdx.verticalSpineIds.has(node.id) : isVerticalSpineNode(data, node.id);
-            const hasForkTracks = Array.isArray(node.branches) && node.branches.some(t => Array.isArray(t) && t.length > 0);
-            const forkOwner = hasForkTracks ? node : (res?.containerType === 'fork-track' ? res.parent : null);
-            let needsForkConverge = false;
-            if (isVerticalMain && forkOwner) {
-                const ownerIsRoot = chains.some(c => c && c.id === forkOwner.id);
-                const ownerRes = ownerIsRoot ? null : findParentAndList(data, forkOwner.id);
-                const ownerHasDownstream = ownerIsRoot
-                    ? Boolean(!forkOwner.collapsed && Array.isArray(forkOwner.children) && forkOwner.children.length > 0)
-                    : Boolean(ownerRes && ownerRes.list && ownerRes.index < ownerRes.list.length - 1);
-                needsForkConverge = forkOwner.forkConverge === false || !ownerHasDownstream;
-            }
-            const hasTag = Boolean(node.tag && MATH_TAGS[node.tag]);
-            const hasPage = Boolean(node.page && node.page > 0);
-            const incomingCount = dockIdx ? (dockIdx.incomingMergeCount.get(node.id) || 0) : getIncomingMergeSources(data, node.id).length;
-            const hasLinks = Boolean(
-                (Array.isArray(node.mergeTo) && node.mergeTo.length > 0) ||
-                (Array.isArray(node.convergeTo) && node.convergeTo.length > 0) ||
-                incomingCount > 0
-            );
-
-            const downTitle = isChainRoot
-                ? '向下推进主链阶段 (Enter)'
-                : (isVerticalMain ? '向下推进下一阶段 (Enter)' : '向下添加同级节点 (Enter)');
-            const rightTitle = isChainRoot
-                ? '在右侧新建并列主链 (Tab)'
-                : '向右展开子分支 (Tab)';
-            const tagTitle = hasTag
-                ? `数学角色：${MATH_TAGS[node.tag].label}（点击更改）`
-                : '标记数学理论角色';
-            const pageTitle = hasPage
-                ? `已关联 P.${node.page}（左键修改 · 右键切换当前页 P）`
-                : '关联 PDF 页码（左键设置 · 右键绑定当前页 P）';
-            const delTitle = isPrimaryRoot
-                ? '清空重置导图 (Del)'
-                : (isChainRoot ? '删除整条主链 (Del)' : '删除节点 (Del)');
-
-            els.dockBar.innerHTML = `
-                <button type="button" id="mm-dock-add-down" class="mm-dock-btn" title="${downTitle}" aria-label="${downTitle}">
-                    <i class="ph ph-rows-plus-bottom"></i>
-                </button>
-                <button type="button" id="mm-dock-add-right" class="mm-dock-btn" title="${rightTitle}" aria-label="${rightTitle}">
-                    <i class="ph ph-columns-plus-right"></i>
-                </button>
-                ${isVerticalMain ? `
-                    <button type="button" id="mm-dock-fork" class="mm-dock-btn" title="向下拆分并行推演 (Shift+Enter)" aria-label="向下拆分并行推演">
-                        <i class="ph ph-git-fork"></i>
-                    </button>
-                ` : ''}
-                ${needsForkConverge ? `
-                    <button type="button" id="mm-dock-converge-fork" class="mm-dock-btn" title="合流并行分支至下游主节点" aria-label="合流并行分支为主节点">
-                        <i class="ph ph-arrows-merge"></i>
-                    </button>
-                ` : ''}
-                <span class="mm-dock-sep" aria-hidden="true"></span>
-                <button type="button" id="mm-dock-edit" class="mm-dock-btn" title="编辑内容与公式 (双击 / F2)" aria-label="编辑节点">
-                    <i class="ph ph-pencil-simple"></i>
-                </button>
-                <button type="button" id="mm-dock-tag" class="mm-dock-btn ${activeDockTray === 'tag' ? 'is-active' : ''} ${hasTag ? 'has-value' : ''}" title="${tagTitle}" aria-label="数学理论角色">
-                    <i class="ph ph-tag"></i>
-                </button>
-                <button type="button" id="mm-dock-page" class="mm-dock-btn ${activeDockTray === 'page' ? 'is-active' : ''} ${hasPage ? 'has-value' : ''}" title="${pageTitle}" aria-label="关联页码">
-                    <i class="ph ph-bookmark-simple"></i>
-                </button>
-                <span class="mm-dock-sep" aria-hidden="true"></span>
-                <button type="button" id="mm-dock-connect" class="mm-dock-btn ${(activeDockTray === 'connect' || mergingSourceNodeId) ? 'is-active' : ''} ${hasLinks ? 'has-value' : ''}" title="连接节点：连线、合流与内容融合 (M)" aria-label="连接节点">
-                    <i class="ph ph-git-merge"></i>
-                </button>
-                <button type="button" id="mm-dock-move" class="mm-dock-btn ${(activeDockTray === 'move' || reparentingSourceNodeId) ? 'is-active' : ''}" title="调整顺序、升降级与挂载父节点 (Alt+方向键 / R)" aria-label="顺序与挂载">
-                    <i class="ph ph-arrows-out-cardinal"></i>
-                </button>
-                <span class="mm-dock-sep" aria-hidden="true"></span>
-                <button type="button" id="mm-dock-delete" class="mm-dock-btn mm-dock-danger" title="${delTitle}" aria-label="${delTitle}">
-                    <i class="ph ph-trash"></i>
-                </button>
-            `;
-
-            els.dockBar.querySelector('#mm-dock-add-down').onclick = () => {
-                closeDockTray({ silentDock: true });
-                if (isChainRoot) addChildNode(node.id);
-                else addSiblingNode(node.id);
-            };
-            els.dockBar.querySelector('#mm-dock-add-right').onclick = () => {
-                closeDockTray({ silentDock: true });
-                if (isChainRoot) addMainChain(null, node.id);
-                else addChildNode(node.id);
-            };
-            const forkBtn = els.dockBar.querySelector('#mm-dock-fork');
-            if (forkBtn) {
-                forkBtn.onclick = () => {
-                    closeDockTray({ silentDock: true });
-                    forkNodeBranch(node.id);
-                };
-            }
-            const convForkBtn = els.dockBar.querySelector('#mm-dock-converge-fork');
-            if (convForkBtn) {
-                convForkBtn.onclick = () => {
-                    closeDockTray({ silentDock: true });
-                    convergeBranches(node.id, { forceFork: true });
-                };
-            }
-            els.dockBar.querySelector('#mm-dock-edit').onclick = () => {
-                closeDockTray({ silentDock: true });
-                startEditingNode(node.id);
-            };
-            els.dockBar.querySelector('#mm-dock-tag').onclick = () => toggleDockTray('tag');
-            const pageBtn = els.dockBar.querySelector('#mm-dock-page');
-            pageBtn.onclick = () => toggleDockTray('page');
-            pageBtn.oncontextmenu = (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                closeDockTray({ silentDock: true });
-                const curPage = (state.currentPhysicalPage && state.currentPhysicalPage > 0) ? state.currentPhysicalPage : 1;
-                setNodePage(node.id, node.page === curPage ? null : curPage);
-            };
-            els.dockBar.querySelector('#mm-dock-connect').onclick = () => toggleDockTray('connect');
-            els.dockBar.querySelector('#mm-dock-move').onclick = () => toggleDockTray('move');
-            els.dockBar.querySelector('#mm-dock-delete').onclick = () => {
-                closeDockTray({ silentDock: true });
-                deleteNode(node.id);
-            };
-
-            renderDockTray(data, activePage, options);
-            return;
-        }
-
-        // 3. 画布空闲态：安静轻量的全局快捷胶囊
-        if (activeDockTray && activeDockTray !== 'sheet') {
-            activeDockTray = null;
-        }
-        els.dockBar.innerHTML = `
-            <button type="button" id="mm-dock-add-chain" class="mm-dock-btn mm-dock-pill" title="新建一条并列主链 (Alt+N)">
-                <i class="ph ph-plus"></i><span>主链</span>
-            </button>
-            <span class="mm-dock-sep" aria-hidden="true"></span>
-            <button type="button" id="mm-dock-sheet-btn" class="mm-dock-btn mm-dock-pill ${activeDockTray === 'sheet' ? 'is-active' : ''} ${activePage?.page ? 'has-value' : ''}" title="导图页设置与关联页码 (左键设置 · 右键绑定当前页 P)">
-                <i class="ph ph-bookmark-simple"></i><span>${activePage?.page ? `P.${activePage.page}` : '本页'}</span>
-            </button>
-            <button type="button" id="mm-dock-fit-btn" class="mm-dock-btn" title="自适应全图视野 (Ctrl+0)" aria-label="自适应全图视野">
-                <i class="ph ph-corners-out"></i>
-            </button>
-            <button type="button" id="mm-dock-expand-btn" class="mm-dock-btn" title="展开 / 折叠所有子分支" aria-label="展开或折叠所有子分支">
-                <i class="ph ph-arrows-in-line-vertical"></i>
-            </button>
-        `;
-        els.dockBar.querySelector('#mm-dock-add-chain').onclick = () => {
-            closeDockTray({ silentDock: true });
-            addMainChain();
-        };
-        const sheetBtn = els.dockBar.querySelector('#mm-dock-sheet-btn');
-        sheetBtn.onclick = () => toggleDockTray('sheet', activePage?.id);
-        sheetBtn.oncontextmenu = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (!activePage) return;
-            closeDockTray({ silentDock: true });
-            const curPage = (state.currentPhysicalPage && state.currentPhysicalPage > 0) ? state.currentPhysicalPage : 1;
-            setMindMapPagePdfPage(activePage.id, activePage.page === curPage ? null : curPage);
-        };
-        els.dockBar.querySelector('#mm-dock-fit-btn').onclick = () => centerView(true, true);
-        els.dockBar.querySelector('#mm-dock-expand-btn').onclick = () => toggleAllNodes(null);
-
-        renderDockTray(data, activePage, options);
+        return dockUi.renderCommandDock(options);
     }
 
-    // ==========================================
-    // 4. 输入、KaTeX 数学公式与 TikZ 图形渲染
     // ==========================================
 
     function startEditingNode(nodeId) {
@@ -3364,8 +2174,9 @@
             // 中文输入法组字过程中的 Enter/Esc 交给输入法，不视为提交
             if (e.isComposing || e.keyCode === 229) return;
 
-            // 1. Ctrl+Enter / Cmd+Enter：兼容阅读器文本块快捷保存逻辑
+            // 1. Ctrl+Enter / Cmd+Enter：兼容阅读器文本块快捷保存逻辑（若已由 QuantumSnippetEngine 处理则不重复触发）
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                if (e.defaultPrevented) return;
                 e.preventDefault();
                 finish(true, true);
                 return;
@@ -3640,6 +2451,9 @@
             }
             draggingNodeId = node.id;
             draggingNodeObj = node;
+            card._mmDragSubtreeIds = new Set();
+            collectSubtreeIds(node, card._mmDragSubtreeIds);
+            window._mmActiveDragSubtreeIds = card._mmDragSubtreeIds;
             card.classList.add('dragging');
             if (e.dataTransfer) {
                 e.dataTransfer.effectAllowed = 'move';
@@ -3649,6 +2463,8 @@
         card.addEventListener('dragend', () => {
             draggingNodeId = null;
             draggingNodeObj = null;
+            window._mmActiveDragSubtreeIds = null;
+            card._mmDragSubtreeIds = null;
             card.classList.remove('dragging');
             document.querySelectorAll('.mm-card[data-drop-hint]').forEach(el => {
                 el.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
@@ -3657,8 +2473,7 @@
         });
         card.addEventListener('dragover', (e) => {
             if (!draggingNodeId || draggingNodeId === node.id) return;
-            const dragSrcNode = draggingNodeObj || findNodeInTree(data, draggingNodeId);
-            if (dragSrcNode && isNodeInSubtree(dragSrcNode, node.id)) return;
+            if (window._mmActiveDragSubtreeIds?.has(node.id)) return;
             e.preventDefault();
             const rect = card.getBoundingClientRect();
             const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
@@ -3945,839 +2760,50 @@
     // 6. SVG 贝塞尔流线引擎：多主链、并行分叉合流与自由合并连线
     // ==========================================
 
+    // SVG 分层合流排版与贝塞尔连线引擎委托至 mindmap-svg.js
+    const svgEngine = window.createMindMapSvgEngine({
+        getEls,
+        getMindMapData,
+        getAllMainChains,
+        walkAllNodes,
+        getLastRenderIndex: () => _lastRenderIndex,
+        getZoom: () => currentZoom,
+        getSelection: () => ({ selectedNodeId, selectedNodeIds }),
+        getInteraction: () => ({
+            mergingSourceNodeId,
+            mergingSourceNodeIds,
+            mergingTargetNodeId,
+            mergeMouseX,
+            mergeMouseY,
+            reparentingSourceNodeId,
+            reparentingTargetNodeId,
+            reparentMouseX,
+            reparentMouseY
+        })
+    });
+
     function prepareConvergenceLayouts(data, renderIndex = null) {
-        convergenceLayouts = [];
-        // 同一个横向论证区域改用分层排布，共享结论不再占据首个来源的子树高度。
-        // 保留复杂并行轨道原有排布；它们的跨区域连接仍由 SVG 独立处理。
-        const rows = [...getEls().treeRoot.querySelectorAll('.mm-lateral-column')];
-        let nodes = renderIndex?.nodeMap || (_lastRenderIndex?.dataRef === data ? _lastRenderIndex.nodeMap : null);
-        if (!nodes) {
-            nodes = new Map();
-            walkAllNodes(data, node => nodes.set(node.id, node));
-        }
-        for (const row of rows) {
-            if (!row.isConnected || row.closest('.mm-convergence-layout') || row.querySelector('.has-fork')) continue;
-            const branches = [...row.querySelectorAll('.mm-tree-branch')];
-            const entries = new Map(branches.map((branch, order) => [branch.dataset.id, {
-                id: branch.dataset.id, branch, order, parents: new Set(), next: new Set(), rank: 0
-            }]));
-            let shared = false;
-            const connect = (source, target) => {
-                if (!entries.has(target) || source.id === target) return;
-                source.next.add(target);
-                entries.get(target).parents.add(source.id);
-            };
-            entries.forEach(entry => {
-                const node = nodes.get(entry.id);
-                if (!node) return;
-                if (!node.collapsed) (node.children || []).forEach(child => connect(entry, child.id));
-                (node.convergeTo || []).forEach(id => {
-                    if (entries.has(id)) { connect(entry, id); shared = true; }
-                });
-            });
-            if (!shared) continue;
-            const indegree = new Map([...entries].map(([id, entry]) => [id, entry.parents.size]));
-            const ordered = [...entries.values()].filter(entry => !entry.parents.size);
-            for (let i = 0; i < ordered.length; i++) {
-                const entry = ordered[i];
-                entry.next.forEach(id => {
-                    const next = entries.get(id);
-                    next.rank = Math.max(next.rank, entry.rank + 1);
-                    indegree.set(id, indegree.get(id) - 1);
-                    if (!indegree.get(id)) ordered.push(next);
-                });
-            }
-            // 已有数据若含循环引用，保持原树视图，不隐藏节点。
-            if (ordered.length !== entries.size) continue;
-            branches.forEach(branch => branch.remove());
-            row.replaceChildren();
-            row.classList.add('mm-convergence-layout');
-            ordered.forEach(entry => {
-                entry.branch.querySelectorAll(':scope > .mm-children-row').forEach(el => el.remove());
-                row.appendChild(entry.branch);
-            });
-            convergenceLayouts.push({ row, entries, ordered });
-        }
-        positionConvergenceLayouts();
+        return svgEngine.prepareConvergenceLayouts(data, renderIndex);
     }
 
     function positionConvergenceLayouts() {
-        if (!convergenceLayouts.length) return;
-        const activeLayouts = [];
-        // Phase 1: 批量读取所有合流分支的卡片尺寸，避免多组布局间读写交替引发强制同步回流
-        for (const layout of convergenceLayouts) {
-            if (!layout.row.isConnected) continue;
-            const columns = [];
-            layout.ordered.forEach(entry => {
-                const card = entry.branch.querySelector(':scope > .mm-card-wrapper');
-                entry.width = card.offsetWidth;
-                entry.height = card.offsetHeight;
-                (columns[entry.rank] ||= []).push(entry);
-            });
-            activeLayouts.push({ row: layout.row, entries: layout.entries, ordered: layout.ordered, columns });
-        }
-        // Phase 2: 纯数值计算 + 批量样式写入
-        for (const { row, entries, ordered, columns } of activeLayouts) {
-            // 自右向左预估每个节点的独占子分支高度跨度，避免同一列中多子节点父卡片与相邻卡片挤在一起
-            for (let r = columns.length - 1; r >= 0; r--) {
-                const col = columns[r] || [];
-                col.forEach(entry => {
-                    const exclChildren = [...entry.next]
-                        .map(id => entries.get(id))
-                        .filter(ch => ch && ch.parents.size === 1);
-                    if (exclChildren.length > 1) {
-                        const chSpan = exclChildren.reduce((s, ch) => s + (ch.spanHeight || ch.height), 0)
-                            + (exclChildren.length - 1) * 32;
-                        entry.spanHeight = Math.max(entry.height, chSpan);
-                    } else {
-                        entry.spanHeight = entry.height;
-                    }
-                });
-            }
-            let x = 0;
-            columns.forEach(column => {
-                column.forEach(entry => {
-                    entry.x = x;
-                    const parents = [...entry.parents].map(id => entries.get(id));
-                    entry.cy = parents.length
-                        ? parents.reduce((sum, p) => sum + p.cy, 0) / parents.length
-                        : 0;
-                });
-                column.sort((a, b) => a.cy - b.cy || a.order - b.order);
-                // 多路输出围绕原中心展开，邻接卡片至少保留 32px 间隔。
-                const desiredCenter = column.reduce((sum, e) => sum + e.cy, 0) / column.length;
-                let bottom = -Infinity;
-                column.forEach(entry => {
-                    const halfSpan = (entry.spanHeight || entry.height) / 2;
-                    entry.cy = Math.max(entry.cy, bottom + 32 + halfSpan);
-                    bottom = entry.cy + halfSpan;
-                });
-                const shift = desiredCenter - column.reduce((sum, e) => sum + e.cy, 0) / column.length;
-                column.forEach(entry => { entry.cy += shift; });
-                x += Math.max(...column.map(entry => entry.width)) + 64;
-            });
-            const top = Math.min(...ordered.map(entry => entry.cy - entry.height / 2));
-            const bottom = Math.max(...ordered.map(entry => entry.cy + entry.height / 2));
-            ordered.forEach(entry => {
-                entry.branch.style.left = `${entry.x}px`;
-                entry.branch.style.top = `${entry.cy - entry.height / 2 - top}px`;
-            });
-            row.style.width = `${x - 64}px`;
-            row.style.height = `${bottom - top}px`;
-        }
+        return svgEngine.positionConvergenceLayouts();
     }
 
-    let svgUpdateRaf = 0;
     function scheduleSvgConnectionsUpdate() {
-        if (svgUpdateRaf) return;
-        svgUpdateRaf = requestAnimationFrame(() => {
-            svgUpdateRaf = 0;
-            updateSvgConnections();
-        });
+        return svgEngine.scheduleSvgConnectionsUpdate();
     }
 
     function updateSvgConnections(options = {}) {
-        if (svgUpdateRaf) {
-            cancelAnimationFrame(svgUpdateRaf);
-            svgUpdateRaf = 0;
-        }
-        const els = getEls();
-        if (!els.canvas || !els.treeRoot) return;
-        if (!options.skipConvergencePosition) {
-            positionConvergenceLayouts();
-        }
-
-        let svg = els.svgCanvas || document.getElementById('mindmap-svg-canvas');
-        if (!svg) {
-            svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-            svg.id = 'mindmap-svg-canvas';
-            svg.setAttribute('class', 'pointer-events-none absolute inset-0 overflow-visible');
-            svg.style.zIndex = '1';
-            svg.style.width = '100%';
-            svg.style.height = '100%';
-            els.canvas.insertBefore(svg, els.treeRoot);
-        }
-
-        // 所有实线共用方向箭头；末端采用圆弧形设计 (⌒ 造型，而非尖锐角标 >)。
-        svg.innerHTML = `<defs>${[
-            ['mm-spine-arrow', 'var(--mm-flow-color)'], ['mm-spine-arrow-active', 'var(--mm-flow-active-color)'],
-            ['mm-merge-arrow', '#818cf8'], ['mm-merge-arrow-active', '#4f46e5'],
-            ['mm-reparent-arrow-active', '#d97706']
-        ].map(([id, color]) => `<marker id="${id}" viewBox="0 0 10 10" refX="7.5" refY="5"
-            markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">
-            <path d="M 1.5 1.5 C 5.5 2, 7.5 3.5, 7.5 5 C 7.5 6.5, 5.5 8, 1.5 8.5" fill="none" stroke="${color}"
-                stroke-width="${id.endsWith('-active') ? '1.8' : '1.5'}" stroke-linecap="round" />
-        </marker>`).join('')}</defs>`;
-
-        const data = options.data || getMindMapData();
-        const chains = getAllMainChains(data);
-        if (!chains || chains.length === 0) {
-            _svgLayoutCache = null;
-            return;
-        }
-
-        const canvasRect = els.canvas.getBoundingClientRect();
-        const zoom = currentZoom || 1.0;
-        if (zoom <= 0) return;
-
-        // 每轮只测量一次卡片；缩放后的坐标统一换回导图坐标。
-        const cards = new Map();
-        els.treeRoot.querySelectorAll('.mm-card').forEach(card => cards.set(card.dataset.id, card));
-        const rects = new Map();
-        function getCardEl(id) { return cards.get(id); }
-        function bounds(el) {
-            const r = el.getBoundingClientRect();
-            return { left: (r.left - canvasRect.left) / zoom, right: (r.right - canvasRect.left) / zoom,
-                top: (r.top - canvasRect.top) / zoom, bottom: (r.bottom - canvasRect.top) / zoom,
-                cx: (r.left + r.width / 2 - canvasRect.left) / zoom,
-                cy: (r.top + r.height / 2 - canvasRect.top) / zoom };
-        }
-        function cardBounds(id) {
-            if (!rects.has(id) && cards.has(id)) rects.set(id, bounds(cards.get(id)));
-            return rects.get(id);
-        }
-        function forkRow(id) {
-            return getCardEl(id)?.closest('.mm-tree-branch')?.querySelector(':scope > .mm-fork-branches-row');
-        }
-
-        // 优先复用 renderIndex 中单次扫描已生成的入向实线计数，避免每轮 SVG 绘制重复全树遍历
-        const activeRenderIndex = options.renderIndex || (_lastRenderIndex && _lastRenderIndex.dataRef === data ? _lastRenderIndex : null);
-        let incomingCountMap = activeRenderIndex?.incomingSolidCount || null;
-        if (!incomingCountMap) {
-            incomingCountMap = new Map();
-            walkAllNodes(data, n => {
-                (n.children || []).forEach(c => incomingCountMap.set(c.id, (incomingCountMap.get(c.id) || 0) + 1));
-                (n.convergeTo || []).forEach(tId => incomingCountMap.set(tId, (incomingCountMap.get(tId) || 0) + 1));
-            });
-        }
-
-        // 垂直通道去重记录：不同来源且不同汇合目标的竖线段若在同列间隙发生 Y 区间重叠，自动错开车道 X 坐标
-        const usedVerticalLanes = [];
-        function allocateVerticalLane(baseX, y1, y2, fromId, toId, minX = -Infinity, maxX = Infinity) {
-            const minY = Math.min(y1, y2);
-            const maxY = Math.max(y1, y2);
-            if (maxY - minY < 2) return baseX;
-            const isSharedTarget = (incomingCountMap.get(toId) || 0) > 1;
-            const groupKey = isSharedTarget ? `in:${toId}` : `out:${fromId}`;
-
-            // 若同组（同一分叉源或同一合流目标）已分配过车道，直接复用以保持共享主干整洁汇合
-            const existingSameGroup = usedVerticalLanes.find(l =>
-                l.groupKey === groupKey && Math.abs(l.baseX - baseX) <= 8
-            );
-            if (existingSameGroup) {
-                existingSameGroup.minY = Math.min(existingSameGroup.minY, minY);
-                existingSameGroup.maxY = Math.max(existingSameGroup.maxY, maxY);
-                return existingSameGroup.x;
-            }
-
-            let candidateX = baseX;
-            const offsets = [0, -8, 7, -15, 13, -22];
-            for (const off of offsets) {
-                const testX = Math.max(minX, Math.min(maxX, baseX + off));
-                const conflict = usedVerticalLanes.some(l =>
-                    l.groupKey !== groupKey &&
-                    Math.abs(l.x - testX) < 5.5 &&
-                    Math.min(l.maxY, maxY) > Math.max(l.minY, minY) - 4
-                );
-                if (!conflict) {
-                    candidateX = testX;
-                    break;
-                }
-            }
-            usedVerticalLanes.push({ baseX, x: candidateX, minY, maxY, groupKey });
-            return candidateX;
-        }
-
-        // 检测折线段是否穿过无关卡片内部（用于跨阶段/跨列长连线自动绕障）
-        const allCardBounds = [];
-        cards.forEach((_, id) => {
-            const b = cardBounds(id);
-            if (b) allCardBounds.push({ id, ...b });
-        });
-
-        function routeHitsObstacles(pts, fromId, toId) {
-            return window.MindMapRouter.routeHitsObstacles(allCardBounds, pts, fromId, toId);
-        }
-        function roundedRoute(points) {
-            return window.MindMapRouter.roundedRoute(points);
-        }
-        // 记录所有实线折线段与卡片端口占用情况，供按 M 建立的虚线箭头智能避让，防止与实线重合
-        const solidSegments = [];
-        const solidEndpoints = [];
-        const solidEndpointsByNode = new Map();
-        const placedMergeRoutes = [];
-        const pathFrag = document.createDocumentFragment();
-        const solidPaths = [];
-        const convergenceTargets = new Set();
-
-        function pushSolidEndpoint(nodeId, x, y) {
-            const ep = { nodeId, x, y };
-            solidEndpoints.push(ep);
-            let list = solidEndpointsByNode.get(nodeId);
-            if (!list) {
-                list = [];
-                solidEndpointsByNode.set(nodeId, list);
-            }
-            list.push(ep);
-        }
-
-        function recordSolidRoute(fromId, toId, pts) {
-            if (!Array.isArray(pts) || pts.length < 2) return;
-            const first = pts[0];
-            const last = pts[pts.length - 1];
-            pushSolidEndpoint(fromId, first[0], first[1]);
-            pushSolidEndpoint(toId, last[0], last[1]);
-            for (let i = 0; i < pts.length - 1; i++) {
-                const x1 = pts[i][0], y1 = pts[i][1];
-                const x2 = pts[i + 1][0], y2 = pts[i + 1][1];
-                const len = Math.hypot(x2 - x1, y2 - y1);
-                if (len >= 1) {
-                    solidSegments.push({
-                        x1, y1, x2, y2, len,
-                        minX: x1 < x2 ? x1 : x2,
-                        maxX: x1 > x2 ? x1 : x2,
-                        minY: y1 < y2 ? y1 : y2,
-                        maxY: y1 > y2 ? y1 : y2,
-                        ux: (x2 - x1) / len,
-                        uy: (y2 - y1) / len,
-                        fromId, toId
-                    });
-                }
-            }
-        }
-
-        function detourHorizontalObstacles(points, f, t, lane, fromId, toId) {
-            const obstacles = routeHitsObstacles(points, fromId, toId);
-            if (!obstacles.length) return points;
-            const startX = f.right + 2;
-            const exitX = Math.min(f.right + 18, lane);
-            const entryX = Math.min(lane, t.left - 14);
-            const minObsTop = Math.min(...obstacles.map(o => o.top));
-            const maxObsBottom = Math.max(...obstacles.map(o => o.bottom));
-            const corridorAbove = minObsTop - 16;
-            const corridorBelow = maxObsBottom + 16;
-            const midY = Math.abs(f.cy - corridorAbove) + Math.abs(t.cy - corridorAbove) <=
-                         Math.abs(f.cy - corridorBelow) + Math.abs(t.cy - corridorBelow)
-                ? corridorAbove
-                : corridorBelow;
-            const detourPts = [
-                [startX, f.cy],
-                [exitX, f.cy],
-                [exitX, midY],
-                [entryX, midY],
-                [entryX, t.cy],
-                [t.left - 5, t.cy]
-            ];
-            return routeHitsObstacles(detourPts, fromId, toId).length < obstacles.length ? detourPts : points;
-        }
-
-        function appendFlow(fromId, toId, axis, lane = null, detail = false) {
-            const f = cardBounds(fromId), t = cardBounds(toId);
-            if (!f || !t) return;
-            let points;
-            if (axis === 'vertical') {
-                const y = lane ?? (t.top - 20);
-                points = [[f.cx, f.bottom + 2], [f.cx, y], [t.cx, y], [t.cx, t.top - 5]];
-            } else {
-                const start = f.right + 2;
-                const inConvLayout = Boolean(getCardEl(toId)?.closest('.mm-convergence-layout'));
-                const baseX = inConvLayout ? t.left - 28 : (lane ?? (t.left - 20));
-                const x = allocateVerticalLane(baseX, f.cy, t.cy, fromId, toId, start + 10, t.left - 12);
-                points = [[start, f.cy], [x, f.cy], [x, t.cy], [t.left - 5, t.cy]];
-                if (inConvLayout && t.left > f.right + 10) {
-                    points = detourHorizontalObstacles(points, f, t, x, fromId, toId);
-                }
-            }
-            recordSolidRoute(fromId, toId, points);
-            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-            path.setAttribute('d', roundedRoute(points));
-            path.setAttribute('class', detail ? 'mm-connector-path' : 'mm-connector-spine');
-            path.setAttribute('marker-end', 'url(#mm-spine-arrow)');
-            path.dataset.parentId = fromId;
-            path.dataset.childId = toId;
-            solidPaths.push(path);
-            pathFrag.appendChild(path);
-        }
-        function tracksOf(node) {
-            return (node.branches || []).filter(track => Array.isArray(track) && track.length);
-        }
-
-        function drawLateralConnections(node) {
-            if (!node || node.collapsed) return;
-            const children = node.children || [];
-            const first = children.length && cardBounds(children[0].id);
-            children.forEach(child => {
-                appendFlow(node.id, child.id, 'horizontal', first ? first.left - 20 : null, true);
-                drawLateralConnections(child);
-            });
-        }
-        function drawSpineSequence(sequence, upstreamId = null, downstreamId = null, entryLane = null, exitLane = null) {
-            if (!Array.isArray(sequence) || !sequence.length) return;
-            if (upstreamId) appendFlow(upstreamId, sequence[0].id, 'vertical', entryLane);
-            sequence.forEach((node, i) => {
-                drawLateralConnections(node);
-                const nextId = sequence[i + 1]?.id || downstreamId;
-                const lane = sequence[i + 1] ? null : exitLane;
-                const tracks = tracksOf(node);
-                if (tracks.length) {
-                    const row = forkRow(node.id);
-                    const r = row && bounds(row);
-                    const converge = node.forkConverge !== false && nextId;
-                    tracks.forEach(track => drawSpineSequence(track, node.id, converge ? nextId : null,
-                        r ? r.top - 20 : null, lane ?? (r ? r.bottom + 20 : null)));
-                    if (!converge && nextId) appendFlow(node.id, nextId, 'vertical', lane);
-                } else if (nextId) appendFlow(node.id, nextId, 'vertical', lane);
-            });
-        }
-        chains.forEach(root => {
-            const sequence = !root.collapsed ? (root.children || []) : [];
-            const tracks = tracksOf(root);
-            if (tracks.length) {
-                const row = forkRow(root.id);
-                const r = row && bounds(row);
-                const target = root.forkConverge !== false ? sequence[0]?.id : null;
-                tracks.forEach(track => drawSpineSequence(track, root.id, target,
-                    r ? r.top - 20 : null, r ? r.bottom + 20 : null));
-                drawSpineSequence(sequence, target ? null : root.id);
-            } else drawSpineSequence(sequence, root.id);
-        });
-
-        // 3.1 先绘制实线合流分支连线 (node.convergeTo)，以便后续虚线箭头完整避让全部实线
-        function drawSolidConvergeLinks(fromCard, toCard, fromId, toId, preview = false) {
-            if (!fromCard || !toCard) return;
-            const f = cardBounds(fromId);
-            const t = cardBounds(toId);
-            if (!f || !t) return;
-
-            let points;
-            const startX = f.right + 2;
-
-            if (t.left > f.right + 10) {
-                // 目标在右侧下游：采用教科书式平滑正交圆角分支，与常规树分支入口完全对齐
-                const inConvLayout = Boolean(toCard.closest('.mm-convergence-layout'));
-                const baseLane = inConvLayout ? t.left - 28 : t.left - 20;
-                const lane = allocateVerticalLane(baseLane, f.cy, t.cy, fromId, toId, f.right + 10, t.left - 12);
-                points = detourHorizontalObstacles([[startX, f.cy], [lane, f.cy], [lane, t.cy], [t.left - 5, t.cy]], f, t, lane, fromId, toId);
-            } else if (Math.abs(t.cx - f.cx) < 50) {
-                // 同列或上下相邻节点（如连入同级兄弟）：走右侧呼吸留白
-                const baseLane = Math.max(f.right, t.right) + 24;
-                const lane = allocateVerticalLane(baseLane, f.cy, t.cy, fromId, toId, Math.max(f.right, t.right) + 12, Infinity);
-                points = [[startX, f.cy], [lane, f.cy], [lane, t.cy], [t.right + 5, t.cy]];
-            } else if (t.right < f.left) {
-                // 目标在左侧上游：沿左侧通道绕行接入
-                const baseLane = Math.min(f.left, t.left) - 20;
-                const lane = allocateVerticalLane(baseLane, f.cy, t.cy, fromId, toId, -Infinity, Math.min(f.left, t.left) - 12);
-                points = [[f.left - 2, f.cy], [lane, f.cy], [lane, t.cy], [t.left - 5, t.cy]];
-            } else {
-                // 其他方位通用平滑对齐
-                const lane = (f.cx < t.cx) ? t.left - 20 : t.right + 20;
-                points = [[startX, f.cy], [lane, f.cy], [lane, t.cy], [t.left - 5, t.cy]];
-            }
-
-            if (!preview) recordSolidRoute(fromId, toId, points);
-            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-            path.setAttribute('d', roundedRoute(points));
-            const isHighlighted = (selectedNodeId === fromId || selectedNodeId === toId || selectedNodeIds.has(fromId) || selectedNodeIds.has(toId));
-            path.setAttribute('class', preview ? 'mm-connector-converge-preview' : `mm-connector-converge${isHighlighted ? ' highlighted' : ''}`);
-            path.setAttribute('marker-end', 'url(#mm-spine-arrow)');
-            path.dataset.parentId = fromId;
-            path.dataset.childId = toId;
-            if (!preview) {
-                convergenceTargets.add(toId);
-                solidPaths.push(path);
-            }
-            pathFrag.appendChild(path);
-        }
-
-        walkAllNodes(data, (node) => {
-            if (!Array.isArray(node.convergeTo) || node.convergeTo.length === 0) return;
-            const fromCard = getCardEl(node.id);
-            if (!fromCard) return;
-            node.convergeTo.forEach(targetId => {
-                const toCard = getCardEl(targetId);
-                if (toCard) {
-                    drawSolidConvergeLinks(fromCard, toCard, node.id, targetId);
-                }
-            });
-        });
-
-        // 3.2 绘制跨分支 / 跨主链自由合并虚线箭头 (node.mergeTo，智能避让已有实线与卡片)
-        const routerCtx = {
-            allCardBounds,
-            solidEndpoints,
-            solidEndpointsByNode,
-            solidSegments,
-            placedMergeRoutes
-        };
-        const getMergeCardPort = (rect, side, isTarget, shift = 0) =>
-            window.MindMapRouter.getMergeCardPort(rect, side, isTarget, shift);
-        const scoreMergeCandidate = (cand, fromId, toId, bestScore = Infinity) =>
-            window.MindMapRouter.scoreMergeCandidate(cand, fromId, toId, routerCtx, bestScore);
-
-        function drawCustomMergeLinks(fromCard, toCard, fromId, toId, preview = false, targetContainer = pathFrag) {
-            if (!fromCard || !toCard) return;
-            const f = cardBounds(fromId) || bounds(fromCard);
-            const t = cardBounds(toId) || bounds(toCard);
-            if (!f || !t) return;
-
-            const dx = t.cx - f.cx;
-            const dy = t.cy - f.cy;
-            const signX = dx >= 0 ? 1 : -1;
-            const signY = dy >= 0 ? 1 : -1;
-            const sameCol = Math.min(f.right, t.right) > Math.max(f.left, t.left) - 18;
-            const sameRow = Math.min(f.bottom, t.bottom) > Math.max(f.top, t.top) - 18;
-            const hFrom = dx >= 0 ? 'right' : 'left';
-            const hTo = dx >= 0 ? 'left' : 'right';
-            const vFrom = dy >= 0 ? 'bottom' : 'top';
-            const vTo = dy >= 0 ? 'top' : 'bottom';
-
-            const candidates = [];
-
-            // 候选组 1：左右外侧 C 形圆弧通道（适用于同列兄弟节点、跨阶段主干节点，自动挑无实线的一侧）
-            if (sameCol || Math.abs(dx) < 180) {
-                for (const bulge of [28, 46, 68]) {
-                    for (const shiftMag of [0, 10]) {
-                        const p1R = getMergeCardPort(f, 'right', false, signY * shiftMag);
-                        const p2R = getMergeCardPort(t, 'right', true, -signY * shiftMag);
-                        const laneR = Math.max(f.right, t.right) + bulge;
-                        candidates.push({
-                            p1: p1R,
-                            cp1: { x: laneR, y: p1R.y },
-                            cp2: { x: laneR, y: p2R.y },
-                            p2: p2R,
-                            basePenalty: (sameCol ? 8 : 30) + bulge * 0.22 + shiftMag * 0.2
-                        });
-
-                        const p1L = getMergeCardPort(f, 'left', false, signY * shiftMag);
-                        const p2L = getMergeCardPort(t, 'left', true, -signY * shiftMag);
-                        const laneL = Math.min(f.left, t.left) - bulge;
-                        candidates.push({
-                            p1: p1L,
-                            cp1: { x: laneL, y: p1L.y },
-                            cp2: { x: laneL, y: p2L.y },
-                            p2: p2L,
-                            basePenalty: (sameCol ? 8 : 30) + bulge * 0.22 + shiftMag * 0.2
-                        });
-                    }
-                }
-            }
-
-            // 候选组 2：上下外侧 U 形拱桥通道（适用于同行节点已有水平实线连接、或中间存在障碍卡片）
-            if (sameRow || !sameCol) {
-                const fQuarter = Math.round((f.right - f.left) * 0.28);
-                const tQuarter = Math.round((t.right - t.left) * 0.28);
-                for (const bulge of [26, 44, 66]) {
-                    for (const useQuarter of [false, true]) {
-                        const sF = useQuarter ? signX * fQuarter : 0;
-                        const sT = useQuarter ? -signX * tQuarter : 0;
-                        const p1T = getMergeCardPort(f, 'top', false, sF);
-                        const p2T = getMergeCardPort(t, 'top', true, sT);
-                        const laneT = Math.min(f.top, t.top) - bulge;
-                        candidates.push({
-                            p1: p1T,
-                            cp1: { x: p1T.x, y: laneT },
-                            cp2: { x: p2T.x, y: laneT },
-                            p2: p2T,
-                            basePenalty: (sameRow ? 10 : 24) + bulge * 0.22 + (useQuarter ? 0 : 4)
-                        });
-
-                        const p1B = getMergeCardPort(f, 'bottom', false, sF);
-                        const p2B = getMergeCardPort(t, 'bottom', true, sT);
-                        const laneB = Math.max(f.bottom, t.bottom) + bulge;
-                        candidates.push({
-                            p1: p1B,
-                            cp1: { x: p1B.x, y: laneB },
-                            cp2: { x: p2B.x, y: laneB },
-                            p2: p2B,
-                            basePenalty: (sameRow ? 10 : 24) + bulge * 0.22 + (useQuarter ? 0 : 4)
-                        });
-                    }
-                }
-            }
-
-            // 候选组 3：横向侧边对连 + 法向拱度偏移（避免与水平/正交实线共线）
-            if (!sameCol) {
-                const hGap = Math.max(16, Math.abs(dx) - ((f.right - f.left) + (t.right - t.left)) / 2);
-                const camberScale = Math.min(1, Math.max(0.45, hGap / 90));
-                for (const shift of [0, -10, 10]) {
-                    for (const rawCamber of [0, -32, 32, -54, 54]) {
-                        const camber = Math.round(rawCamber * camberScale);
-                        const p1 = getMergeCardPort(f, hFrom, false, shift);
-                        const p2 = getMergeCardPort(t, hTo, true, shift);
-                        const spanX = Math.max(24, Math.min(90, Math.abs(p2.x - p1.x) * 0.45));
-                        candidates.push({
-                            p1,
-                            cp1: { x: p1.x + p1.nx * spanX, y: p1.y + camber },
-                            cp2: { x: p2.x + p2.nx * spanX, y: p2.y + camber * 0.35 },
-                            p2,
-                            basePenalty: 6 + Math.abs(shift) * 0.35 + Math.abs(rawCamber) * 0.16
-                        });
-                    }
-                }
-            }
-
-            // 候选组 4：纵向底/顶对连 + 横向拱度偏移（避免与主干竖向实线共线）
-            if (!sameRow) {
-                const fShift = Math.round((f.right - f.left) * 0.24);
-                const tShift = Math.round((t.right - t.left) * 0.24);
-                const vGap = Math.max(12, Math.abs(dy) - ((f.bottom - f.top) + (t.bottom - t.top)) / 2);
-                const camberScale = Math.min(1, Math.max(0.3, vGap / 70));
-                for (const dir of [0, 1, -1]) {
-                    for (const rawCamberX of [0, 26, -26, 46, -46]) {
-                        const camberX = Math.round(rawCamberX * camberScale);
-                        const p1 = getMergeCardPort(f, vFrom, false, dir * fShift);
-                        const p2 = getMergeCardPort(t, vTo, true, dir * tShift);
-                        const spanY = Math.max(12, Math.min(80, Math.abs(p2.y - p1.y) * 0.45));
-                        candidates.push({
-                            p1,
-                            cp1: { x: p1.x + dx * 0.12 + camberX, y: p1.y + p1.ny * spanY },
-                            cp2: { x: p2.x - dx * 0.12 + camberX * 0.35, y: p2.y + p2.ny * spanY },
-                            p2,
-                            basePenalty: 8 + Math.abs(dir) * 4 + Math.abs(rawCamberX) * 0.16
-                        });
-                    }
-                }
-            }
-
-            // 候选组 5：对角 L 形正交出射圆弧（利用上下空置边连入左右边，或左右边连入上下空置边，天然避开正交树分支）
-            if (!sameCol && !sameRow) {
-                const fQuarter = Math.round((f.right - f.left) * 0.24);
-                const tQuarter = Math.round((t.right - t.left) * 0.24);
-                for (const s1 of [0, signX * fQuarter]) {
-                    for (const s2 of [0, -signY * 9]) {
-                        const p1 = getMergeCardPort(f, vFrom, false, s1);
-                        const p2 = getMergeCardPort(t, hTo, true, s2);
-                        candidates.push({
-                            p1,
-                            cp1: { x: p1.x, y: p1.y + p1.ny * Math.max(26, Math.abs(p2.y - p1.y) * 0.52) },
-                            cp2: { x: p2.x + p2.nx * Math.max(30, Math.abs(p2.x - p1.x) * 0.52), y: p2.y },
-                            p2,
-                            basePenalty: 11 + (s1 ? 1 : 3) + Math.abs(s2) * 0.15
-                        });
-                    }
-                }
-                for (const s1 of [0, signY * 9]) {
-                    for (const s2 of [0, -signX * tQuarter]) {
-                        const p1 = getMergeCardPort(f, hFrom, false, s1);
-                        const p2 = getMergeCardPort(t, vTo, true, s2);
-                        candidates.push({
-                            p1,
-                            cp1: { x: p1.x + p1.nx * Math.max(30, Math.abs(p2.x - p1.x) * 0.52), y: p1.y },
-                            cp2: { x: p2.x, y: p2.y + p2.ny * Math.max(26, Math.abs(p2.y - p1.y) * 0.52) },
-                            p2,
-                            basePenalty: 11 + Math.abs(s1) * 0.15 + (s2 ? 1 : 3)
-                        });
-                    }
-                }
-            }
-
-            let best = candidates[0];
-            let bestScore = Infinity;
-            for (const cand of candidates) {
-                const sc = scoreMergeCandidate(cand, fromId, toId, bestScore);
-                if (sc < bestScore) {
-                    bestScore = sc;
-                    best = cand;
-                }
-            }
-
-            if (!preview && best && best.pts) {
-                placedMergeRoutes.push({
-                    p1: best.p1,
-                    p2: best.p2,
-                    pts: best.pts,
-                    minX: best.minX,
-                    maxX: best.maxX,
-                    minY: best.minY,
-                    maxY: best.maxY
-                });
-            }
-
-            const { p1, cp1, cp2, p2 } = best;
-            const d = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} C ${cp1.x.toFixed(1)} ${cp1.y.toFixed(1)}, ${cp2.x.toFixed(1)} ${cp2.y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
-            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-            path.setAttribute('d', d);
-
-            const isHighlighted = (selectedNodeId === fromId || selectedNodeId === toId || selectedNodeIds.has(fromId) || selectedNodeIds.has(toId));
-            path.setAttribute('class', preview ? 'mm-connector-merge-preview' : `mm-connector-merge ${isHighlighted ? 'highlighted' : ''}`);
-            path.setAttribute('marker-end', isHighlighted || preview ? 'url(#mm-merge-arrow-active)' : 'url(#mm-merge-arrow)');
-            path.dataset.parentId = fromId;
-            path.dataset.childId = toId;
-            targetContainer.appendChild(path);
-        }
-
-        walkAllNodes(data, (node) => {
-            if (!Array.isArray(node.mergeTo) || node.mergeTo.length === 0) return;
-            const fromCard = getCardEl(node.id);
-            if (!fromCard) return;
-            node.mergeTo.forEach(targetId => {
-                const toCard = getCardEl(targetId);
-                if (toCard) {
-                    drawCustomMergeLinks(fromCard, toCard, node.id, targetId);
-                }
-            });
-        });
-
-        // 同一合流的结构父子边与显式 convergeTo 边采用同一视觉角色。
-        if (convergenceTargets.size > 0) {
-            for (let i = 0; i < solidPaths.length; i++) {
-                const path = solidPaths[i];
-                if (convergenceTargets.has(path.dataset.childId)) {
-                    path.classList.add('mm-connector-converge');
-                    path.dataset.convergenceId = path.dataset.childId;
-                }
-            }
-        }
-        svg.appendChild(pathFrag);
-        if (selectedNodeId || selectedNodeIds.size > 0) {
-            highlightConnections(selectedNodeId);
-        }
-
-        _svgLayoutCache = {
-            svg,
-            cards,
-            cardBounds,
-            solidEndpointsByNode,
-            drawCustomMergeLinks
-        };
-
-        updateInteractivePreviewPaths(canvasRect, zoom);
+        return svgEngine.updateSvgConnections(options);
     }
 
-    // 交互式连线/挂载预览增量更新：仅重绘 1 条跟随鼠标的预览路径，避免 mousemove 触发全图重算
     function updateInteractivePreviewPaths(providedCanvasRect = null, providedZoom = null) {
-        const els = getEls();
-        const svg = els.svgCanvas || document.getElementById('mindmap-svg-canvas');
-        if (!svg || !els.canvas) return;
-        const activeSourceIds = (mergingSourceNodeIds && mergingSourceNodeIds.length > 0)
-            ? mergingSourceNodeIds
-            : (mergingSourceNodeId ? [mergingSourceNodeId] : []);
-        const hasReparent = Boolean(reparentingSourceNodeId);
-
-        if (activeSourceIds.length === 0 && !hasReparent) {
-            svg.querySelectorAll('.mm-connector-merge-preview, .mm-connector-reparent-preview').forEach(p => p.remove());
-            return;
-        }
-        if (!_svgLayoutCache || _svgLayoutCache.svg !== svg || !svg.isConnected) {
-            updateSvgConnections();
-            return;
-        }
-
-        const { cards, cardBounds, solidEndpointsByNode, drawCustomMergeLinks } = _svgLayoutCache;
-        const canvasRect = providedCanvasRect || els.canvas.getBoundingClientRect();
-        const zoom = providedZoom || currentZoom || 1.0;
-        if (zoom <= 0) return;
-
-        svg.querySelectorAll('.mm-connector-merge-preview, .mm-connector-reparent-preview').forEach(p => p.remove());
-        const previewFrag = document.createDocumentFragment();
-        const getMergeCardPort = (rect, side, isTarget, shift = 0) =>
-            window.MindMapRouter.getMergeCardPort(rect, side, isTarget, shift);
-
-        // 4. 若处于交互式点击连线合并模式，实时为所有选中的源节点绘制跟随鼠标或吸附目标的动态预览曲线
-        if (activeSourceIds.length > 0) {
-            const targetCard = mergingTargetNodeId ? cards.get(mergingTargetNodeId) : null;
-            if (mergingTargetNodeId && targetCard) {
-                activeSourceIds.forEach(srcId => {
-                    const srcCard = cards.get(srcId);
-                    if (srcCard) {
-                        drawCustomMergeLinks(srcCard, targetCard, srcId, mergingTargetNodeId, true, previewFrag);
-                    }
-                });
-            } else if (mergeMouseX && mergeMouseY) {
-                activeSourceIds.forEach(srcId => {
-                    const sB = cardBounds(srcId);
-                    if (sB) {
-                        const endX = (mergeMouseX - canvasRect.left) / zoom;
-                        const endY = (mergeMouseY - canvasRect.top) / zoom;
-                        const dx = endX - sB.cx;
-                        const dy = endY - sB.cy;
-                        const side = Math.abs(dx) > Math.abs(dy)
-                            ? (dx >= 0 ? 'right' : 'left')
-                            : (dy >= 0 ? 'bottom' : 'top');
-                        let p1 = getMergeCardPort(sB, side, false, 0);
-                        const srcEps = solidEndpointsByNode.get(srcId);
-                        const portBusy = Boolean(srcEps && srcEps.some(ep => Math.hypot(p1.x - ep.x, p1.y - ep.y) < 9));
-                        if (portBusy) {
-                            const shiftDir = (side === 'left' || side === 'right') ? (dy >= 0 ? 10 : -10) : (dx >= 0 ? 14 : -14);
-                            p1 = getMergeCardPort(sB, side, false, shiftDir);
-                        }
-
-                        const dist = Math.max(28, Math.hypot(endX - p1.x, endY - p1.y) * 0.42);
-                        const cp1x = p1.x + p1.nx * dist + (p1.ny !== 0 ? (endX - p1.x) * 0.18 : 0);
-                        const cp1y = p1.y + p1.ny * dist + (p1.nx !== 0 ? (endY - p1.y) * 0.18 : 0);
-                        const cp2x = endX - (endX - p1.x) * 0.25;
-                        const cp2y = endY - (endY - p1.y) * 0.25;
-
-                        const previewPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-                        previewPath.setAttribute('d', `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`);
-                        previewPath.setAttribute('class', 'mm-connector-merge-preview');
-                        previewPath.setAttribute('marker-end', 'url(#mm-merge-arrow-active)');
-                        previewFrag.appendChild(previewPath);
-                    }
-                });
-            }
-        }
-
-        // 5. 若处于交互式更改挂载父节点模式，实时绘制从候选新父节点指向当前节点的预览流线
-        if (hasReparent && cards.has(reparentingSourceNodeId)) {
-            const childB = cardBounds(reparentingSourceNodeId);
-            if (childB) {
-                let startX = null, startY = null;
-                if (reparentingTargetNodeId && cards.has(reparentingTargetNodeId)) {
-                    const pB = cardBounds(reparentingTargetNodeId);
-                    if (pB) {
-                        startX = pB.right + 2;
-                        startY = pB.cy;
-                    }
-                } else if (reparentMouseX && reparentMouseY) {
-                    startX = (reparentMouseX - canvasRect.left) / zoom;
-                    startY = (reparentMouseY - canvasRect.top) / zoom;
-                }
-                if (startX !== null && startY !== null) {
-                    const endX = childB.left - 5;
-                    const endY = childB.cy;
-                    const dx = endX - startX;
-                    const spanX = Math.max(28, Math.abs(dx) * 0.42);
-                    const previewPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-                    previewPath.setAttribute('d', `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${(startX + spanX).toFixed(1)} ${startY.toFixed(1)}, ${(endX - spanX).toFixed(1)} ${endY.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`);
-                    previewPath.setAttribute('class', 'mm-connector-reparent-preview');
-                    previewPath.setAttribute('marker-end', 'url(#mm-reparent-arrow-active)');
-                    previewFrag.appendChild(previewPath);
-                }
-            }
-        }
-
-        if (previewFrag.childNodes.length > 0) {
-            svg.appendChild(previewFrag);
-        }
+        return svgEngine.updateInteractivePreviewPaths(providedCanvasRect, providedZoom);
     }
 
     function highlightConnections(nodeId) {
-        const paths = document.querySelectorAll('.mm-connector-path, .mm-connector-spine, .mm-connector-merge, .mm-connector-converge');
-        const touchesSelection = path => nodeId &&
-            (selectedNodeIds.has(path.dataset.parentId) || selectedNodeIds.has(path.dataset.childId));
-        const activeConvergences = new Set([...paths]
-            .filter(path => path.dataset.convergenceId && touchesSelection(path))
-            .map(path => path.dataset.convergenceId));
-        const activePaths = [];
-        paths.forEach(p => {
-            const active = !!(touchesSelection(p) || activeConvergences.has(p.dataset.convergenceId));
-            p.classList.toggle('highlighted', active);
-            const marker = p.classList.contains('mm-connector-merge') ? 'mm-merge-arrow' : 'mm-spine-arrow';
-            p.setAttribute('marker-end', `url(#${marker}${active ? '-active' : ''})`);
-            if (active) activePaths.push(p);
-        });
-        // 将高亮连线提升至 SVG 顶层（位于普通灰线之上、动态预览线之下），避免复杂交错图中激活箭头被灰线压盖
-        if (activePaths.length > 0) {
-            const svg = document.getElementById('mindmap-svg-canvas');
-            const firstPreview = svg?.querySelector('.mm-connector-merge-preview, .mm-connector-reparent-preview');
-            activePaths.forEach(p => {
-                if (svg && p.parentNode === svg) {
-                    if (firstPreview) svg.insertBefore(p, firstPreview);
-                    else svg.appendChild(p);
-                }
-            });
-        }
+        return svgEngine.highlightConnections(nodeId);
     }
 
     function updateActivePageHighlight() {
@@ -5021,7 +3047,7 @@
         const hadFocus = !!(document.activeElement && document.activeElement.classList &&
             document.activeElement.classList.contains('mm-card') && els.treeRoot.contains(document.activeElement));
 
-        _svgLayoutCache = null;
+        svgEngine.invalidateLayoutCache();
         const treeFrag = document.createDocumentFragment();
         chains.forEach((chainRoot, idx) => {
             if (chainRoot) {
@@ -5089,9 +3115,9 @@
             }
         }
         if (activePage) {
-            activePage.zoom = currentZoom;
-            activePage.panX = panX;
-            activePage.panY = panY;
+            // 运行期平移/缩放仅写入内存视口缓存，不直接回写 state.annotations['mindmap']，
+            // 避免异步保存期间用户浏览平移被误判为数据未保存。
+            pageViewportCache.set(activePage.id, { panX, panY, zoom: currentZoom });
         }
     }
 
@@ -5281,15 +3307,19 @@
         renderCommandDock();
     }
 
+    function clearMindMapSelectionUI() {
+        selectedNodeId = null;
+        selectedNodeIds.clear();
+        document.querySelectorAll('.mm-card.selected').forEach(c => c.classList.remove('selected', 'is-multi-selected'));
+        document.querySelectorAll('.mm-tree-branch.is-selected-branch').forEach(b => b.classList.remove('is-selected-branch'));
+        document.querySelectorAll('.mm-card-wrapper.is-selected-wrapper').forEach(w => w.classList.remove('is-selected-wrapper'));
+        highlightConnections(null);
+        updateSelectionTools();
+    }
+
     function selectNode(nodeId, scrollIntoView = true, isMulti = false) {
         if (!nodeId) {
-            selectedNodeId = null;
-            selectedNodeIds.clear();
-            document.querySelectorAll('.mm-card.selected').forEach(c => c.classList.remove('selected', 'is-multi-selected'));
-            document.querySelectorAll('.mm-tree-branch.is-selected-branch').forEach(b => b.classList.remove('is-selected-branch'));
-            document.querySelectorAll('.mm-card-wrapper.is-selected-wrapper').forEach(w => w.classList.remove('is-selected-wrapper'));
-            highlightConnections(null);
-            updateSelectionTools();
+            clearMindMapSelectionUI();
             return;
         }
 
@@ -5359,8 +3389,8 @@
         if (isMindmapOpen) return;
         const els = getEls();
         _mindmapDomDirty = true;
-        _lastRenderedMindmapRef = _lastHighlightedRenderRef = _lastRenderIndex = _svgLayoutCache = null;
-        convergenceLayouts = [];
+        _lastRenderedMindmapRef = _lastHighlightedRenderRef = _lastRenderIndex = null;
+        svgEngine.resetConvergenceLayouts();
         els.dockTray?.replaceChildren();
         els.dockBar?.replaceChildren();
         els.treeRoot?.replaceChildren();
@@ -5748,8 +3778,11 @@
                     mergeMouseX = e.clientX;
                     mergeMouseY = e.clientY;
                     const target = e.target.closest?.('#mindmap-tree-root .mm-card');
-                    const targetId = target && target.dataset.id !== mergingSourceNodeId ? target.dataset.id : null;
-                    if (targetId !== mergingTargetNodeId) {
+                    const rawId = target ? target.dataset.id : null;
+                    const isSelfSource = rawId && (rawId === mergingSourceNodeId || (Array.isArray(mergingSourceNodeIds) && mergingSourceNodeIds.includes(rawId)));
+                    const targetId = (rawId && !isSelfSource) ? rawId : null;
+                    const targetChanged = targetId !== mergingTargetNodeId;
+                    if (targetChanged) {
                         mergingTargetNodeId = targetId;
                         document.querySelectorAll('.mm-merge-target').forEach(card => card.classList.remove('mm-merge-target'));
                         if (targetId) target.classList.add('mm-merge-target');
@@ -5763,10 +3796,13 @@
                                 : '点击目标建立连线 · 再点已有目标解除 · Esc 取消';
                         }
                     }
-                    if (mergePreviewFrame === null) mergePreviewFrame = requestAnimationFrame(() => {
-                        mergePreviewFrame = null;
-                        updateInteractivePreviewPaths();
-                    });
+                    // When snapped onto the same target card, skip redundant 60Hz Bezier re-optimization.
+                    if ((targetChanged || !targetId) && mergePreviewFrame === null) {
+                        mergePreviewFrame = requestAnimationFrame(() => {
+                            mergePreviewFrame = null;
+                            updateInteractivePreviewPaths();
+                        });
+                    }
                 }
 
                 // 交互式更改挂载父节点模式下实时高亮候选父节点并绘制预览流线
@@ -5868,13 +3904,7 @@
                     }
                     activeDockTray = null;
                     activeSheetTargetId = null;
-                    selectedNodeId = null;
-                    selectedNodeIds.clear();
-                    document.querySelectorAll('.mm-card.selected').forEach(c => c.classList.remove('selected', 'is-multi-selected'));
-                    document.querySelectorAll('.mm-tree-branch.is-selected-branch').forEach(b => b.classList.remove('is-selected-branch'));
-                    document.querySelectorAll('.mm-card-wrapper.is-selected-wrapper').forEach(w => w.classList.remove('is-selected-wrapper'));
-                    highlightConnections(null);
-                    updateSelectionTools();
+                    clearMindMapSelectionUI();
                 }
             }, { capture: true });
 
@@ -6013,13 +4043,7 @@
 
             if (e.key === 'Escape') {
                 if (selectedNodeId || selectedNodeIds.size > 0) {
-                    selectedNodeId = null;
-                    selectedNodeIds.clear();
-                    document.querySelectorAll('.mm-card.selected').forEach(c => c.classList.remove('selected', 'is-multi-selected'));
-                    document.querySelectorAll('.mm-tree-branch.is-selected-branch').forEach(b => b.classList.remove('is-selected-branch'));
-                    document.querySelectorAll('.mm-card-wrapper.is-selected-wrapper').forEach(w => w.classList.remove('is-selected-wrapper'));
-                    highlightConnections(null);
-                    updateSelectionTools();
+                    clearMindMapSelectionUI();
                 }
                 return;
             }
@@ -6133,10 +4157,10 @@
 
         window.addEventListener('blur', resetPanGesture);
 
-        // 窗口尺寸变化时重新计算 SVG 贝塞尔流线
+        // 窗口尺寸变化时节流重新计算 SVG 贝塞尔流线
         window.addEventListener('resize', () => {
             if (isMindmapOpen) {
-                updateSvgConnections();
+                scheduleSvgConnectionsUpdate();
             }
         });
 
@@ -6183,8 +4207,9 @@
         abortActiveEdits();
         panX = panY = 0;
         currentZoom = 1;
+        pageViewportCache.clear();
         resetPanGesture();
-        convergenceLayouts = [];
+        svgEngine.resetConvergenceLayouts();
         editingNodeId = null;
         selectedNodeId = null;
         selectedNodeIds.clear();
@@ -6196,7 +4221,6 @@
         _mindmapDomDirty = true;
         _lastRenderIndex = null;
         _lastHighlightedPdfPage = -1;
-        _svgLayoutCache = null;
         stopInteractiveMergeMode();
         stopInteractiveReparentMode();
         closeAllPopovers();
@@ -6223,17 +4247,20 @@
         _mindmapDomDirty = true;
         _lastRenderIndex = null;
         _lastHighlightedPdfPage = -1;
-        _svgLayoutCache = null;
+        svgEngine.invalidateLayoutCache();
         stopInteractiveMergeMode();
         stopInteractiveReparentMode();
         closeAllPopovers();
         if (state.annotations?.['mindmap']) {
             const data = getMindMapData();
             const activePage = getActiveMindMapPage(data);
-            const savedZoom = Number(activePage?.zoom ?? data?.zoom);
+            const cachedVp = activePage ? pageViewportCache.get(activePage.id) : null;
+            const savedZoom = cachedVp ? cachedVp.zoom : Number(activePage?.zoom ?? data?.zoom);
             if (Number.isFinite(savedZoom)) currentZoom = Math.min(2.5, Math.max(0.35, savedZoom));
-            if (Number.isFinite(Number(activePage?.panX))) panX = Number(activePage.panX);
-            if (Number.isFinite(Number(activePage?.panY))) panY = Number(activePage.panY);
+            const savedPanX = cachedVp ? cachedVp.panX : Number(activePage?.panX);
+            const savedPanY = cachedVp ? cachedVp.panY : Number(activePage?.panY);
+            if (Number.isFinite(savedPanX)) panX = savedPanX;
+            if (Number.isFinite(savedPanY)) panY = savedPanY;
         }
         if (isMindmapOpen) {
             renderTree();
@@ -6253,7 +4280,8 @@
         _mindmapDomDirty = true;
         _lastRenderIndex = null;
         _lastHighlightedPdfPage = -1;
-        _svgLayoutCache = null;
+        pageViewportCache.clear();
+        svgEngine.invalidateLayoutCache();
         stopInteractiveMergeMode();
         stopInteractiveReparentMode();
         closeAllPopovers();

@@ -105,7 +105,6 @@
     let cpBottomSpacer = null;
     let cpMountStart = 0;
     let cpMountEnd = -1;
-    let intersectionObserver = null;
     let resizeObserver = null;
     let scrollDebounceTimer = null;
     let fileInputEl = null;
@@ -125,13 +124,17 @@
     }
 
     // ---------- 读取与存储窗口记忆 ----------
+    let savedStateCache = null;
     function loadSavedState() {
+        if (savedStateCache) return savedStateCache;
         try {
             const raw = localStorage.getItem(STORAGE_KEY);
             const saved = raw ? JSON.parse(raw) : {};
-            return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+            savedStateCache = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+            return savedStateCache;
         } catch (_) {
-            return {};
+            savedStateCache = {};
+            return savedStateCache;
         }
     }
 
@@ -154,6 +157,7 @@
             lastFileSize: currentFile ? (currentFile.__byteSize ?? currentFile.size) : (previous.lastFileSize || 0),
             position: currentFile ? (isCollapsed ? lastReadingPosition : capturePosition()) : (previous.position || null)
         };
+        savedStateCache = data;
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
         } catch (_) {}
@@ -1088,7 +1092,6 @@
         clearTimeout(scrollDebounceTimer);
         clearTimeout(navigatingTimer);
         isNavigating = false;
-        intersectionObserver?.disconnect();
     }
 
     function destroyDocument(doc) {
@@ -1405,11 +1408,6 @@
         cpCustomSizePages.clear();
         cpMountStart = 0;
         cpMountEnd = -1;
-
-        if (intersectionObserver) {
-            intersectionObserver.disconnect();
-            intersectionObserver = null;
-        }
 
         const baseDefaultDim = pageDimensions[0] || { width: 595, height: 842 };
         cpMaxBaseWidth = baseDefaultDim.width;
@@ -1747,25 +1745,45 @@
         zoomSelect.value = match.value;
     }
 
+    let saveStateDebounceTimer = null;
+    const MAX_CONCURRENT_CP_RENDERS = 2;
+
     function scheduleVisiblePages() {
         if (renderFrame !== null) return;
         renderFrame = requestAnimationFrame(() => {
             renderFrame = null;
             if (!isOpen || isCollapsed || !companionDoc || !numPages) return;
+            // Read layout rects BEFORE mutating DOM to prevent read-after-write forced reflow.
+            const delta = getLayoutViewportDelta();
+            const view = viewportEl.getBoundingClientRect();
             const visibleList = getVisiblePages();
             syncMountedPageWindow(visibleList[0], visibleList[visibleList.length - 1]);
-            const view = viewportEl.getBoundingClientRect();
             const visible = new Set(visibleList);
+            const margin = pdfBitmapBudget.used > pdfBitmapBudget.limit * 0.7 ? 0 : 1200;
+            let activeRenders = 0;
+            for (const info of pageWrappers.values()) {
+                if (info.rendering) activeRenders++;
+            }
+            let queuedMore = false;
             for (const [pageNum, info] of pageWrappers) {
                 if (visible.has(pageNum)) {
-                    renderPage(pageNum);
+                    if (info.rendered || info.rendering) continue;
+                    if (activeRenders < MAX_CONCURRENT_CP_RENDERS) {
+                        activeRenders++;
+                        Promise.resolve(renderPage(pageNum)).finally(() => {
+                            if (isOpen && !isCollapsed && companionDoc) scheduleVisiblePages();
+                        });
+                    } else {
+                        queuedMore = true;
+                    }
                 } else {
                     if (!info.rendered && !info.rendering && info.canvas.width <= 1) continue;
-                    const rect = info.wrapper.getBoundingClientRect();
-                    const margin = pdfBitmapBudget.used > pdfBitmapBudget.limit * 0.7 ? 0 : 1200;
-                    if (rect.bottom < view.top - margin || rect.top > view.bottom + margin) recyclePage(pageNum);
+                    const pageTop = (delta !== null ? delta : 0) + cpOffset(pageNum - 1);
+                    const pageBottom = pageTop + cpHeight(pageNum);
+                    if (pageBottom < view.top - margin || pageTop > view.bottom + margin) recyclePage(pageNum);
                 }
             }
+            void queuedMore;
         });
     }
 
@@ -1829,15 +1847,26 @@
                 if (document.activeElement !== pageInput) pageInput.value = currentPage;
                 updateNavButtons();
             }
-            saveState();
+            if (saveStateDebounceTimer) clearTimeout(saveStateDebounceTimer);
+            saveStateDebounceTimer = setTimeout(() => {
+                saveStateDebounceTimer = null;
+                saveState();
+            }, 400);
         }, 50);
     }
 
     // ---------- 跳转至指定页 ----------
     function goToPage(targetPage, smooth = true) {
         if (!numPages || !Number.isInteger(targetPage) || targetPage < 1 || targetPage > numPages) return;
+        const prevPage = currentPage;
         currentPage = targetPage;
-        applyZoom();
+        if (currentScaleMode === 'fit-width' || currentScaleMode === 'fit-page') {
+            const prevDim = pageDimensions[prevPage - 1];
+            const nextDim = pageDimensions[targetPage - 1];
+            if (!prevDim || !nextDim || Math.abs(prevDim.width - nextDim.width) >= 0.5 || Math.abs(prevDim.height - nextDim.height) >= 0.5) {
+                applyZoom();
+            }
+        }
         pageInput.value = currentPage;
         updateNavButtons();
 
@@ -2170,6 +2199,13 @@
                 if (info.renderTask) {
                     try { info.renderTask.cancel(); } catch (_) {}
                     info.renderTask = null;
+                }
+                if (info.textTask) {
+                    try { info.textTask.cancel(); } catch (_) {}
+                    info.textTask = null;
+                }
+                if (info.canvas && typeof pdfBitmapBudget?.release === 'function') {
+                    pdfBitmapBudget.release(info.canvas);
                 }
                 info.rendered = false;
                 info.rendering = false;

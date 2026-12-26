@@ -1,5 +1,6 @@
 """Shared loopback HTTP infrastructure and atomic file helpers for standalone manager tools."""
 import argparse
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -15,6 +16,54 @@ import urllib.request
 import webbrowser
 
 
+@contextlib.contextmanager
+def file_lock(lock_path, timeout=5.0):
+    """Cross-process advisory file lock so separate managers never clobber static/config.js."""
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lp, 'a+b')
+    locked = False
+    deadline = time.monotonic() + timeout
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.03)
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.03)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
 def atomic_write_text(path, text, *, prefix='.tmp-', suffix='.tmp', newline='\n'):
     """Write UTF-8 text atomically with flush + fsync + os.replace."""
     target = Path(path)
@@ -25,8 +74,16 @@ def atomic_write_text(path, text, *, prefix='.tmp-', suffix='.tmp', newline='\n'
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_name, target)
-        temp_name = None
+        for delay in (0.04, 0.1, 0.2, 0.4, 0.0):
+            try:
+                os.replace(temp_name, target)
+                temp_name = None
+                break
+            except OSError as exc:
+                if delay > 0 and getattr(exc, 'winerror', None) in (5, 32):
+                    time.sleep(delay)
+                    continue
+                raise
     finally:
         if temp_name and os.path.exists(temp_name):
             try:

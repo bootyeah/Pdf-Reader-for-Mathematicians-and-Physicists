@@ -66,7 +66,7 @@ def check_version(path, expected):
 
 
 def invalidate_meta(path):
-    norm = os.path.normcase(os.path.abspath(path))
+    norm = os.path.normcase(os.path.realpath(path))
     with _META_CACHE_LOCK:
         for key in list(_META_WEIGHTS):
             if key[0] == norm or key not in _META_MEM_CACHE:
@@ -107,13 +107,32 @@ def _load_fp_cache_unlocked():
 def _save_fp_cache_unlocked():
     if _FP_CACHE is None:
         return
+    tmp = None
     try:
         _FP_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = _FP_CACHE_PATH.with_suffix(f'.{os.getpid()}.{threading.get_ident()}.tmp')
-        tmp.write_text(json.dumps(_FP_CACHE, ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, _FP_CACHE_PATH)
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(_FP_CACHE, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
+        for delay in (0.04, 0.1, 0.2, 0.0):
+            try:
+                os.replace(tmp, _FP_CACHE_PATH)
+                tmp = None
+                break
+            except OSError as exc:
+                if delay > 0 and getattr(exc, 'winerror', None) in (5, 32):
+                    time.sleep(delay)
+                    continue
+                raise
     except Exception:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def remember_local_fingerprint(file_path, fingerprint, expected_etag=''):
@@ -122,7 +141,7 @@ def remember_local_fingerprint(file_path, fingerprint, expected_etag=''):
         return False
     fingerprint = fingerprint.lower()
     try:
-        norm_path = os.path.normcase(os.path.abspath(os.path.normpath(file_path)))
+        norm_path = os.path.normcase(os.path.realpath(os.path.normpath(file_path)))
         st = os.stat(file_path)
     except OSError:
         return False
@@ -270,13 +289,24 @@ def _extract_stream_bytes(obj_buf, dict_end_pos, dict_inner):
         filt = filt_m.group(1)
         if filt != b'FlateDecode':
             return None
-        try:
-            raw = zlib.decompress(raw)
-        except zlib.error:
+        max_out = 64 * 1024 * 1024
+        decompressed = None
+        for wbits in (zlib.MAX_WBITS, -15):
             try:
-                raw = zlib.decompress(raw, -15)
+                decomp = zlib.decompressobj(wbits)
+                chunk = decomp.decompress(raw, max_out + 1)
+                if len(chunk) > max_out or decomp.unconsumed_tail:
+                    return None
+                tail = decomp.flush(max_out + 1 - len(chunk))
+                if len(chunk) + len(tail) > max_out:
+                    return None
+                decompressed = chunk + tail
+                break
             except zlib.error:
-                return None
+                continue
+        if decompressed is None:
+            return None
+        raw = decompressed
         pred_m = re.search(rb'/Predictor\s+(\d+)', dict_inner)
         if pred_m:
             pred = int(pred_m.group(1))
@@ -519,7 +549,7 @@ def read_pdf_tail_meta(file_path):
 
 
 def _read_tail_locked(file_path):
-    norm_path = os.path.normcase(os.path.abspath(os.path.normpath(file_path)))
+    norm_path = os.path.normcase(os.path.realpath(os.path.normpath(file_path)))
     st = os.stat(file_path)
     mem_key = (norm_path, st.st_size, st.st_mtime_ns)
     with _META_CACHE_LOCK:
@@ -558,7 +588,7 @@ def _read_tail_locked(file_path):
                 else:
                     info_num = int(info_m.group(1))
                     info_bytes = _read_indirect_dict_object(f, start_xref, st.st_size, info_num)
-                    if info_bytes is not None:
+                    if info_bytes is not None and not re.search(rb'/ReaderPro(?:Annos|Grids|Fp)\s+\d+\s+\d+\s+R\b', info_bytes):
                         result['tailParsed'] = True
                         fp = _extract_hex_str(info_bytes, b'ReaderProFp')
                         if re.fullmatch(r'[0-9a-f]{32}', fp):
@@ -789,6 +819,7 @@ def _atomic_rewrite_with_tail(target_path, base_eof, tail_payload, expected_etag
                     remaining -= len(chunk)
                 dst.write(tail_payload)
                 dst.flush()
+                os.fsync(dst.fileno())
     except Exception:
         if fd is not None:
             try:
@@ -805,7 +836,7 @@ def _atomic_rewrite_with_tail(target_path, base_eof, tail_payload, expected_etag
     # All source handles are closed BEFORE `os.replace` so Windows allows atomic replacement.
     try:
         os_replace = getattr(sys.modules.get('server'), 'os', os).replace
-        for _delay in (0.04, 0.1, 0.2, 0.0):
+        for _delay in (0.04, 0.1, 0.2, 0.4, 0.0):
             try:
                 check_version(target_path, expected_etag)
                 os_replace(temp_target, target_path)

@@ -21,12 +21,12 @@ MAX_BODY = 2 * 1024 * 1024  # 2MB for large snippet sets
 
 class ManagerHandler(BaseManagerHandler):
     csp_policy = (
-        "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; "
+        "default-src 'self' data: blob:; "
         "font-src 'self' data:; "
         "img-src 'self' data: blob:; "
         "style-src 'self' 'unsafe-inline'; "
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
-        "frame-ancestors 'none';"
+        "script-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'none';"
     )
     token_error_message = "请通过 LaTeX 快捷键管理工具的启动入口打开本页面。"
 

@@ -478,7 +478,9 @@
         schedule(generation = this.generation) {
             clearTimeout(this.timer); this.timer = null;
             if (generation !== this.generation || !this.id || this.pollGeneration === generation) return;
-            const delay = document.hidden || !this.active() ? 30000 : Math.min(30000, 700 * 2 ** Math.min(this.failures, 6));
+            const wsHealthy = this.ws && this.ws.readyState === WebSocket.OPEN && this.pairing?.status === 'ready';
+            const baseDelay = wsHealthy ? 2500 : 700;
+            const delay = document.hidden || !this.active() ? 30000 : Math.min(30000, baseDelay * 2 ** Math.min(this.failures, 6));
             this.timer = setTimeout(() => this.poll(generation), delay);
         }
         refresh() {
@@ -927,6 +929,37 @@
         drawStroke(ctx, st, { eraserMode: 'fill', eraserColor: '#ffffff' });
     }
 
+    const liveFitFrameCache = new WeakMap();
+    const strokeArrayHashCache = new WeakMap();
+
+    function computeStrokeArrayHashes(strokes, completedCount) {
+        if (completedCount <= 0) return { prevHash: 2166136261, fullHash: 2166136261 };
+        const firstStroke = strokes[0];
+        const lastStroke = strokes[completedCount - 1];
+        const lastPts = lastStroke?.p;
+        const lastPtsLen = lastPts?.length || 0;
+        const lastPt = lastPtsLen > 0 ? lastPts[lastPtsLen - 1] : null;
+        const lastPtX = lastPt ? lastPt[0] : 0;
+        const lastPtY = lastPt ? lastPt[1] : 0;
+        const cached = strokeArrayHashCache.get(strokes);
+        if (cached && cached.count === completedCount && cached.firstStroke === firstStroke
+            && cached.lastStroke === lastStroke && cached.lastPtsLen === lastPtsLen
+            && cached.lastPtX === lastPtX && cached.lastPtY === lastPtY) {
+            return cached;
+        }
+        let prevHash = 2166136261;
+        if (cached && cached.count === completedCount - 1 && cached.firstStroke === firstStroke
+            && strokes[completedCount - 2] === cached.lastStroke) {
+            prevHash = cached.fullHash;
+        } else {
+            for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
+        }
+        const fullHash = hashStrokeStep(prevHash, lastStroke);
+        const entry = { count: completedCount, prevHash, fullHash, firstStroke, lastStroke, lastPtsLen, lastPtX, lastPtY };
+        strokeArrayHashCache.set(strokes, entry);
+        return entry;
+    }
+
     function draw(canvas, board, whole = false, fitPadding = null, liveStrokes = null) {
         if (!canvas) return;
         const liveList = Array.isArray(liveStrokes) && liveStrokes.length ? liveStrokes : null;
@@ -958,10 +991,25 @@
             scanList(strokes);
             if (liveList) scanList(liveList);
             if (Number.isFinite(left)) {
-                const margin = tightFit ? 0 : Math.max(24, Math.max(right - left, bottom - top) * .12);
-                const w = tightFit ? Math.max(60, right - left) : Math.max(120, right - left + margin * 2);
-                const h = tightFit ? Math.max(40, bottom - top) : Math.max(80, bottom - top + margin * 2);
-                frame = { x: (left + right - w) / 2, y: (top + bottom - h) / 2, w, h };
+                const cachedFit = (liveList && !whole && !tightFit) ? liveFitFrameCache.get(canvas) : null;
+                if (cachedFit && cachedFit.strokesRef === strokes && cachedFit.strokesLen === strokes.length
+                    && left >= cachedFit.frame.x && top >= cachedFit.frame.y
+                    && right <= cachedFit.frame.x + cachedFit.frame.w
+                    && bottom <= cachedFit.frame.y + cachedFit.frame.h) {
+                    // Reuse padded auto-fit frame during active live strokes so offscreen static cache stays 100% hot.
+                    frame = cachedFit.frame;
+                } else {
+                    const baseSpan = Math.max(right - left, bottom - top);
+                    const margin = tightFit ? 0 : Math.max(liveList ? 64 : 24, baseSpan * (liveList ? 0.28 : 0.12));
+                    const w = tightFit ? Math.max(60, right - left) : Math.max(120, right - left + margin * 2);
+                    const h = tightFit ? Math.max(40, bottom - top) : Math.max(80, bottom - top + margin * 2);
+                    frame = { x: (left + right - w) / 2, y: (top + bottom - h) / 2, w, h };
+                    if (liveList && !whole && !tightFit) {
+                        liveFitFrameCache.set(canvas, { frame, strokesRef: strokes, strokesLen: strokes.length });
+                    } else if (!liveList) {
+                        liveFitFrameCache.delete(canvas);
+                    }
+                }
                 if (tightFit) padding = Math.max(0, fitPadding);
                 if (whole && board.infinite) {
                     const x = Math.min(0, frame.x), y = Math.min(0, frame.y);
@@ -1021,9 +1069,7 @@
         if (useStaticCache) {
             const completedCount = liveList ? strokes.length : (strokes.length - 1);
             const geomKey = `${targetW}x${targetH}|${scaleX.toFixed(4)}x${scaleY.toFixed(4)}|${bgOuter}|${board.infinite ? 1 : 0}|${boardW}x${boardH}|${tx.toFixed(2)},${ty.toFixed(2)},${frame.x.toFixed(2)},${frame.y.toFixed(2)},${scale.toFixed(5)}`;
-            let prevHash = 2166136261;
-            for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
-            const fullHash = hashStrokeStep(prevHash, strokes[completedCount - 1]);
+            const { prevHash, fullHash } = computeStrokeArrayHashes(strokes, completedCount);
 
             let cache = drawStaticCache.get(canvas);
             if (!cache) {
@@ -1242,9 +1288,7 @@
             mappedLiveOnlyState.delete(canvas);
             const completedCount = liveList ? strokes.length : (strokes.length - 1);
             const geomKey = `${targetW}x${targetH}|${options?.withPdf ? 1 : 0}|${bw}x${bh}`;
-            let prevHash = 2166136261;
-            for (let i = 0; i < completedCount - 1; i++) prevHash = hashStrokeStep(prevHash, strokes[i]);
-            const fullHash = hashStrokeStep(prevHash, strokes[completedCount - 1]);
+            const { prevHash, fullHash } = computeStrokeArrayHashes(strokes, completedCount);
 
             let cache = mappedStaticCache.get(canvas);
             if (!cache) {

@@ -997,12 +997,17 @@
                 if (sidecarActive) statusToast(message, 'error');
             },
             change: (data, pairing) => {
+                let sessionSwitched = false;
                 if (phone?.id && phone.id !== syncedSessionId) {
                     syncedSessionId = phone.id;
                     syncedPages.clear();
+                    sessionSwitched = true;
                 } else if (!phone?.id && syncedSessionId) {
                     syncedSessionId = '';
                     syncedPages.clear();
+                }
+                if (sessionSwitched && sidecarActive && activePage > 0) {
+                    syncActivePageToPhone(true);
                 }
                 phoneOnline = !!data.online;
                 if (phoneOnline) phoneConnectedOnce = true;

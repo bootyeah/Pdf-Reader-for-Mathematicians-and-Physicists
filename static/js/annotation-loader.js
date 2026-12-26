@@ -53,10 +53,31 @@ function _persistFpCacheEntry(sig, fp) {
     });
 }
 
+const annotationWorkerIdleTimers = new Map();
+const ANNOTATION_WORKER_IDLE_MS = 45000;
+
+function scheduleAnnotationWorkerIdleReap(kind, worker) {
+    const prev = annotationWorkerIdleTimers.get(kind);
+    if (prev) clearTimeout(prev);
+    annotationWorkerIdleTimers.set(kind, setTimeout(() => {
+        annotationWorkerIdleTimers.delete(kind);
+        if (annotationWorkers.get(kind) !== worker) return;
+        for (const task of _sharedAnnoPending.values()) {
+            if (task.worker === worker) return;
+        }
+        annotationWorkers.delete(kind);
+        try { worker.terminate(); } catch (_) {}
+    }, ANNOTATION_WORKER_IDLE_MS));
+}
+
 function resetAnnotationWorker(worker, error) {
     if (!worker) return;
     for (const [kind, active] of annotationWorkers) {
-        if (worker === active) annotationWorkers.delete(kind);
+        if (worker === active) {
+            annotationWorkers.delete(kind);
+            const t = annotationWorkerIdleTimers.get(kind);
+            if (t) { clearTimeout(t); annotationWorkerIdleTimers.delete(kind); }
+        }
     }
     worker.terminate();
     for (const [id, task] of _sharedAnnoPending) {
@@ -68,6 +89,8 @@ function resetAnnotationWorker(worker, error) {
 }
 
 function annotationWorker(kind, cache) {
+    const idleT = annotationWorkerIdleTimers.get(kind);
+    if (idleT) { clearTimeout(idleT); annotationWorkerIdleTimers.delete(kind); }
     if (annotationWorkers.has(kind)) return annotationWorkers.get(kind);
     const url = './js/annotation-worker.js';
     const worker = new Worker(typeof readerAssetUrl === 'function' ? readerAssetUrl(url) : url);
@@ -76,6 +99,7 @@ function annotationWorker(kind, cache) {
         if (!entry || entry.worker !== worker) return;
         clearTimeout(entry.timeout);
         _sharedAnnoPending.delete(data.reqId);
+        scheduleAnnotationWorkerIdleReap(kind, worker);
         if (entry.cancelled) return;
         if (data.cacheEntry) _persistFpCacheEntry(data.cacheEntry.sig, data.cacheEntry.fp);
         if (data.error) entry.reject(new Error(data.error));
@@ -205,10 +229,32 @@ async function readEmbeddedAnnotations(file, loadToken, includeIdentity = false)
     const doc = await PDFLib.PDFDocument.load(buffer, { ignoreEncryption: true });
     if (state.loadToken !== loadToken) return {};
     const info = doc.getInfoDict();
-    const fpObj = info.get(PDFLib.PDFName.of('ReaderProFp'));
+    const readInfoEntryBytes = (keyName) => {
+        let entry = info.get(PDFLib.PDFName.of(keyName));
+        if (entry && typeof doc.context?.lookup === 'function') entry = doc.context.lookup(entry);
+        if (!entry) return null;
+        if (entry instanceof PDFLib.PDFHexString || (typeof entry.value === 'string' && /^[0-9a-fA-F\s]*$/.test(entry.value) && !(entry instanceof PDFLib.PDFString))) {
+            const hex = entry.value.replace(/\s+/g, '');
+            if (!hex) return new Uint8Array(0);
+            const bytes = new Uint8Array(hex.length / 2);
+            for (let i = 0; i < hex.length; i += 2) bytes[i / 2] = parseInt(hex.substring(i, i + 2), 16);
+            return bytes;
+        }
+        if (typeof entry.asBytes === 'function') return entry.asBytes();
+        return null;
+    };
+    const readInfoHexStr = (keyName) => {
+        let entry = info.get(PDFLib.PDFName.of(keyName));
+        if (entry && typeof doc.context?.lookup === 'function') entry = doc.context.lookup(entry);
+        if (!entry) return '';
+        if (typeof entry.value === 'string') return entry.value.replace(/\s+/g, '');
+        if (typeof entry.decodeText === 'function') return entry.decodeText().trim();
+        return '';
+    };
+    const fpRaw = readInfoHexStr('ReaderProFp');
     const fingerprint = includeIdentity
-        ? ((fpObj?.value && /^[a-f0-9]{32}$/i.test(fpObj.value))
-            ? fpObj.value.toLowerCase()
+        ? (/^[a-f0-9]{32}$/i.test(fpRaw)
+            ? fpRaw.toLowerCase()
             : await readerDocumentFingerprint(doc))
         : '';
     if (file?.__localPath && fingerprint) {
@@ -218,21 +264,17 @@ async function readEmbeddedAnnotations(file, loadToken, includeIdentity = false)
             body: JSON.stringify({ path: file.__localPath, expectedEtag: file.__etag, fingerprint })
         }).catch(() => {});
     }
-    const obj = info.get(PDFLib.PDFName.of('ReaderProAnnos'));
     let annotations = {};
     try {
-        if (obj?.value) {
-            const bytes = new Uint8Array(obj.value.length / 2);
-            for (let i = 0; i < obj.value.length; i += 2) bytes[i / 2] = parseInt(obj.value.substring(i, i + 2), 16);
+        const bytes = readInfoEntryBytes('ReaderProAnnos');
+        if (bytes && bytes.length) {
             annotations = JSON.parse(new TextDecoder().decode(bytes));
         }
     } catch (error) { console.warn('未读取到内嵌批注:', error); }
-    const gridObj = info.get(PDFLib.PDFName.of('ReaderProGrids'));
     let pageGrids = {};
     try {
-        if (gridObj?.value) {
-            const bytes = new Uint8Array(gridObj.value.length / 2);
-            for (let i = 0; i < gridObj.value.length; i += 2) bytes[i / 2] = parseInt(gridObj.value.substring(i, i + 2), 16);
+        const bytes = readInfoEntryBytes('ReaderProGrids');
+        if (bytes && bytes.length) {
             pageGrids = JSON.parse(new TextDecoder().decode(bytes));
         }
     } catch (_) {}
@@ -307,14 +349,21 @@ function restoreAnnotationsPreservingEdits(restored) {
     for (let i = 1; i < originalHistory.length; i++) {
         const step = originalHistory[i];
         const next = step.type === 'FULL' ? JSON.parse(step.data) : clone(early);
-        if (step.forward) for (const key of Object.keys(step.forward)) next[key] = JSON.parse(step.forward[key]);
+        if (step.forward) {
+            for (const key of Object.keys(step.forward)) {
+                const parsed = JSON.parse(step.forward[key]);
+                if (parsed === null && (key === 'mindmap' || key === 'settings')) delete next[key];
+                else next[key] = parsed;
+            }
+        }
         const before = clone(merged);
         applyAnnotationChanges(merged, early, next);
         const backward = {}, forward = {};
         for (const key of new Set([...Object.keys(before), ...Object.keys(merged)])) {
             if (JSON.stringify(before[key]) === JSON.stringify(merged[key])) continue;
-            backward[key] = JSON.stringify(before[key] ?? []);
-            forward[key] = JSON.stringify(merged[key] ?? []);
+            const emptyVal = (key === 'mindmap' || key === 'settings') ? 'null' : '[]';
+            backward[key] = before[key] === undefined ? emptyVal : JSON.stringify(before[key]);
+            forward[key] = merged[key] === undefined ? emptyVal : JSON.stringify(merged[key]);
         }
         history.push({ type: 'DELTA', backward, forward });
         early = next;

@@ -16,10 +16,62 @@ _TIKZ_CACHE_MAX = 400
 _TIKZ_COMPILE_SLOTS = threading.Semaphore(2)
 _TIKZ_DISK_CACHE_VERSION = 'v1'
 _TIKZ_DISK_CACHE_MAX = 2000
+_TIKZ_DISK_CACHE_LOCK = threading.Lock()
 _TIKZ_DISK_CACHE_DIR = Path(__file__).resolve().parents[2] / '.latex-manager' / 'tikz_cache'
 _TIKZ_XELATEX_TIMEOUT = 45
 _TIKZ_DVISVGM_TIMEOUT = 30
 _TIKZ_TRANSIENT_RETRY_DELAY = 0.25
+_TIKZ_MAX_SVG_BYTES = 5 * 1024 * 1024
+_TIKZ_MAX_ANCHOR_DEPTH = 64
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+
+# Block TeX file I/O, shell/Lua escape, and external graphic/file inclusion primitives.
+_DANGEROUS_TEX_RE = re.compile(
+    r'\\(?:'
+    r'write18|immediate|openin|openout|read|write|input|include|includegraphics|'
+    r'verbatiminput|lstinputlisting|CatchFileDef|catcode|directlua|luaexec|luadirect|'
+    r'XeTeXpicfile|XeTeXpdffile|special|pdffilesize|pdffilemoddate|pdffiledump|'
+    r'ior_open|iow_open|file_get|file_input|ShellEscape'
+    r')(?![A-Za-z@])',
+    re.IGNORECASE,
+)
+
+
+def _strip_tex_comments(src):
+    lines = []
+    for line in str(src or '').splitlines():
+        out = []
+        i = 0
+        n = len(line)
+        while i < n:
+            if line[i] == '\\' and i + 1 < n:
+                out.append(line[i:i + 2])
+                i += 2
+                continue
+            if line[i] == '%':
+                break
+            out.append(line[i])
+            i += 1
+        lines.append(''.join(out))
+    return '\n'.join(lines)
+
+
+def _validate_tikz_source(tex_code):
+    """Reject TeX file I/O or escape primitives before passing source to xelatex."""
+    active = _strip_tex_comments(tex_code)
+    match = _DANGEROUS_TEX_RE.search(active)
+    if match:
+        return f'包含不允许的 LaTeX 命令（{match.group(0)}），已阻止编译'
+    return ''
+
+
+def terminate_all():
+    """Terminate any in-flight xelatex/dvisvgm child processes (used on server shutdown)."""
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        _kill_process_tree(proc)
 
 _RETRYABLE_ERROR_PREFIXES = (
     '编译超时',
@@ -87,14 +139,21 @@ def _write_tikz_disk_cache(key, svg_b64):
         tmp.write_text(svg_b64, encoding='ascii')
         os.replace(tmp, target)
         tmp = None
-        entries = list(_TIKZ_DISK_CACHE_DIR.glob('*.b64'))
-        if len(entries) > _TIKZ_DISK_CACHE_MAX:
-            entries.sort(key=lambda item: item.stat().st_mtime_ns if item.exists() else 0)
-            for stale in entries[:max(0, len(entries) - _TIKZ_DISK_CACHE_MAX)]:
-                try:
-                    stale.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        with _TIKZ_DISK_CACHE_LOCK:
+            entries = list(_TIKZ_DISK_CACHE_DIR.glob('*.b64'))
+            if len(entries) > _TIKZ_DISK_CACHE_MAX:
+                stamped = []
+                for item in entries:
+                    try:
+                        stamped.append((item.stat().st_mtime_ns, item))
+                    except OSError:
+                        pass
+                stamped.sort(key=lambda pair: pair[0])
+                for _, stale in stamped[:max(0, len(stamped) - _TIKZ_DISK_CACHE_MAX)]:
+                    try:
+                        stale.unlink(missing_ok=True)
+                    except OSError:
+                        pass
     except Exception:
         if tmp is not None:
             try:
@@ -160,18 +219,31 @@ def _kill_process_tree(proc):
 
 def _run_tool(cmd, cwd, timeout):
     """运行外部 TeX/SVG 工具，捕获 stderr 并在超时时连同子进程树一起清理。"""
+    env = None
+    if cmd and str(cmd[0]).lower().startswith('xelatex'):
+        env = dict(os.environ)
+        env['openin_any'] = 'p'
+        env['openout_any'] = 'p'
+        env['shell_escape'] = 'f'
+        env['shell_escape_commands'] = ''
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
+        env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
     try:
         _, stderr_bytes = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
         raise
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
     stderr_text = (stderr_bytes or b'').decode('utf-8', errors='replace').strip()
     return proc.returncode, stderr_text
 
@@ -191,8 +263,10 @@ def _clean_tikz_segment(seg):
     )
 
 
-def normalize_tikz_anchors(src):
+def normalize_tikz_anchors(src, _depth=0):
     """清理 TikZ 节点括号内的首尾误输入空格（如 (c6 ) / (c6 .north) -> (c6) / (c6.north)），跳过数学公式与普通文本大括号。"""
+    if _depth >= _TIKZ_MAX_ANCHOR_DEPTH:
+        return src
     out, buf, i, n = [], [], 0, len(src)
     while i < n:
         ch = src[i]
@@ -225,7 +299,7 @@ def normalize_tikz_anchors(src):
             end_ch = '}' if depth == 0 else ''
             out.append(_clean_tikz_segment(prev)); buf.clear()
             if not is_env and _PATH_CMD_RE.search(inner):
-                out.append('{' + normalize_tikz_anchors(inner) + end_ch)
+                out.append('{' + normalize_tikz_anchors(inner, _depth + 1) + end_ch)
             else:
                 out.append('{' + inner + end_ch)
             i = j; continue
@@ -235,10 +309,10 @@ def normalize_tikz_anchors(src):
     return ''.join(out)
 
 
-def render_latex_to_svg(tex_code):
-    """编译一段完整 LaTeX 文档并转成 SVG。
-    返回 (svg_base64, error_text)：成功时 error_text 为空字符串。"""
-    tex_code = normalize_tikz_anchors(tex_code)
+def _render_latex_to_svg_normalized(tex_code):
+    blocked = _validate_tikz_source(tex_code)
+    if blocked:
+        return None, blocked
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tempdir:
         tex_path = os.path.join(tempdir, 'temp.tex')
         pdf_path = os.path.join(tempdir, 'temp.pdf')
@@ -272,8 +346,12 @@ def render_latex_to_svg(tex_code):
             for attempt in range(2):
                 rc, stderr_text = _run_tool(dvisvgm_cmd, cwd=tempdir, timeout=_TIKZ_DVISVGM_TIMEOUT)
                 if rc == 0 and os.path.isfile(svg_path) and os.path.getsize(svg_path) > 0:
+                    if os.path.getsize(svg_path) > _TIKZ_MAX_SVG_BYTES:
+                        return None, '生成的 SVG 过大（超过 5 MB 限制）'
                     with open(svg_path, 'rb') as f:
-                        svg_data = f.read()
+                        svg_data = f.read(_TIKZ_MAX_SVG_BYTES + 1)
+                    if len(svg_data) > _TIKZ_MAX_SVG_BYTES:
+                        return None, '生成的 SVG 过大（超过 5 MB 限制）'
                     if b'<svg' in svg_data[:1024].lower() or b'<svg' in svg_data.lower():
                         return base64.b64encode(svg_data).decode('ascii'), ''
                     last_svg_err = '生成的 SVG 内容为空或格式异常'
@@ -295,10 +373,25 @@ def render_latex_to_svg(tex_code):
             return None, '渲染异常：%s' % e
 
 
+def render_latex_to_svg(tex_code):
+    """编译一段完整 LaTeX 文档并转成 SVG。
+    返回 (svg_base64, error_text)：成功时 error_text 为空字符串。"""
+    blocked = _validate_tikz_source(tex_code)
+    if blocked:
+        return None, blocked
+    return _render_latex_to_svg_normalized(normalize_tikz_anchors(tex_code))
+
+
+_REAL_RENDER_LATEX_TO_SVG = render_latex_to_svg
+
+
 def render_tikz_cached(tex_code, compiler=None, force_refresh=False):
     """带内存与磁盘二级缓存的 TikZ 编译：同一段源码跨进程重启也只编译一次。"""
     use_disk_cache = (compiler is None or compiler is render_latex_to_svg)
     if use_disk_cache:
+        blocked = _validate_tikz_source(tex_code)
+        if blocked:
+            return None, blocked
         tex_code = normalize_tikz_anchors(tex_code)
     if compiler is None:
         compiler = render_latex_to_svg
@@ -329,7 +422,10 @@ def render_tikz_cached(tex_code, compiler=None, force_refresh=False):
                 from_disk = True
                 return result
         with _TIKZ_COMPILE_SLOTS:
-            result = compiler(tex_code)
+            if compiler is _REAL_RENDER_LATEX_TO_SVG and use_disk_cache:
+                result = _render_latex_to_svg_normalized(tex_code)
+            else:
+                result = compiler(tex_code)
         return result
     finally:
         if use_disk_cache and result[0] and not from_disk:
