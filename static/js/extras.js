@@ -403,6 +403,10 @@ async function encodeSavedPdfBytes(context, isCurrent = () => true) {
         }
     }
 
+    if (typeof PDFLib === 'undefined' && typeof window.ensurePdfLibLoaded === 'function') {
+        await window.ensurePdfLibLoaded();
+        if (!isCurrent()) return null;
+    }
     if (typeof PDFLib === 'undefined') throw new Error('保存组件未加载');
     const { PDFDocument, PDFName, PDFHexString } = PDFLib;
     const data = await context.rawFile.arrayBuffer();
@@ -782,6 +786,7 @@ function adjustFontSize(delta) {
 // =========================================================================
 // =========================================================================
 let isSidecarOpen = false;
+state.isSidecarOpen = isSidecarOpen;
 
 // 封装为全局函数：支持强制打开/关闭，且支持静默展开（不强制滑动屏幕）
 function toggleSidecar(forceOpen = null, skipScroll = false) {
@@ -789,6 +794,7 @@ function toggleSidecar(forceOpen = null, skipScroll = false) {
     if (isSidecarOpen === targetState) return;
 
     isSidecarOpen = targetState;
+    state.isSidecarOpen = isSidecarOpen;
     if (isSidecarOpen) {
         document.body.classList.add('show-sidecars');
         els.sidecarBtn.classList.add('text-blue-600', 'bg-blue-50');

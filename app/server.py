@@ -229,6 +229,8 @@ def _start_disconnect_watcher(sock):
                     if not peek:
                         cancel_token.cancel()
                         break
+                    # Unread bytes already queued on socket: avoid 100% CPU busy-spin.
+                    stop_event.wait(0.25)
             except (OSError, ValueError):
                 cancel_token.cancel()
                 break
@@ -588,6 +590,19 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
         if valid_host and valid_origin and valid_fetch_site:
             return True
         self.close_connection = True
+        if getattr(self, 'command', '') in ('POST', 'PUT', 'PATCH'):
+            try:
+                raw_len = self.headers.get('Content-Length')
+                clen = int(raw_len) if raw_len is not None and str(raw_len).strip() != '' else 0
+                if 0 < clen <= 65536:
+                    old_timeout = self.connection.gettimeout()
+                    try:
+                        self.connection.settimeout(0.25)
+                        self.rfile.read(clen)
+                    finally:
+                        self.connection.settimeout(old_timeout)
+            except Exception:
+                pass
         self._json_response(403, {'ok': False, 'error': '只允许本机阅读器页面调用此接口'})
         return False
 
@@ -601,7 +616,8 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             if getattr(self, 'close_connection', False):
                 self.send_header('Connection', 'close')
             self.end_headers()
-            self.wfile.write(body)
+            if getattr(self, 'command', '') != 'HEAD':
+                self.wfile.write(body)
             self.wfile.flush()
         except (ConnectionError, OSError):
             self.close_connection = True

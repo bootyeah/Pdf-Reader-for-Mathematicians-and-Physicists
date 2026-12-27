@@ -48,6 +48,8 @@ def file_lock(lock_path, timeout=5.0):
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.03)
+        if not locked:
+            raise TimeoutError(f'获取文件锁超时: {lp}')
         yield
     finally:
         if locked:

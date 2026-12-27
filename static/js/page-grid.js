@@ -1235,7 +1235,7 @@
                 updateHudButton();
 
                 const concurrency = attempt === 1 ? BAND_CONCURRENCY : 1;
-                const outcomes = await runBandsWithConcurrency(pendingBands, concurrency, pageWidth, pageHeight, isStale);
+                const outcomes = await runBandsWithConcurrency(pendingBands, concurrency, pageWidth, pageHeight, isStale, controller?.signal);
                 if (isStale()) return false;
 
                 const nextFailedBands = [];

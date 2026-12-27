@@ -2,6 +2,16 @@
     'use strict';
 
     const COMPILED_SNIPPETS_CACHE = new WeakMap();
+    const REPLACEMENT_FN_IDS = new WeakMap();
+    let _nextReplacementFnId = 1;
+    function getReplacementFnStamp(fn) {
+        let id = REPLACEMENT_FN_IDS.get(fn);
+        if (!id) {
+            id = _nextReplacementFnId++;
+            REPLACEMENT_FN_IDS.set(fn, id);
+        }
+        return `[fn#${id}]`;
+    }
 
     // 量子速录引擎（Reader 笔记编辑窗与 Snippet-Manager 沙盒共用）
     class QuantumSnippetEngine {
@@ -63,7 +73,7 @@
                 const s = rawList[i];
                 if (!s) continue;
                 const trig = s.trigger instanceof RegExp ? `/${s.trigger.source}/${s.trigger.flags}` : String(s.trigger ?? '');
-                const repl = typeof s.replacement === 'function' ? '[fn]' : String(s.replacement ?? '');
+                const repl = typeof s.replacement === 'function' ? getReplacementFnStamp(s.replacement) : String(s.replacement ?? '');
                 stamp += `\x1e${s.enabled === false ? 0 : (s.enabled ? 1 : 2)}:${s.priority || 0}:${s.options || ''}:${s.is_regex ? 1 : 0}:${s.regex_flags || ''}:${trig}\x1f${repl}`;
             }
             return stamp;
@@ -101,13 +111,15 @@
                         .replace(/\$\{SYMBOL\}/g, this.SYMBOL)
                         .replace(/\$\{MORE_SYMBOLS\}/g, this.MORE_SYMBOLS)
                         .replace(/\$\{VISUAL\}/g, "");
-                    const anchored = expanded.endsWith('$') ? expanded : expanded + '$';
+                    const anchored = `(?:${expanded})$`;
                     try {
                         item.trigger = new RegExp(expanded, flags);
                         item._compiledRegex = new RegExp(anchored, flags);
                     } catch (_) {
                         item._compiledRegex = null;
                     }
+                    const withoutCharClass = expanded.replace(/\\.|\[(?:\\.|[^\]])*\]/g, '');
+                    item._hasStartAnchor = withoutCharClass.includes('^');
                     item._expectsBackslash = expanded.startsWith('\\\\') || expanded.startsWith('\\(') || expanded.startsWith('\\');
                     item._isAutoSpace = rawSource.includes('${MORE_SYMBOLS})([A-Za-z])');
                 } else {
@@ -297,7 +309,8 @@
                 if (snip._isRegex) {
                     const regex = snip._compiledRegex;
                     if (!regex) continue;
-                    const matchResult = tail.match(regex);
+                    const matchInput = snip._hasStartAnchor ? textBefore : tail;
+                    const matchResult = matchInput.match(regex);
                     if (!matchResult) continue;
                     if (snip._isAutoSpace) {
                         const candidate = (matchResult[1] || '') + (matchResult[2] || '');
@@ -306,8 +319,9 @@
                     return { snip, matchResult, matchLength: matchResult[0].length };
                 } else {
                     const trig = String(snip.trigger || '');
-                    if (!trig || !tail.endsWith(trig)) continue;
-                    const prefix = tail.slice(0, -trig.length);
+                    const litInput = trig.length >= 95 ? textBefore : tail;
+                    if (!trig || !litInput.endsWith(trig)) continue;
+                    const prefix = litInput.slice(0, -trig.length);
                     if (!snip._expectsBackslash && this.RE_ODD_TRAILING_BACKSLASH.test(prefix)) continue;
                     if ((trig === '(' || trig === '[' || trig === '{') && this.RE_DELIMITER_MODIFIER.test(prefix)) continue;
                     if (opts.includes('w')) {

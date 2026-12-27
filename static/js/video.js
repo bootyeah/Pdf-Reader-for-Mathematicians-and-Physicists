@@ -1189,8 +1189,10 @@
         if (dashPlayer) {
             const previous = dashPlayer;
             dashPlayer = null;
-            if (typeof previous.destroy === 'function') previous.destroy();
-            else previous.reset();
+            try {
+                if (typeof previous.destroy === 'function') previous.destroy();
+                else previous.reset();
+            } catch (_) {}
         }
         if (resume) {
             restorePlaybackListener = function () {
@@ -1544,7 +1546,12 @@
         restorePlaybackListener = null;
         const oldPlayer = dashPlayer;
         dashPlayer = null;
-        oldPlayer?.reset();
+        if (oldPlayer) {
+            try {
+                if (typeof oldPlayer.destroy === 'function') oldPlayer.destroy();
+                else oldPlayer.reset();
+            } catch (_) {}
+        }
         video.removeAttribute('src');
         video.load();
         if (videoBlobUrl) URL.revokeObjectURL(videoBlobUrl);

@@ -472,9 +472,8 @@
                     draggingElement.style.left = (e.clientX - state.draggingText.offsetX) + 'px';
                     draggingElement.style.top = (e.clientY - state.draggingText.offsetY) + 'px';
 
-                    if (!state.isSidecarOpen && typeof toggleSidecar === 'function') {
-                        const startWrapper = document.getElementById(`page-wrapper-${state.draggingText.pageNum}`);
-                        const rightEdge = startWrapper ? startWrapper.getBoundingClientRect().right : (state.draggingText.cachedWrapperRight ?? Infinity);
+                    if (!state.isSidecarOpen && !document.body.classList.contains('show-sidecars') && typeof toggleSidecar === 'function') {
+                        const rightEdge = state.draggingText.cachedWrapperRight ?? Infinity;
                         if (e.clientX > rightEdge - 20) toggleSidecar(true, true);
                     }
                 }

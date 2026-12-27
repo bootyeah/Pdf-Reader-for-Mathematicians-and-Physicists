@@ -14,6 +14,52 @@ function isPageGridTable(value) {
 const FP_CACHE_STORAGE_KEY = 'pdf_fp_cache_v1';
 const FP_CACHE_MAX_ENTRIES = 256;
 const annotationWorkers = new Map();
+let _pdfLibLoadPromise = null;
+
+function ensurePdfLibLoaded() {
+    if (typeof PDFLib !== 'undefined') return Promise.resolve(PDFLib);
+    if (_pdfLibLoadPromise) return _pdfLibLoadPromise;
+    _pdfLibLoadPromise = new Promise((resolve, reject) => {
+        const done = () => {
+            if (typeof PDFLib !== 'undefined') {
+                resolve(PDFLib);
+            } else {
+                _pdfLibLoadPromise = null;
+                reject(new Error('PDF-Lib 加载失败'));
+            }
+        };
+        const existing = document.querySelector('script[src*="pdf-lib"]');
+        if (existing && document.readyState === 'loading') {
+            const onReady = () => {
+                existing.removeEventListener('load', onReady);
+                existing.removeEventListener('error', onError);
+                document.removeEventListener('DOMContentLoaded', onReady);
+                done();
+            };
+            const onError = () => {
+                existing.removeEventListener('load', onReady);
+                existing.removeEventListener('error', onError);
+                document.removeEventListener('DOMContentLoaded', onReady);
+                _pdfLibLoadPromise = null;
+                reject(new Error('PDF-Lib 脚本加载失败'));
+            };
+            existing.addEventListener('load', onReady, { once: true });
+            existing.addEventListener('error', onError, { once: true });
+            document.addEventListener('DOMContentLoaded', onReady, { once: true });
+            return;
+        }
+        const script = document.createElement('script');
+        script.src = existing?.getAttribute('src') || './lib/pdf-lib.min.js';
+        script.onload = done;
+        script.onerror = () => {
+            _pdfLibLoadPromise = null;
+            reject(new Error('PDF-Lib 脚本加载失败'));
+        };
+        document.head.appendChild(script);
+    });
+    return _pdfLibLoadPromise;
+}
+window.ensurePdfLibLoaded = ensurePdfLibLoaded;
 let _sharedAnnoReqSeq = 0;
 const _sharedAnnoPending = new Map(); // reqId -> { resolve, reject, kind, cancelled, startedAt }
 let _fpCacheMem = null;
@@ -224,6 +270,10 @@ async function readEmbeddedAnnotations(file, loadToken, includeIdentity = false)
     }
     if (state.loadToken !== loadToken) return {};
     // Worker 不可用时保留旧解析器；不额外 slice 整份文件，也不长期保留第二份数据。
+    if (typeof PDFLib === 'undefined') {
+        await ensurePdfLibLoaded();
+        if (state.loadToken !== loadToken) return {};
+    }
     const buffer = await file.arrayBuffer();
     if (state.loadToken !== loadToken) return {};
     const doc = await PDFLib.PDFDocument.load(buffer, { ignoreEncryption: true });

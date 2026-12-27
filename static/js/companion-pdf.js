@@ -1771,7 +1771,7 @@
                     if (activeRenders < MAX_CONCURRENT_CP_RENDERS) {
                         activeRenders++;
                         Promise.resolve(renderPage(pageNum)).finally(() => {
-                            if (isOpen && !isCollapsed && companionDoc) scheduleVisiblePages();
+                            if (isOpen && !isCollapsed && companionDoc && info.rendered) scheduleVisiblePages();
                         });
                     } else {
                         queuedMore = true;

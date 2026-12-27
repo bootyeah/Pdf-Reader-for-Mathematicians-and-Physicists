@@ -140,6 +140,10 @@
         counter: { label: '反例', color: 'rose', icon: 'ph-warning' }
     };
 
+    function isFiniteNumeric(v) {
+        return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+    }
+
     function createDefaultRootNode(customText = null) {
         return MM.createDefaultRootNode(customText, state.fileName || '');
     }
@@ -170,8 +174,8 @@
             data.nodes.length === _lastNormalizedNodeCount && data.nodes.length > 0 &&
             data.root === data.nodes[0]) {
             data.page = _lastNormalizedActivePage.page;
-            if (!Number.isFinite(Number(data.zoom))) {
-                data.zoom = _lastNormalizedActivePage.zoom || 1.0;
+            if (!isFiniteNumeric(data.zoom)) {
+                data.zoom = isFiniteNumeric(_lastNormalizedActivePage.zoom) ? Number(_lastNormalizedActivePage.zoom) : 1.0;
             } else {
                 _lastNormalizedActivePage.zoom = Number(data.zoom);
             }
@@ -207,7 +211,7 @@
             const firstPage = createDefaultMindMapPage(0, {
                 id: data.activePageId || ('mm_page_' + Date.now()),
                 page: (data.page && Number(data.page) > 0) ? parseInt(data.page, 10) : null,
-                zoom: Number.isFinite(Number(data.zoom)) ? Number(data.zoom) : 1.0,
+                zoom: isFiniteNumeric(data.zoom) ? Number(data.zoom) : 1.0,
                 root: data.root,
                 nodes: data.nodes
             });
@@ -236,7 +240,7 @@
                 p.title = `第 ${validPages.length + 1} 页`;
             }
             p.page = (p.page && Number(p.page) > 0) ? parseInt(p.page, 10) : null;
-            p.zoom = Number.isFinite(Number(p.zoom)) ? Number(p.zoom) : 1.0;
+            p.zoom = isFiniteNumeric(p.zoom) ? Number(p.zoom) : 1.0;
             validPages.push(p);
         });
 
@@ -295,8 +299,8 @@
         if (needsLegacyMigration) data.version = 4;
 
         data.page = activePage.page;
-        if (!Number.isFinite(Number(data.zoom))) {
-            data.zoom = activePage.zoom || 1.0;
+        if (!isFiniteNumeric(data.zoom)) {
+            data.zoom = isFiniteNumeric(activePage.zoom) ? Number(activePage.zoom) : 1.0;
         } else {
             activePage.zoom = Number(data.zoom);
         }
@@ -1548,9 +1552,9 @@
         data.root = targetPage.root;
         data.page = targetPage.page ?? null;
         const cachedVp = pageViewportCache.get(targetPage.id);
-        const targetZoom = cachedVp ? cachedVp.zoom : Number(targetPage.zoom);
-        currentZoom = Number.isFinite(targetZoom)
-            ? Math.min(2.5, Math.max(0.35, targetZoom))
+        const rawTargetZoom = cachedVp ? cachedVp.zoom : targetPage.zoom;
+        currentZoom = isFiniteNumeric(rawTargetZoom)
+            ? Math.min(2.5, Math.max(0.35, Number(rawTargetZoom)))
             : 1.0;
         data.zoom = currentZoom;
         _lastNormalizedMindmapData = null;
@@ -1560,10 +1564,10 @@
 
         const savedPanX = cachedVp ? cachedVp.panX : targetPage.panX;
         const savedPanY = cachedVp ? cachedVp.panY : targetPage.panY;
-        const hasSavedPan = Number.isFinite(savedPanX) && Number.isFinite(savedPanY);
+        const hasSavedPan = isFiniteNumeric(savedPanX) && isFiniteNumeric(savedPanY);
         if (hasSavedPan) {
-            panX = savedPanX;
-            panY = savedPanY;
+            panX = Number(savedPanX);
+            panY = Number(savedPanY);
             renderTree();
         } else {
             renderTree({ skipSvg: true });
@@ -1651,14 +1655,14 @@
                     d.root = nextActive.root;
                     d.page = nextActive.page ?? null;
                     const nextVp = pageViewportCache.get(nextActive.id);
-                    const nextZoom = nextVp ? nextVp.zoom : Number(nextActive.zoom);
-                    currentZoom = Number.isFinite(nextZoom) ? nextZoom : 1.0;
+                    const rawNextZoom = nextVp ? nextVp.zoom : nextActive.zoom;
+                    currentZoom = isFiniteNumeric(rawNextZoom) ? Math.min(2.5, Math.max(0.35, Number(rawNextZoom))) : 1.0;
                     d.zoom = currentZoom;
                     const nextPanX = nextVp ? nextVp.panX : nextActive.panX;
                     const nextPanY = nextVp ? nextVp.panY : nextActive.panY;
-                    if (Number.isFinite(nextPanX) && Number.isFinite(nextPanY)) {
-                        panX = nextPanX;
-                        panY = nextPanY;
+                    if (isFiniteNumeric(nextPanX) && isFiniteNumeric(nextPanY)) {
+                        panX = Number(nextPanX);
+                        panY = Number(nextPanY);
                     }
                 }
             }
@@ -3137,9 +3141,6 @@
         panY = Math.round(originY - (originY - panY) * ratio);
         currentZoom = newZoom;
         applyTransform();
-
-        const data = getMindMapData();
-        data.zoom = currentZoom;
     }
 
     function setZoomDelta(delta) {
@@ -3161,8 +3162,6 @@
             const fitH = (vpH - 96) / treeH;
             const targetZoom = Math.min(1.0, Math.max(0.35, Math.min(fitW, fitH)));
             currentZoom = Math.round(targetZoom * 100) / 100;
-            const data = getMindMapData();
-            data.zoom = currentZoom;
         }
 
         // 窄侧栏装不下整图时从主链起点显示，保留向右平移查看细节的空间。
@@ -4255,12 +4254,12 @@
             const data = getMindMapData();
             const activePage = getActiveMindMapPage(data);
             const cachedVp = activePage ? pageViewportCache.get(activePage.id) : null;
-            const savedZoom = cachedVp ? cachedVp.zoom : Number(activePage?.zoom ?? data?.zoom);
-            if (Number.isFinite(savedZoom)) currentZoom = Math.min(2.5, Math.max(0.35, savedZoom));
-            const savedPanX = cachedVp ? cachedVp.panX : Number(activePage?.panX);
-            const savedPanY = cachedVp ? cachedVp.panY : Number(activePage?.panY);
-            if (Number.isFinite(savedPanX)) panX = savedPanX;
-            if (Number.isFinite(savedPanY)) panY = savedPanY;
+            const rawZoom = cachedVp ? cachedVp.zoom : (activePage?.zoom ?? data?.zoom);
+            if (isFiniteNumeric(rawZoom)) currentZoom = Math.min(2.5, Math.max(0.35, Number(rawZoom)));
+            const rawPanX = cachedVp ? cachedVp.panX : activePage?.panX;
+            const rawPanY = cachedVp ? cachedVp.panY : activePage?.panY;
+            if (isFiniteNumeric(rawPanX)) panX = Number(rawPanX);
+            if (isFiniteNumeric(rawPanY)) panY = Number(rawPanY);
         }
         if (isMindmapOpen) {
             renderTree();
@@ -4289,10 +4288,10 @@
             getMindMapData();
         }
         const activePage = state.annotations?.['mindmap'] ? getActiveMindMapPage() : null;
-        const savedZoom = Number(activePage?.zoom ?? state.annotations?.['mindmap']?.zoom);
-        currentZoom = Number.isFinite(savedZoom) ? Math.min(2.5, Math.max(0.35, savedZoom)) : 1.0;
-        if (Number.isFinite(Number(activePage?.panX))) panX = Number(activePage.panX);
-        if (Number.isFinite(Number(activePage?.panY))) panY = Number(activePage.panY);
+        const rawZoom = activePage?.zoom ?? state.annotations?.['mindmap']?.zoom;
+        currentZoom = isFiniteNumeric(rawZoom) ? Math.min(2.5, Math.max(0.35, Number(rawZoom))) : 1.0;
+        if (isFiniteNumeric(activePage?.panX)) panX = Number(activePage.panX);
+        if (isFiniteNumeric(activePage?.panY)) panY = Number(activePage.panY);
         if (isMindmapOpen) {
             renderTree();
         }

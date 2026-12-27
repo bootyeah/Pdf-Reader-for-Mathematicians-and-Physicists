@@ -86,7 +86,7 @@
             followCursor = true;
             if (!positioning) schedulePosition();
         }
-        let followCursor = false, lastLayout, lastSyncedKey = '';
+        let followCursor = false, lastLayout, lastSyncedKey = '', cursorFrame = 0;
         function syncCursor() {
             const phantom = body.querySelector('#latex-preview-phantom, #latex-preview-phantom-block');
             cursor.hidden = !phantom;
@@ -95,12 +95,14 @@
                 lastSyncedKey = '';
                 return;
             }
-            const syncKey = `${lastText?.length ?? 0}:${lastCursor}:${Math.round(body.scrollTop)}:${lastPosition || ''}`;
+            const isBlock = phantom.id === 'latex-preview-phantom-block';
+            const kd = isBlock ? phantom.querySelector('.katex-display') : null;
+            const kdScrollLeft = kd ? Math.round(kd.scrollLeft) : 0;
+            const syncKey = `${lastText?.length ?? 0}:${lastCursor}:${Math.round(body.scrollTop)}:${Math.round(body.scrollLeft)}:${body.scrollHeight}:${kdScrollLeft}:${lastPosition || ''}`;
             if (!followCursor && syncKey === lastSyncedKey && phantom === lastSyncedPhantom) {
                 return;
             }
             lastSyncedPhantom = phantom;
-            const isBlock = phantom.id === 'latex-preview-phantom-block';
             let rect = phantom.getBoundingClientRect();
             let innerRect = isBlock && typeof window.formulaCursorRect === 'function'
                 ? window.formulaCursorRect(phantom, lastText, lastCursor)
@@ -120,17 +122,14 @@
                     body.scrollTop += (focus.top + focus.height) - (visible.bottom - margin);
                     scrolled = true;
                 }
-                if (innerRect) {
-                    const kd = phantom.querySelector('.katex-display');
-                    if (kd && kd.scrollWidth > kd.clientWidth) {
-                        const kr = kd.getBoundingClientRect();
-                        if (innerRect.left < kr.left + 8) {
-                            kd.scrollLeft -= kr.left + 8 - innerRect.left;
-                            scrolled = true;
-                        } else if (innerRect.left > kr.right - 8) {
-                            kd.scrollLeft += innerRect.left - (kr.right - 8);
-                            scrolled = true;
-                        }
+                if (innerRect && kd && kd.scrollWidth > kd.clientWidth) {
+                    const kr = kd.getBoundingClientRect();
+                    if (innerRect.left < kr.left + 8) {
+                        kd.scrollLeft -= kr.left + 8 - innerRect.left;
+                        scrolled = true;
+                    } else if (innerRect.left > kr.right - 8) {
+                        kd.scrollLeft += innerRect.left - (kr.right - 8);
+                        scrolled = true;
                     }
                 }
                 if (scrolled) {
@@ -141,7 +140,8 @@
                 }
                 followCursor = false;
             }
-            lastSyncedKey = `${lastText?.length ?? 0}:${lastCursor}:${Math.round(body.scrollTop)}:${lastPosition || ''}`;
+            const finalKdScrollLeft = kd ? Math.round(kd.scrollLeft) : 0;
+            lastSyncedKey = `${lastText?.length ?? 0}:${lastCursor}:${Math.round(body.scrollTop)}:${Math.round(body.scrollLeft)}:${body.scrollHeight}:${finalKdScrollLeft}:${lastPosition || ''}`;
             const origin = viewport.getBoundingClientRect();
             paintVirtualCursor(cursor, rect, !isBlock, origin);
             if (innerRect) {
@@ -213,13 +213,23 @@
             if (closed || frame) return;
             frame = requestAnimationFrame(position);
         }
+        function scheduleCursorSync() {
+            if (closed || cursorFrame || frame) return;
+            cursorFrame = requestAnimationFrame(() => {
+                cursorFrame = 0;
+                if (!closed) syncCursor();
+            });
+        }
         const onSelectionChange = () => {
             if (document.activeElement === input) schedulePosition();
         };
         const onWindowScroll = (e) => {
             const t = e && e.target;
-            // Ignore scroll inside our own preview panel or unrelated containers that don't contain anchor.
-            if (t === body || (t && panel.contains(t))) return;
+            // 预览窗自身滚动（body 纵向滚动或公式块横向滚动）只需轻量同步虚拟光标，无需重算面板定位。
+            if (t === body || (t && panel.contains(t))) {
+                scheduleCursorSync();
+                return;
+            }
             if (t && t !== document && t !== window && typeof t.contains === 'function' && !t.contains(anchor)) return;
             schedulePosition();
         };
@@ -231,6 +241,7 @@
             closed = true;
             clearTimeout(timer);
             if (frame) { cancelAnimationFrame(frame); frame = 0; }
+            if (cursorFrame) { cancelAnimationFrame(cursorFrame); cursorFrame = 0; }
             input.removeEventListener('input', update);
             inputSyncEvents.forEach(ev => input.removeEventListener(ev, schedulePosition));
             document.removeEventListener('selectionchange', onSelectionChange);

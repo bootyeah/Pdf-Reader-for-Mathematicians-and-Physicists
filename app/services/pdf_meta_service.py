@@ -623,16 +623,106 @@ def _read_tail_locked(file_path):
     return result
 
 
+_READER_PRO_INFO_KEYS = (b'/ReaderProAnnos', b'/ReaderProGrids', b'/ReaderProFp')
+_PDF_TOKEN_DELIMS = frozenset(b' \t\r\n\f\x00()<>[]{}/%')
+
+
 def _strip_reader_pro_keys(info_inner):
-    """Remove /ReaderProAnnos, /ReaderProGrids, /ReaderProFp from raw Info dict inner bytes."""
+    """Remove /ReaderProAnnos, /ReaderProGrids, /ReaderProFp from raw Info dict inner bytes.
+
+    Handles hex strings (<...>), balanced/escaped literal strings ((...)), indirect
+    object references (N G R), and null values without matching inside other string values.
+    """
     if not info_inner:
         return b''
-    cleaned = re.sub(
-        rb'/(?:ReaderProAnnos|ReaderProGrids|ReaderProFp)\s*(?:<[0-9a-fA-F\s]*>|\((?:\\.|[^\\)])*\))',
-        b'',
-        info_inner,
-    )
-    return cleaned.strip()
+    data = bytes(info_inner)
+    n = len(data)
+    out = bytearray()
+    i = 0
+    while i < n:
+        ch = data[i]
+        # Preserve nested dict delimiters and string values of unrelated keys verbatim.
+        if ch == 0x3C:  # '<'
+            if i + 1 < n and data[i + 1] == 0x3C:
+                out.extend(b'<<')
+                i += 2
+                continue
+            end = data.find(b'>', i + 1)
+            if end == -1:
+                out.append(ch)
+                i += 1
+            else:
+                out.extend(data[i:end + 1])
+                i = end + 1
+            continue
+        if ch == 0x28:  # '('
+            depth = 1
+            k = i + 1
+            while k < n and depth > 0:
+                b_ch = data[k]
+                if b_ch == 0x5C:
+                    k += 2
+                    continue
+                if b_ch == 0x28:
+                    depth += 1
+                elif b_ch == 0x29:
+                    depth -= 1
+                k += 1
+            out.extend(data[i:k])
+            i = k
+            continue
+
+        matched_key = None
+        if ch == 0x2F:  # '/'
+            for key in _READER_PRO_INFO_KEYS:
+                end_k = i + len(key)
+                if data[i:end_k] == key and (end_k >= n or data[end_k] in _PDF_TOKEN_DELIMS):
+                    matched_key = key
+                    break
+        if matched_key is None:
+            out.append(ch)
+            i += 1
+            continue
+
+        j = i + len(matched_key)
+        while j < n and data[j] in b' \t\r\n\f\x00':
+            j += 1
+        if j >= n:
+            break
+        vch = data[j]
+        if vch == 0x3C:  # '<...>' hex string
+            end = data.find(b'>', j + 1)
+            if end == -1:
+                out.extend(data[i:j])
+                i = j
+            else:
+                i = end + 1
+        elif vch == 0x28:  # '(...)' literal string with balanced parens & escapes
+            depth = 1
+            k = j + 1
+            while k < n and depth > 0:
+                b_ch = data[k]
+                if b_ch == 0x5C:
+                    k += 2
+                    continue
+                if b_ch == 0x28:
+                    depth += 1
+                elif b_ch == 0x29:
+                    depth -= 1
+                k += 1
+            if depth != 0:
+                out.extend(data[i:j])
+                i = j
+            else:
+                i = k
+        else:
+            m_ref = re.match(rb'(?:\d+\s+\d+\s+R|null)(?=[\s()<>[\]{}/%]|$)', data[j:])
+            if m_ref:
+                i = j + m_ref.end()
+            else:
+                out.extend(data[i:j])
+                i = j
+    return bytes(out).strip()
 
 
 def _extract_trailer_clause(dict_inner, key_bytes):

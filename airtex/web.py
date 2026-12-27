@@ -1155,9 +1155,11 @@ class AppCore:
         if isinstance(append_strokes, list) and append_strokes:
             new_only = core.sanitize_doc({"w": 1000, "h": 700, "infinite": True, "strokes": append_strokes}).get("strokes", [])
             with self.lock:
+                if self.mode == core.MODE_PC:
+                    return self.rev, False
                 cur_eff_pid = (f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id)
                 same_page = (page_id is None or page_id == cur_eff_pid)
-                if (self.mode == core.MODE_PC or not same_page
+                if (not same_page
                         or (base_rev is not None and base_rev != self.rev)
                         or (cleared_seq is not None and cleared_seq != self.cleared_seq)):
                     return self.rev, "need_full"

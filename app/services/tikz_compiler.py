@@ -27,14 +27,13 @@ _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS = set()
 
 # Block TeX file I/O, shell/Lua escape, and external graphic/file inclusion primitives.
+# TeX control sequences are case-sensitive; requiring an odd number of preceding backslashes
+# avoids false positives on line breaks like `\\Input` or `\\Write` inside multiline TikZ nodes.
 _DANGEROUS_TEX_RE = re.compile(
-    r'\\(?:'
-    r'write18|immediate|openin|openout|read|write|input|include|includegraphics|'
-    r'verbatiminput|lstinputlisting|CatchFileDef|catcode|directlua|luaexec|luadirect|'
-    r'XeTeXpicfile|XeTeXpdffile|special|pdffilesize|pdffilemoddate|pdffiledump|'
-    r'ior_open|iow_open|file_get|file_input|ShellEscape'
-    r')(?![A-Za-z@])',
-    re.IGNORECASE,
+    r'(?:^|[^\\])(?:\\\\)*(\\(?:write18|immediate|openin|openout|read|write|input|include|'
+    r'includegraphics|verbatiminput|lstinputlisting|CatchFileDef|catcode|directlua|luaexec|'
+    r'luadirect|XeTeXpicfile|XeTeXpdffile|special|pdffilesize|pdffilemoddate|pdffiledump|'
+    r'ior_open|iow_open|file_get|file_input|ShellEscape))(?![A-Za-z@])'
 )
 
 
@@ -62,7 +61,7 @@ def _validate_tikz_source(tex_code):
     active = _strip_tex_comments(tex_code)
     match = _DANGEROUS_TEX_RE.search(active)
     if match:
-        return f'包含不允许的 LaTeX 命令（{match.group(0)}），已阻止编译'
+        return f'包含不允许的 LaTeX 命令（{match.group(1)}），已阻止编译'
     return ''
 
 

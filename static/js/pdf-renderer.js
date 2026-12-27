@@ -523,11 +523,28 @@ function schedulePdfDetail() {
     if (document.hidden || state.isZooming || isHandDragBusy()) return;
     detailTimer = setTimeout(async () => {
         if (!state.pdfDoc || document.hidden || state.isZooming || isHandDragBusy()) return;
-        const view = els.container.getBoundingClientRect();
+        const doc = state.pdfDoc;
+        const token = state.loadToken;
+        const targetScale = state.scale;
         const pageNum = pdfPageAtOffset(els.container.scrollTop - els.pagesContainer.offsetTop + els.container.clientHeight / 2);
         const wrapper = pageWrappers.get(pageNum);
-        const page = hotPdfPages.get(pageNum)?.page;
-        if (!wrapper || !page || wrapper._pdfCompleteScale !== state.scale) return;
+        if (!wrapper || wrapper._pdfCompleteScale !== targetScale) return;
+        let page = hotPdfPages.get(pageNum)?.page;
+        if (!page) {
+            try {
+                page = await doc.getPage(pageNum);
+            } catch (_) {
+                return;
+            }
+            if (state.pdfDoc !== doc || state.loadToken !== token || state.scale !== targetScale ||
+                document.hidden || state.isZooming || isHandDragBusy() ||
+                !wrapper.isConnected || pageWrappers.get(pageNum) !== wrapper ||
+                wrapper._pdfCompleteScale !== targetScale) {
+                return;
+            }
+            retainHotPdfPage(doc, pageNum, page);
+        }
+        const view = els.container.getBoundingClientRect();
         const rect = wrapper.getBoundingClientRect();
         const dpr = Math.max(2, devicePixelRatio || 1);
         const base = wrapper._pdfCanvas || wrapper.querySelector('canvas.block');

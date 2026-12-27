@@ -1302,13 +1302,14 @@ class QuickTunnel:
                     resp_body = resp.read()
                     keep_conn = (not resp.will_close) and (conn_pool is not None)
                     break
-                except (http.client.HTTPException, OSError):
+                except (http.client.HTTPException, OSError) as exc:
                     try:
                         conn.close()
                     except Exception:
                         pass
                     conn = None
-                    if not reused or attempt == 1:
+                    # Never retry a request that timed out after reaching the local server (could duplicate non-idempotent POSTs).
+                    if not reused or attempt == 1 or isinstance(exc, TimeoutError):
                         raise
             resp_headers = {}
             for k, v in resp.getheaders():

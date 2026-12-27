@@ -44,6 +44,10 @@
         };
     }
 
+    function isFiniteNumeric(v) {
+        return v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+    }
+
     function createDefaultMindMapPage(index = 0, options = {}, fileName = '') {
         const now = Date.now();
         const rand = Math.random().toString(36).slice(2, 6);
@@ -58,9 +62,9 @@
             id: options.id || ('mm_page_' + now + '_' + rand),
             title: (typeof options.title === 'string' && options.title.trim()) ? options.title.trim() : `第 ${pageNum} 页`,
             page: pdfPage,
-            zoom: Number.isFinite(Number(options.zoom)) ? Number(options.zoom) : 1.0,
-            panX: Number.isFinite(Number(options.panX)) ? Number(options.panX) : null,
-            panY: Number.isFinite(Number(options.panY)) ? Number(options.panY) : null,
+            zoom: isFiniteNumeric(options.zoom) ? Number(options.zoom) : 1.0,
+            panX: isFiniteNumeric(options.panX) ? Number(options.panX) : null,
+            panY: isFiniteNumeric(options.panY) ? Number(options.panY) : null,
             root: nodes[0],
             nodes: nodes
         };

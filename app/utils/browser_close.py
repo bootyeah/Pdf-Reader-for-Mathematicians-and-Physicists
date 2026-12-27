@@ -64,7 +64,7 @@ def close_marked_reader_tabs(token, timeout=1.8):
 
     def is_hung(hwnd):
         try:
-            return bool(hwnd and user32.IsHungAppWindow(hwnd) is True)
+            return bool(hwnd and user32.IsHungAppWindow(hwnd))
         except Exception:
             return False
 

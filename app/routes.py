@@ -95,13 +95,16 @@ def handle_ai_config(handler):
 
 
 def _is_unsafe_local_path(raw_path):
-    """Reject empty, NUL, UNC network shares (\\host\\share, //host/share), and Windows device paths."""
+    """Reject empty, NUL, UNC network shares (\\host\\share, //host/share, /\\host), and Windows device paths."""
     if not isinstance(raw_path, str):
         return True
     s = raw_path.strip()
     if not s or '\x00' in s:
         return True
-    if s.startswith(('\\\\', '//', '\\?', '//?')):
+    norm_slash = s.replace('/', '\\')
+    if norm_slash.startswith(('\\\\', '\\?')):
+        return True
+    if os.path.normpath(s).replace('/', '\\').startswith(('\\\\', '\\?')):
         return True
     return False
 

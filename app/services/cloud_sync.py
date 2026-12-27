@@ -280,6 +280,8 @@ def _cloud_request(cfg, method, path, query=None, body=None):
         raise RuntimeError(f'连不上云端（{safe_err}）；GitHub 在国内通常需要在 cloud_config.json 里把 proxy 指到你的代理')
     parsed = None
     if raw:
+        if status >= 400:
+            raw = _cloud_redact(raw, cfg)
         try:
             parsed = json.loads(raw)
         except Exception:

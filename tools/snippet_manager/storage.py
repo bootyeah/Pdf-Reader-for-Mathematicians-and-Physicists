@@ -446,8 +446,9 @@ def format_snippet_to_js(item: dict) -> str:
     regex_flags = _normalize_regex_flags(item.get("regex_flags", ""))
     has_template_var = "${" in trig
     has_unsafe_line_term = any(ch in trig for ch in ("\n", "\r", "\u2028", "\u2029", "\x00"))
+    has_odd_trailing_bs = ((len(trig) - len(trig.rstrip("\\"))) % 2) == 1
     used_regex_literal = False
-    if is_regex and trig and not has_template_var and not has_unsafe_line_term and not trig.startswith("/"):
+    if is_regex and trig and not has_template_var and not has_unsafe_line_term and not has_odd_trailing_bs and not trig.startswith("/"):
         parts.append(f"trigger: /{_escape_regex_slashes(trig)}/{regex_flags}")
         used_regex_literal = True
     else:
@@ -538,7 +539,12 @@ def load_data() -> dict:
             pass
         return doc
 
-def save_data(snippets: list[dict], current_revision: str | None = None) -> dict:
+def save_data(
+    snippets: list[dict],
+    current_revision: str | None = None,
+    *,
+    _extra_allowed_functions: set | None = None,
+) -> dict:
     """Save snippets to both .snippet-manager/snippets.json and static/config.js.
     Creates .previous backups for rollback."""
     with _LOCK:
@@ -553,6 +559,8 @@ def save_data(snippets: list[dict], current_revision: str | None = None) -> dict
             for s in current.get("snippets", [])
             if isinstance(s, dict) and s.get("is_function")
         }
+        if _extra_allowed_functions:
+            existing_func_map |= set(_extra_allowed_functions)
 
         # Validate snippets
         validated = []
@@ -639,7 +647,16 @@ def restore_backup(current_revision: str | None = None) -> dict:
         raw = backup_json_path.read_text(encoding="utf-8-sig")
         backup_doc = json.loads(raw)
         snippets = backup_doc.get("snippets", [])
-        return save_data(snippets, current_revision=current_revision)
+        backup_funcs = {
+            (s.get("id"), s.get("replacement"))
+            for s in snippets
+            if isinstance(s, dict) and s.get("is_function")
+        }
+        return save_data(
+            snippets,
+            current_revision=current_revision,
+            _extra_allowed_functions=backup_funcs,
+        )
 
 def import_snippets(data: list | dict, mode: str = "merge", current_revision: str | None = None) -> dict:
     """Import snippets from external JSON/Obsidian format.

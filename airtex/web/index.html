@@ -158,13 +158,7 @@
     background:var(--pen-color);border:1px solid rgba(255,255,255,.5)}
   #colorPalette button[aria-pressed="true"]{border-color:var(--fg);background:rgba(255,255,255,.1)}
   #colorPalette button[aria-pressed="true"]::before{box-shadow:0 0 0 2px var(--panel),0 0 0 3px var(--fg)}
-  #toast{position:fixed;left:50%;bottom:calc(18px + var(--safe-b));
-    transform:translateX(-50%) translateY(20px);background:rgba(20,22,28,.96);
-    color:#fff;font-size:13px;padding:9px 16px;border-radius:999px;
-    border:1px solid var(--line);opacity:0;pointer-events:none;
-    transition:opacity .2s,transform .2s;z-index:20;white-space:nowrap;
-    max-width:92vw;overflow:hidden;text-overflow:ellipsis}
-  #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  #toast{display:none !important}
   details{font-size:13px;color:var(--dim);padding:0 4px}
   details summary{cursor:pointer;padding:4px 0}
   code{font-family:ui-monospace,Menlo,Consolas,monospace;color:#cfd6e4;
@@ -815,9 +809,11 @@
     view = pages[pageIndex].view || { x: 0, y: 0, scale: 0 };
     selection = null; selectionDrag = null; navigation = null; navigating = false;
     liveStrokeCancel();
-    drawing = null; lastPt = null; activeTouchId = null; activeTouchIsStylus = false; guardMouseDown = false;
+    drawing = null; lastPt = null; activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null; guardMouseDown = false;
     pageTouchBlocked = heldTouch;
     pendingRecognition = ""; lastLatex = ""; $("err").className = "";
+    if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+    invalidateStaticCache();
     dirty = true; fitDocToCanvas(); relayout(); redraw(); updatePages(); queueSync();
   }
   $("prevPageBtn").onclick = function () { turnPage(-1); };
@@ -1093,7 +1089,10 @@
     var radius = Math.max(8, (penWidth + 4) * 2.5);
     var base = radius * dpr / scale;
     var left = (offX + x * scale) / dpr - radius, top = (offY + y * scale) / dpr - radius;
-    eraserRing.style.width = eraserRing.style.height = 2 * radius + "px";
+    if (eraserRing._r !== radius) {
+      eraserRing._r = radius;
+      eraserRing.style.width = eraserRing.style.height = 2 * radius + "px";
+    }
     eraserRing.style.transform = "translate(" + left + "px," + top + "px)";
     eraserRing.hidden = false;
     var removed = false;
@@ -1101,6 +1100,7 @@
       var s = doc.strokes[i];
       var tol = base + (s.w || 3);
       if (strokeHit(s, x, y, tol)) {
+        expandEraseDirtyRect(s);
         eraseUndo.push({ index: i, stroke: s });
         doc.strokes.splice(i, 1);
         removed = true;
@@ -1113,6 +1113,14 @@
   // ---------- 画布尺寸 ----------
   var dpr = 1, cssW = 0, cssH = 0;
   var scale = 1, offX = 0, offY = 0;
+  var cachedCanvasRect = null;
+  function refreshCanvasRect() {
+    cachedCanvasRect = canvas.getBoundingClientRect();
+    return cachedCanvasRect;
+  }
+  function getCanvasRect() {
+    return (inputDown || navigating) && cachedCanvasRect ? cachedCanvasRect : refreshCanvasRect();
+  }
 
   // w/h 仅表示初始视野；旋转、全屏、缩放都不再改写已有笔迹。
   function fitDocToCanvas() {
@@ -1157,13 +1165,14 @@
       if (center) { view.x = center[0] - cssW / view.scale / 2; view.y = center[1] - cssH / view.scale / 2; }
     }
     relayout();
+    refreshCanvasRect();
     if (typeof updatePalmRestLayout === "function") updatePalmRestLayout();
     redraw();
     saveLocalPage();
   }
 
   function toDoc(clientX, clientY) {
-    var r = canvas.getBoundingClientRect();
+    var r = getCanvasRect();
     var x = ((clientX - r.left) * dpr - offX) / scale;
     var y = ((clientY - r.top) * dpr - offY) / scale;
     return [x, y];
@@ -1244,9 +1253,36 @@
 
   var staticCanvas = document.createElement("canvas");
   var staticCtx = staticCanvas.getContext("2d");
-  var staticMeta = { key: "", strokesRef: null, count: 0, firstStroke: null, lastStroke: null, lastPtsLen: 0 };
+  var staticInkVersion = 0;
+  var pendingEraseDirtyRect = null;
+  var staticMeta = { key: "", inkVersion: -1, isMoveLayer: false, strokesRef: null, count: 0, firstStroke: null, lastStroke: null, lastPtsLen: 0 };
   var regionPreviewCache = null, regionPreviewAt = 0;
   var redrawRafId = 0;
+  function invalidateStaticCache() {
+    staticInkVersion++;
+    staticMeta.key = "";
+    staticMeta.inkVersion = -1;
+    staticMeta.isMoveLayer = false;
+    pendingEraseDirtyRect = null;
+  }
+  function expandEraseDirtyRect(s) {
+    var bb = strokeBBox(s);
+    if (!bb || !(scale > 0) || !(canvas.width > 0) || !(canvas.height > 0)) return;
+    var padPx = Math.max(8, Math.ceil(((s.w || DEFAULT_PEN_WIDTH) * scale) * 0.75 + 4 * dpr));
+    var x0 = Math.max(0, Math.floor(offX + bb.left * scale) - padPx);
+    var y0 = Math.max(0, Math.floor(offY + bb.top * scale) - padPx);
+    var x1 = Math.min(canvas.width, Math.ceil(offX + bb.right * scale) + padPx);
+    var y1 = Math.min(canvas.height, Math.ceil(offY + bb.bottom * scale) + padPx);
+    if (x1 <= x0 || y1 <= y0) return;
+    if (!pendingEraseDirtyRect) {
+      pendingEraseDirtyRect = { x0: x0, y0: y0, x1: x1, y1: y1 };
+    } else {
+      if (x0 < pendingEraseDirtyRect.x0) pendingEraseDirtyRect.x0 = x0;
+      if (y0 < pendingEraseDirtyRect.y0) pendingEraseDirtyRect.y0 = y0;
+      if (x1 > pendingEraseDirtyRect.x1) pendingEraseDirtyRect.x1 = x1;
+      if (y1 > pendingEraseDirtyRect.y1) pendingEraseDirtyRect.y1 = y1;
+    }
+  }
   function scheduleRedraw() {
     if (redrawRafId) return;
     redrawRafId = requestAnimationFrame(function () {
@@ -1256,6 +1292,10 @@
   }
 
   function redraw() {
+    if (redrawRafId) {
+      cancelAnimationFrame(redrawRafId);
+      redrawRafId = 0;
+    }
     var previewHit = null;
     if (regionDrag && doc.strokes.length <= 600) {
       var nowHit = performance.now();
@@ -1271,18 +1311,59 @@
 
     var strokes = doc.strokes;
     var count = strokes.length;
-    var canUseStatic = !!(staticCtx && !previewHit && !(selectionDrag && selectionDrag.kind === "move") && canvas.width > 0 && canvas.height > 0);
-    if (canUseStatic) {
-      var bgReady = (sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0) ? sidecarBgRev : -1;
-      var geomKey = canvas.width + "x" + canvas.height + "|" + offX.toFixed(2) + "," + offY.toFixed(2) + "," + scale.toFixed(5) + "|" + (isSidecar() ? (sidecarWithPdf ? "sp" : "s") : "b") + "|" + doc.w + "x" + doc.h + "|" + bgReady;
+    var isMovingSelection = !!(selectionDrag && selectionDrag.kind === "move" && selection && selection.indices && selection.indices.length);
+    var bgReady = (sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0) ? sidecarBgRev : -1;
+    var geomKey = canvas.width + "x" + canvas.height + "|" + offX.toFixed(2) + "," + offY.toFixed(2) + "," + scale.toFixed(5) + "|" + (isSidecar() ? (sidecarWithPdf ? "sp" : "s") : "b") + "|" + doc.w + "x" + doc.h + "|" + bgReady;
+
+    if (staticCtx && !previewHit && isMovingSelection && canvas.width > 0 && canvas.height > 0) {
+      // 拖动套索/矩形选区期间：只把未选中的笔迹缓存一次到 staticCanvas，每帧仅重绘被拖动的笔迹，保证 60fps 丝滑无闪烁。
+      var moveKey = geomKey + "|move|" + staticInkVersion + "|" + selection.indices.length + "|" + selection.indices[0] + "|" + selection.indices[selection.indices.length - 1];
+      if (!(staticCanvas.width === canvas.width && staticCanvas.height === canvas.height && staticMeta.isMoveLayer && staticMeta.key === moveKey && staticMeta.strokesRef === strokes)) {
+        if (staticCanvas.width !== canvas.width) staticCanvas.width = canvas.width;
+        if (staticCanvas.height !== canvas.height) staticCanvas.height = canvas.height;
+        paintBoardBackgroundOn(staticCtx);
+        staticCtx.save();
+        staticCtx.lineCap = "round";
+        staticCtx.lineJoin = "round";
+        var invScaleM = 1 / Math.max(scale, 0.0001);
+        var padDocM = (6 * dpr) * invScaleM;
+        var mL = -offX * invScaleM - padDocM, mT = -offY * invScaleM - padDocM;
+        var mR = (canvas.width - offX) * invScaleM + padDocM, mB = (canvas.height - offY) * invScaleM + padDocM;
+        var movingMap = selectionDrag.originalByIndex;
+        for (var mi = 0; mi < count; mi++) {
+          if (movingMap && movingMap[mi]) continue;
+          var mst = strokes[mi];
+          var mbb = strokeBBox(mst);
+          if (!mbb || mbb.right < mL || mbb.left > mR || mbb.bottom < mT || mbb.top > mB) continue;
+          strokePathOn(staticCtx, mst);
+        }
+        staticCtx.restore();
+        staticMeta = { key: moveKey, inkVersion: staticInkVersion, isMoveLayer: true, strokesRef: strokes, count: count, firstStroke: null, lastStroke: null, lastPtsLen: 0 };
+      }
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(staticCanvas, 0, 0);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (var sj = 0; sj < selection.indices.length; sj++) {
+        var movedSt = strokes[selection.indices[sj]];
+        if (movedSt) strokePathOn(ctx, movedSt);
+      }
+      ctx.restore();
+    } else if (staticCtx && !previewHit && !isMovingSelection && canvas.width > 0 && canvas.height > 0) {
       var firstSt = count > 0 ? strokes[0] : null;
       var lastSt = count > 0 ? strokes[count - 1] : null;
       var lastLen = (lastSt && lastSt.p) ? lastSt.p.length : 0;
-      var sameGeom = (staticCanvas.width === canvas.width && staticCanvas.height === canvas.height && staticMeta.key === geomKey);
-      var exactHit = sameGeom && staticMeta.strokesRef === strokes && staticMeta.count === count
+      var sameGeom = (staticCanvas.width === canvas.width && staticCanvas.height === canvas.height && !staticMeta.isMoveLayer && staticMeta.key === geomKey && staticMeta.inkVersion === staticInkVersion);
+      var eraseDirty = pendingEraseDirtyRect;
+      pendingEraseDirtyRect = null;
+      var exactHit = sameGeom && !eraseDirty && staticMeta.strokesRef === strokes && staticMeta.count === count
         && staticMeta.firstStroke === firstSt && staticMeta.lastStroke === lastSt && staticMeta.lastPtsLen === lastLen;
-      var appendHit = !exactHit && sameGeom && staticMeta.strokesRef === strokes && count === staticMeta.count + 1
+      var appendHit = !exactHit && !eraseDirty && sameGeom && staticMeta.strokesRef === strokes && count === staticMeta.count + 1
         && (count === 1 || (staticMeta.firstStroke === firstSt && strokes[count - 2] === staticMeta.lastStroke));
+      var partialEraseHit = !exactHit && !appendHit && sameGeom && !!eraseDirty && staticMeta.strokesRef === strokes
+        && count < staticMeta.count
+        && ((eraseDirty.x1 - eraseDirty.x0) * (eraseDirty.y1 - eraseDirty.y0) < canvas.width * canvas.height * 0.5);
 
       if (appendHit) {
         staticCtx.save();
@@ -1290,6 +1371,32 @@
         staticCtx.lineCap = "round";
         staticCtx.lineJoin = "round";
         strokePathOn(staticCtx, lastSt);
+        staticCtx.restore();
+        staticMeta.count = count;
+        staticMeta.firstStroke = firstSt;
+        staticMeta.lastStroke = lastSt;
+        staticMeta.lastPtsLen = lastLen;
+      } else if (partialEraseHit) {
+        // 橡皮擦局部脏矩形重绘：仅重画被擦笔画包围盒覆盖的一小块区域，大画布连擦百笔依然 60fps 零卡顿。
+        var dx0 = eraseDirty.x0, dy0 = eraseDirty.y0, dw = eraseDirty.x1 - dx0, dh = eraseDirty.y1 - dy0;
+        staticCtx.save();
+        staticCtx.setTransform(1, 0, 0, 1, 0, 0);
+        staticCtx.beginPath();
+        staticCtx.rect(dx0, dy0, dw, dh);
+        staticCtx.clip();
+        paintBoardBackgroundOn(staticCtx);
+        staticCtx.lineCap = "round";
+        staticCtx.lineJoin = "round";
+        var invScaleE = 1 / Math.max(scale, 0.0001);
+        var padDocE = (4 * dpr) * invScaleE;
+        var dL = (dx0 - offX) * invScaleE - padDocE, dT = (dy0 - offY) * invScaleE - padDocE;
+        var dR = (eraseDirty.x1 - offX) * invScaleE + padDocE, dB = (eraseDirty.y1 - offY) * invScaleE + padDocE;
+        for (var ei = 0; ei < count; ei++) {
+          var est = strokes[ei];
+          var ebb = strokeBBox(est);
+          if (!ebb || ebb.right < dL || ebb.left > dR || ebb.bottom < dT || ebb.top > dB) continue;
+          strokePathOn(staticCtx, est);
+        }
         staticCtx.restore();
         staticMeta.count = count;
         staticMeta.firstStroke = firstSt;
@@ -1313,7 +1420,7 @@
           strokePathOn(staticCtx, sst);
         }
         staticCtx.restore();
-        staticMeta = { key: geomKey, strokesRef: strokes, count: count, firstStroke: firstSt, lastStroke: lastSt, lastPtsLen: lastLen };
+        staticMeta = { key: geomKey, inkVersion: staticInkVersion, isMoveLayer: false, strokesRef: strokes, count: count, firstStroke: firstSt, lastStroke: lastSt, lastPtsLen: lastLen };
       }
 
       ctx.save();
@@ -1328,6 +1435,7 @@
         ctx.restore();
       }
     } else {
+      pendingEraseDirtyRect = null;
       paintBoardBackgroundOn(ctx);
       ctx.save();
       ctx.lineCap = "round";
@@ -1354,8 +1462,9 @@
     }
     drawSelection();
     drawRegionRecog();
-    $("hint").className = (count || locked() || isSidecar()) ? "hide" : "";
-    updateButtons();
+    var hideHint = !!(count || locked() || isSidecar());
+    if ($("hint").className !== (hideHint ? "hide" : "")) $("hint").className = hideHint ? "hide" : "";
+    if (!inputDown || count === 0) updateButtons();
   }
 
   function updateRecognizeButtonLabels() {
@@ -1420,7 +1529,7 @@
       liveStrokeCancel();
       drawing = null;
       lastPt = null;
-      activeTouchId = null; activeTouchIsStylus = false; guardMouseDown = false;
+      activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null; guardMouseDown = false;
       eraser = false;
       updateEraserButtons();
       $("lock").className = "show";
@@ -1587,7 +1696,7 @@
       selection.bounds = boundsOf(selection.indices.map(function (i) { return doc.strokes[i]; }), 8 * dpr / scale);
       if (selectionDrag.originalPath) selection.path = selectionDrag.originalPath.map(function (p) { return [p[0] + dx, p[1] + dy]; });
     }
-    redraw();
+    scheduleRedraw();
   }
   function finishSelection() {
     if (!selectionDrag) return;
@@ -1598,12 +1707,14 @@
         doc.strokes.forEach(function (s, i) { if (path ? intersectsPolygon(s, path, b) : intersectsRect(s, b)) indices.push(i); });
       }
       selection = indices.length ? { indices: indices, path: path, bounds: boundsOf(indices.map(function (i) { return doc.strokes[i]; }), 8 * dpr / scale) } : null;
-      if (!selection) toast(path ? "圈内没有笔迹，请重新圈选" : "框内没有笔迹，拖动虚线框重新选择");
     } else if (Math.abs(selectionDrag.dx) + Math.abs(selectionDrag.dy) > .001) {
       recordUndo({ kind: "move", indices: selection.indices.slice(), dx: selectionDrag.dx, dy: selectionDrag.dy });
       selectionDrag = null;
+      invalidateStaticCache();
       liveStrokeClearPage();
       dirty = true; queueSync();
+    } else if (selectionDrag.kind === "move") {
+      invalidateStaticCache();
     }
     selectionDrag = null; redraw();
   }
@@ -1629,7 +1740,6 @@
     if (regionRecogMode) setRegionRecogMode(false, true);
     selecting = !selecting; eraser = false; selection = null;
     updateEraserButtons(); updateSelectionButtons(); redraw();
-    toast(selecting ? selectionMode === "lasso" ? "沿任意轨迹圈选，松手自动闭合；拖动圈内移动" : "拖出虚线框选择笔迹，再拖动框内移动" : "回到书写模式");
   };
   ["lasso", "rect"].forEach(function (shape) {
     $(shape === "lasso" ? "lassoSelectBtn" : "rectSelectBtn").onclick = function () {
@@ -1736,7 +1846,6 @@
     });
     if (!indices.length) {
       redraw();
-      toast(path ? "圈内没有笔迹，请重新圈选" : "框内没有笔迹，请重新框选");
       return;
     }
     var regDoc = buildRegionDoc(indices);
@@ -1777,11 +1886,6 @@
     if (!next) regionDrag = null;
     updateRegionRecogUI();
     redraw();
-    if (changed) {
-      toast(next
-        ? (regionShape === "lasso" ? "框选识别：自由圈选要识别的笔迹，松手即识别" : "框选识别：拖出矩形框选要识别的笔迹")
-        : "已退出框选识别");
-    }
     if (syncServer) {
       regionSelectPending++;
       api("/api/sidecar_select_mode", { active: next, page: sidecarPage }, function () {
@@ -1873,7 +1977,7 @@
 
   function isPointInPalmRest(clientX, clientY) {
     if (!palmRestSupported() || !palmRestVisible || palmRestHeight <= 0) return false;
-    var r = canvas.getBoundingClientRect();
+    var r = getCanvasRect();
     if (!r || !r.height) return false;
     var lineY = r.bottom - palmRestHeight;
     return clientY >= lineY;
@@ -1893,10 +1997,6 @@
     updatePalmGuardButton();
     updatePalmRestLayout();
     try { localStorage.setItem("airtex_palm_guard", palmGuard ? "on" : "off"); } catch (e) {}
-    var restMode = palmRestSupported();
-    toast(palmGuard
-      ? (restMode ? "防误触掌托已开启；拖动横线可调节范围" : "辅助防误触已开启；若笔尖被拦截可随时关闭")
-      : (restMode ? "防误触掌托已关闭" : "辅助防误触已关闭"));
   };
 
   (function initPalmRestControls() {
@@ -2055,16 +2155,22 @@
     eraserRing.hidden = true;
     liveStrokeCancel();
     drawing = null; lastPt = null;
+    var needInvalidate = false;
     if (selectionDrag && selectionDrag.kind === "move") {
       selection.indices.forEach(function (i, n) { doc.strokes[i].p = selectionDrag.original[n]; doc.strokes[i]._bbox = null; });
       if (selectionDrag.originalPath) selection.path = selectionDrag.originalPath;
       selection.bounds = boundsOf(selection.indices.map(function (i) { return doc.strokes[i]; }), 8 * dpr / scale);
+      needInvalidate = true;
     }
     selectionDrag = null;
     regionDrag = null;
-    for (var i = eraseUndo.length - 1; i >= 0; i--) doc.strokes.splice(eraseUndo[i].index, 0, eraseUndo[i].stroke);
+    if (eraseUndo.length) {
+      for (var i = eraseUndo.length - 1; i >= 0; i--) doc.strokes.splice(eraseUndo[i].index, 0, eraseUndo[i].stroke);
+      needInvalidate = true;
+    }
     erased = false; eraseUndo = []; inputDown = false;
-    guardMouseDown = false; activeTouchId = null; activeTouchIsStylus = false;
+    guardMouseDown = false; activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null;
+    if (needInvalidate) invalidateStaticCache();
     redraw();
   }
   function navigationTouches(e) {
@@ -2100,6 +2206,7 @@
   }
 
   function onDown(e) {
+    if (activePenPointerId !== null) { if (e && e.cancelable) e.preventDefault(); return; }
     if (locked() || (!isSidecar() && pagesEnabled && !pagesReady)) return;
     if (pageTouchBlocked) { if (e.cancelable) e.preventDefault(); return; }
     var t0 = evtPoint(e);
@@ -2168,6 +2275,7 @@
       }
     }
     if (busy) return;
+    refreshCanvasRect();
     if (palmGuard && e.type === "mousedown") guardMouseDown = true;
     inputDown = true; eraseUndo = [];
     var xy = toDoc(t.clientX, t.clientY);
@@ -2191,6 +2299,7 @@
   }
 
   function onMove(e) {
+    if (activePenPointerId !== null) { if (e && e.cancelable) e.preventDefault(); return; }
     if (locked() || (!isSidecar() && pagesEnabled && !pagesReady)) return;
     if (pageTouchBlocked) { if (e.cancelable) e.preventDefault(); return; }
     if (e.type === "touchmove") {
@@ -2235,7 +2344,7 @@
       var exy = toDoc(t.clientX, t.clientY);
       if (eraseAt(exy[0], exy[1])) {
         erased = true;
-        redraw();
+        scheduleRedraw();
       }
       if (e.cancelable) e.preventDefault();
       return;
@@ -2276,6 +2385,10 @@
   }
 
   function onUp(e) {
+    if (activePenPointerId !== null && e && e.type && e.type.indexOf("pointer") !== 0) {
+      if (e.cancelable) e.preventDefault();
+      return;
+    }
     if (pageTouchBlocked) return;
     if (e.type === "touchend" || e.type === "touchcancel") {
       // 掌托区里按着的手掌不算“仍在书写的触点”，否则会让双指缩放/翻页后的禁写状态一直解除不了。
@@ -2380,6 +2493,7 @@
   canvas.addEventListener("pointerdown", function (e) {
     if (e.pointerType !== "pen" || touchActive || activeTouchId !== null || activePenPointerId !== null) return;
     if (locked() || (!isSidecar() && pagesEnabled && !pagesReady) || pageTouchBlocked || busy) return;
+    refreshCanvasRect();
     if (isPointInPalmRest(e.clientX, e.clientY)) return;
     activePenPointerId = e.pointerId;
     activeTouchIsStylus = true;
@@ -2400,11 +2514,16 @@
   });
   canvas.addEventListener("pointermove", function (e) {
     if (e.pointerType !== "pen" || e.pointerId !== activePenPointerId || !inputDown) return;
+    if (isPointInPalmRest(e.clientX, e.clientY)) {
+      eraserRing.hidden = true;
+      e.preventDefault();
+      return;
+    }
     if (regionRecogMode) { moveRegionRecog(toDoc(e.clientX, e.clientY)); e.preventDefault(); return; }
     if (selecting) { moveSelection(toDoc(e.clientX, e.clientY)); e.preventDefault(); return; }
     if (eraser) {
       var exy = toDoc(e.clientX, e.clientY);
-      if (eraseAt(exy[0], exy[1])) { erased = true; redraw(); }
+      if (eraseAt(exy[0], exy[1])) { erased = true; scheduleRedraw(); }
       e.preventDefault(); return;
     }
     var samples = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
@@ -2420,10 +2539,15 @@
     activePenPointerId = null;
     activeTouchIsStylus = false;
     try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
-    onUp({ type: e.type === "pointercancel" ? "touchcancel" : "mouseup", cancelable: false });
+    if (e.type === "pointercancel") {
+      cancelPreview();
+    } else {
+      onUp({ type: "pointerup", cancelable: false });
+    }
   }
   canvas.addEventListener("pointerup", endPenPointer);
   canvas.addEventListener("pointercancel", endPenPointer);
+  canvas.addEventListener("lostpointercapture", endPenPointer);
 
   function onWheel(e) {
     if (locked() || (!isSidecar() && pagesEnabled && !pagesReady)) return;
@@ -2628,9 +2752,12 @@
         };
         undo = penHistory(); redo = []; dirty = false;
         selection = null; selectionDrag = null; navigation = null; navigating = false;
+        activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null;
         regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
         pageTouchBlocked = touchActive;
         pendingRecognition = ""; lastLatex = ""; $("err").className = "";
+        if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+        invalidateStaticCache();
         restoreSidecarView();
         if (!busy) setBusy(false);
         relayout(); redraw(); updatePages();
@@ -2673,9 +2800,12 @@
       }
       dirty = false;
       selection = null; selectionDrag = null; navigation = null; navigating = false;
+      activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null;
       regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
       pageTouchBlocked = touchActive;
       pendingRecognition = ""; lastLatex = ""; $("err").className = "";
+      if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+      invalidateStaticCache();
       if (!busy) setBusy(false);
       fitDocToCanvas(); relayout(); redraw(); updatePages();
       return true;
@@ -2740,6 +2870,7 @@
 
   function adopt(newDoc) {
     if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+    invalidateStaticCache();
     cancelPreview(); selection = null; navigation = null; navigating = false;
     pageTouchBlocked = touchActive;
     doc = newDoc;
@@ -2983,13 +3114,21 @@
         } else {
           if (typeof data.rev === "number") serverRev = data.rev;
           if (data.merged && data.doc && Array.isArray(data.doc.strokes)) {
-            if (typeof data.clearedSeq === "number") serverCleared = data.clearedSeq;
             resetIncrementalAnchor();
             if (sentVersion === editVersion && !drawing && !inputDown) {
+              if (typeof data.clearedSeq === "number") serverCleared = data.clearedSeq;
               doc = { w: data.doc.w || doc.w, h: data.doc.h || doc.h, infinite: true, strokes: data.doc.strokes.slice() };
+              undo = penHistory();
+              redo = [];
+              selection = null;
               dirty = false;
+              invalidateStaticCache();
               redraw();
               saveLocalPageDebounced(500);
+            } else {
+              // 合并返回时本地仍在书写或已新增笔画：暂不推进 serverCleared，确保下一轮全量同步继续通过局部合并剔除已置入笔迹。
+              forceFullSyncNext = true;
+              dirty = true;
             }
           } else if (data.accepted !== false) {
             if (sentVersion === editVersion) dirty = false;
@@ -3099,14 +3238,8 @@
     }
   }
 
-  var toastTimer = null;
-  function toast(text) {
-    var el = $("toast");
-    el.textContent = text;
-    el.className = "show";
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { el.className = ""; }, 1800);
-  }
+  // 已移除底部居中提示弹窗，保留空实现与占位 DOM 兼容外部诊断。
+  function toast() {}
 
   // ---------- 按钮 ----------
   var recogReqSeq = 0;
@@ -3216,6 +3349,7 @@
     selection = null;
     var entry = undo.pop();
     if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+    invalidateStaticCache();
     if (!entry) { redo.push(doc.strokes.pop()); }
     else if (entry.kind === "add") redo.push(doc.strokes.splice(entry.index, 1)[0]);
     else if (entry.kind === "erase") {
@@ -3241,6 +3375,7 @@
     pendingRecognition = ""; pendingRegionDoc = null;
     doc.strokes = [];
     if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+    invalidateStaticCache();
     redo = [];
     undo = [];
     liveStrokeClearPage();
@@ -3271,7 +3406,6 @@
     $("hint").textContent = eraser
       ? "擦笔画模式：点到哪一笔就整笔删掉，点「擦笔画」或按 E 回到书写"
       : (isIPad ? "支持 Apple Pencil 书写，点右上角「擦笔画」或按 E 切换橡皮" : "单指书写，两指缩放或移动画布\n电脑实时显示笔迹");
-    if (!eraser) toast("✏️ 已切换为画笔书写模式");
   }
 
   $("eraserBtn").onclick = $("fullscreenEraserBtn").onclick = function () {
@@ -3523,6 +3657,8 @@
     get liveActive() { return !!activeLiveStroke; },
     clear: function () {
       cancelPreview(); selection = null; doc.strokes = []; undo = []; redo = [];
+      if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+      invalidateStaticCache();
       liveStrokeClearPage();
       dirty = true; redraw(); queueSync();
     }
