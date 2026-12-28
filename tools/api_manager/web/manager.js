@@ -19,7 +19,7 @@ const numeric = new Set(['temperature', 'timeout', 'max_tokens']);
 const fields = ['base_url', 'key_source', 'model', 'fallback_model', 'models', 'temperature', 'timeout', 'max_tokens', 'thinking', 'proxy', 'prompt', 'web_search'];
 
 // 功能显示顺序
-const FEATURE_ORDER = ['chat', 'chat_gemini', 'dictionary', 'translation', 'formula_image', 'formula_handwriting', 'formula_whiteboard', 'formula_alt', 'page_grid'];
+const FEATURE_ORDER = ['chat', 'chat_gemini', 'dictionary', 'translation', 'typo_check', 'formula_image', 'formula_handwriting', 'formula_whiteboard', 'formula_alt', 'page_grid'];
 
 // 极简 SVG 图标
 const FEATURE_ICONS = {
@@ -27,6 +27,7 @@ const FEATURE_ICONS = {
     chat_gemini: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2c.6 5.4 4.6 9.4 10 10-5.4.6-9.4 4.6-10 10-.6-5.4-4.6-9.4-10-10 5.4-.6 9.4-4.6 10-10z"></path></svg>',
     dictionary: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path><line x1="9" y1="7" x2="15" y2="7"></line><line x1="9" y1="11" x2="13" y2="11"></line></svg>',
     translation: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>',
+    typo_check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19l4-12 4 12"></path><path d="M5.5 15h5"></path><path d="M14 17l2 2 4-4"></path></svg>',
     formula_image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>',
     formula_handwriting: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>',
     formula_whiteboard: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"></rect><line x1="7" y1="9" x2="13" y2="9"></line><line x1="7" y1="13" x2="17" y2="13"></line><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="18" x2="12" y2="21"></line></svg>',
@@ -404,7 +405,7 @@ function renderEditor() {
 
     // 专属字段显示/隐藏
     $('chat-models').hidden = selected !== 'chat' && selected !== 'chat_gemini';
-    $('search-field').hidden = selected.startsWith('formula_') || selected === 'page_grid';
+    $('search-field').hidden = selected.startsWith('formula_') || selected === 'page_grid' || selected === 'typo_check';
 
     // 备用模型提示微调
     $('fallback-hint').textContent = (selected.startsWith('formula_') || selected === 'page_grid')

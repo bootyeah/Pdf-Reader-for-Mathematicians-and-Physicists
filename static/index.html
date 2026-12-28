@@ -611,14 +611,19 @@
             </div>
         </div>
         <!-- 下方包裹区设为 flex-1 撑满剩余空间 -->
-        <div class="p-2 bg-white rounded-b-lg flex-1 flex flex-col overflow-hidden">
+        <div class="p-2 bg-white rounded-b-lg flex-1 flex flex-col overflow-hidden relative">
             <!-- 文本框设为 flex-1，去除固定高度 h-24 -->
             <textarea id="note-input" class="w-full flex-1 text-sm p-2 border border-gray-200 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500 focus:outline-none resize-none mb-2 bg-gray-50 text-gray-700 placeholder-gray-400 leading-snug hidden" placeholder="支持 LaTeX 公式，如 $$x^2$$"></textarea>
             <!-- 预览区设为 flex-1，去除固定最大高度 max-h-32 -->
             <div id="note-preview" class="w-full flex-1 text-sm p-2 bg-white compact-prose prose-sm max-w-none overflow-y-auto mb-2 cursor-pointer hover:bg-gray-50 rounded border border-transparent hover:border-gray-100 transition-colors empty:hidden" title="点击编辑"></div>
+            <div id="typo-status-msg" class="typo-status-msg" role="status" aria-live="polite" hidden></div>
             
             <div class="flex justify-end items-center pt-0 shrink-0">
                 <button id="toggle-edit-btn" class="text-xs text-blue-600 hover:text-blue-800 font-medium px-2 py-1 rounded hover:bg-blue-50 transition mr-auto">编辑</button>
+                <div id="typo-check-wrap" class="typo-check-wrap" hidden>
+                    <button id="typo-check-btn" type="button" class="typo-check-btn text-xs font-medium px-2 py-1 rounded transition" title="AI 检查错别字与拼写">查错</button>
+                    <button id="typo-clear-btn" type="button" class="typo-clear-btn" title="清除全部错别字下划线" aria-label="清除全部错别字下划线" hidden><i class="ph ph-x"></i></button>
+                </div>
                 <button id="copy-note-btn" class="hidden text-xs text-gray-600 hover:text-gray-800 font-medium px-2 py-1 rounded hover:bg-gray-100 transition mr-2" title="一键复制所有内容">复制</button>
                 <button id="select-all-btn" class="hidden text-xs text-gray-600 hover:text-gray-800 font-medium px-2 py-1 rounded hover:bg-gray-100 transition mr-2">全选</button>
                 <button id="save-note-btn" class="bg-blue-600 text-white text-xs px-3 py-1 rounded shadow hover:bg-blue-700 transition font-medium">确定</button>
@@ -700,6 +705,7 @@
     <script src="./js/phone-handwriting.js"></script>
     <script src="./js/ai-model-labels.js"></script>
     <script src="./js/formula-input.js"></script>   <!-- 编辑框内的手写、手机和图片公式输入 -->
+    <script src="./js/typo-check.js"></script>      <!-- 文本块 AI 错别字与拼写检查 -->
     <script src="./js/handwriting-whiteboard.js"></script>
     <script src="./js/cloud-sync.js"></script>      <!-- ⑦ 云端批注库：保存时把批注 JSON 覆盖同步到 GitHub / Gitee 私有仓库（只传批注，不传 PDF） -->
     <script src="./js/mindmap-model.js"></script>

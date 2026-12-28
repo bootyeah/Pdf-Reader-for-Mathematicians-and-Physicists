@@ -117,6 +117,8 @@ def _api_config(feature):
         defaults = dict(api_settings.WHITEBOARD_DEFAULT)
     elif feature == 'page_grid':
         defaults = dict(api_settings.PAGE_GRID_DEFAULT)
+    elif feature == 'typo_check':
+        defaults = dict(api_settings.TYPO_CHECK_DEFAULT)
     return api_settings.resolve(feature, defaults)
 
 
@@ -1078,6 +1080,39 @@ class PDFReaderHandler(http.server.SimpleHTTPRequestHandler):
             if result.get('ok'):
                 result['kind'] = kind or _detect_entry_kind(result.get('content'))
                 print("[词典] %s(%s) → %s" % (mode, result.get('kind') or '未定', text[:60]))
+                return result
+            last = result
+            if not result.get('retryable'):
+                return result
+        return last
+
+    def check_typos(self, text):
+        cfg = self._active_translate_config = _api_config('typo_check')
+        if not str(cfg.get('api_key') or '').strip():
+            return {
+                'ok': False,
+                'status': 400,
+                'error': '请先在 API-Manager.bat 的「文本块错别字检查」或「内置对话」中配置 API Key',
+            }
+        system = (cfg.get('prompt') or '').strip() or api_settings.TYPO_CHECK_PROMPT
+        messages = [
+            {'role': 'system', 'content': system},
+            {'role': 'user', 'content': text},
+        ]
+        attempts = [cfg['model']]
+        if cfg.get('fallback_model') and cfg['fallback_model'] != cfg['model']:
+            attempts.append(cfg['fallback_model'])
+
+        last = {'ok': False, 'error': '未知错误', 'status': 0}
+        for model in attempts:
+            result = self._call_deepseek(
+                messages,
+                use_search=False,
+                model=model,
+                allow_fallback=(model != cfg['model']),
+            )
+            if result.get('ok'):
+                result['model'] = model
                 return result
             last = result
             if not result.get('retryable'):

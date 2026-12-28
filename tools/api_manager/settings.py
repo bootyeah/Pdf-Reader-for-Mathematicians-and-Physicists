@@ -31,6 +31,7 @@ FEATURES = {
     'chat_gemini': ('内置对话 · Gemini', '对话窗口模型菜单里的 Gemini 选项。这里的主要模型和额外模型会出现在对话框的模型菜单中，选中后改走本项的接口与 Key；提示词留空时沿用「内置对话」的提示词。', '对话'),
     'dictionary': ('单词 / 短语词典', '框选文字或通过顶栏左侧下拉按钮查词，支持结果页内点击英文词跳转历史页。', '翻译'),
     'translation': ('整句 / 段落翻译', '框选后的整句、整段翻译。', '翻译'),
+    'typo_check': ('文本块错别字检查', '检查文本块批注中的错别字与英文拼写错误，仅标注疑似错字，不干涉公式、语法或表达风格。', '校对'),
     'formula_image': ('图片公式识别', '识图、粘贴图片与框选 PDF 公式的默认模型，支持多行对齐公式（aligned）与交换图 TikZ（tikzcd/tikzpicture）识别。', '视觉'),
     'formula_handwriting': ('手写 / 手机识别', '编辑框内的电脑手写与手机手写识别共用的默认接口、Key、模型与调用参数，支持多行对齐公式与交换图 TikZ 识别。', '视觉'),
     'formula_whiteboard': ('白板 / 草稿本识别', '独立手写白板与右侧无界草稿本「转 LaTeX」共用的接口、Key、模型与段落识别提示词，支持多行对齐公式与交换图 TikZ 识别。', '视觉'),
@@ -54,6 +55,23 @@ PAGE_GRID_PROMPT = (
     '2. 为了使识别出的文字在页面上与原图字形 1:1 精确对齐以便框选，数学符号、希腊字母、上下标请直接输出对应的 Unicode 字符（如 α β γ θ λ μ π σ φ ω Δ Σ Ω ∫ ∑ ∂ ∇ √ ∞ ≤ ≥ ≠ ≈ ∈ ∉ ⊂ ⊆ ∪ ∩ ∀ ∃ → ⇒ ⇔ × ÷ ± ² ³），不要展开为冗长的 LaTeX 命令（如不要写 \\alpha、\\int）。\n'
     '3. 忠实还原原文的中英文、数字、标点与词间空格，不翻译、不解释、不跨行合并；若某编号框内无文字，仅输出 [编号]。\n'
     '4. 只输出编号行列表本身，不要输出 Markdown 代码块围栏或任何额外说明。'
+)
+
+TYPO_CHECK_PROMPT = (
+    '你是一个极其克制的错别字与拼写检查助手，专门审查文本块批注中的错别字与英文拼写错误。\n'
+    '审查范围（严格遵守）：\n'
+    '1. 只检查明确疑似的错别字（中文同音/形近错字、错词、明显漏字或误重复字）和英文单词拼写错误。\n'
+    '2. 其余方面一律不管：绝不要评价或修改语法、语病、表达通顺度、用词风格、标点习惯、排版换行、术语简称，以及数学/物理/专业逻辑是否正确。\n'
+    '3. 忽略所有 LaTeX 数学公式命令、变量符号与 TikZ 绘图代码（如 $...$、$$...$$、\\(...\\)、\\[...\\]、\\begin{...}...\\end{...} 中的命令与符号）；'
+    '仅检查普通自然语言文字（以及 \\text{...} 内的自然语言文字）中的错别字或拼写错误。\n'
+    '4. 拿不准的专业术语、人名、缩写或口语简写宁可不报，宁缺毋滥。\n\n'
+    '严格只输出一个 JSON 对象，不要输出任何 JSON 之外的文字，不要用 ``` 代码块包裹：\n'
+    '{"issues":[{"wrong":"原文中出错的精确子串","suggestion":"建议修改为","context":"包含wrong的简短原文片段"}]}\n\n'
+    '字段要求：\n'
+    '- 若未发现错别字或拼写错误，返回：{"issues":[]}\n'
+    '- wrong 必须是原文中逐字逐字符完全一致的连续子串，尽量精简到出错的字词本身（如 1~4 个汉字或单个拼错的英文单词），不要把整句放进 wrong。\n'
+    '- suggestion 只写最直接的正确字词（不超过 15 字），不要写解释。\n'
+    '- context 从原文原样截取包含该 wrong 的约 6~20 字符连续片段，用于在原文重复出现同一字词时精确定位。'
 )
 
 WHITEBOARD_PROMPT = r'''请忠实识别图片中的手写草稿，输出可直接渲染的相应段落文本、LaTeX 公式与 TikZ 图形代码。
@@ -83,11 +101,16 @@ PAGE_GRID_DEFAULT = dict(COMMON, base_url='https://open.bigmodel.cn/api/paas/v4'
                          key_source='formula_image', model='glm-4.6v-flash',
                          fallback_model='glm-4v-flash', temperature=None,
                          timeout=180, thinking='disabled', prompt=PAGE_GRID_PROMPT)
+TYPO_CHECK_DEFAULT = dict(COMMON, base_url='https://api.deepseek.com',
+                          api_key='', key_source='chat', model='deepseek-flash',
+                          fallback_model='deepseek-v4-flash', temperature=None,
+                          timeout=60, thinking='disabled', prompt=TYPO_CHECK_PROMPT)
 # 后来新增的功能：旧 settings.json 里没有时按默认值补齐，避免整份配置因缺项被判为损坏。
 ADDED_FEATURES = {
     'chat_gemini': GEMINI_CHAT_DEFAULT,
     'formula_whiteboard': WHITEBOARD_DEFAULT,
     'page_grid': PAGE_GRID_DEFAULT,
+    'typo_check': TYPO_CHECK_DEFAULT,
 }
 
 
@@ -139,6 +162,23 @@ def upgrade(doc):
                 seed['api_key'] = ''
                 seed['key_source'] = 'formula_image'
             features['page_grid'] = seed
+        if 'typo_check' not in features:
+            seed = copy.deepcopy(TYPO_CHECK_DEFAULT)
+            chat_cfg = features.get('chat')
+            if isinstance(chat_cfg, dict):
+                for k in ('base_url', 'model', 'fallback_model', 'proxy'):
+                    if k in chat_cfg and chat_cfg[k]:
+                        seed[k] = copy.deepcopy(chat_cfg[k])
+                chat_cap = protocol.capabilities(seed['model'], seed['base_url'])
+                if 'disabled' in chat_cap['options']:
+                    seed['thinking'] = 'disabled'
+                elif chat_cfg.get('thinking') in chat_cap['options']:
+                    seed['thinking'] = chat_cfg['thinking']
+                else:
+                    seed['thinking'] = 'omit'
+                seed['api_key'] = ''
+                seed['key_source'] = 'chat'
+            features['typo_check'] = seed
         for fid, default in ADDED_FEATURES.items():
             features.setdefault(fid, copy.deepcopy(default))
         gemini = features.get('chat_gemini')
@@ -219,9 +259,13 @@ def legacy_document():
     wb = dict(vision(hand), api_key='', key_source='formula_handwriting', prompt=WHITEBOARD_PROMPT)
     grid = dict(vision(image), api_key='', key_source='formula_image',
                 timeout=180, prompt=PAGE_GRID_PROMPT)
+    typo_check = dict(base, api_key='', key_source='chat',
+                      thinking='disabled' if old.DEEPSEEK_DISABLE_THINKING else 'omit',
+                      timeout=60, prompt=TYPO_CHECK_PROMPT)
     return {'version': 1, 'revision': 'legacy', 'updated_at': '', 'features': {
         'chat': chat, 'chat_gemini': copy.deepcopy(GEMINI_CHAT_DEFAULT), 'dictionary': dictionary,
         'translation': dict(dictionary, api_key='', key_source='dictionary', prompt=old.SENTENCE_PROMPT),
+        'typo_check': typo_check,
         'formula_image': vision(image), 'formula_handwriting': vision(hand),
         'formula_whiteboard': wb, 'formula_alt': alt,
         'page_grid': grid,
@@ -260,6 +304,13 @@ def prompt_preview(doc, fid, context=None):
         editable = own if stripped else WHITEBOARD_PROMPT
         if not stripped:
             source = '内置段落提示词'
+        return dict(text=text, editable_text=editable, source=source, readonly=False)
+    if fid == 'typo_check':
+        stripped = own.strip()
+        text = stripped or TYPO_CHECK_PROMPT
+        editable = own if stripped else TYPO_CHECK_PROMPT
+        if not stripped:
+            source = '内置校对提示词'
         return dict(text=text, editable_text=editable, source=source, readonly=False)
     if not fid.startswith('formula_'):
         if fid == 'chat_gemini' and not own:
@@ -413,10 +464,13 @@ def resolve(fid, defaults, document=None):
         return dict(defaults)
     cfg = dict(defaults, **doc['features'][fid])
     cfg['api_key'] = api_key_for(doc, fid)
-    # Empty vision prompts preserve tex / airtex's mode-aware prompt.
-    if (fid.startswith('formula_') or fid == 'page_grid') and not cfg['prompt'].strip():
+    # Empty vision / typo prompts preserve their built-in default prompt.
+    if (fid.startswith('formula_') or fid in ('page_grid', 'typo_check')) and not cfg['prompt'].strip():
         cfg['prompt'] = defaults.get('prompt', '') or (
-            WHITEBOARD_PROMPT if fid == 'formula_whiteboard' else PAGE_GRID_PROMPT if fid == 'page_grid' else ''
+            WHITEBOARD_PROMPT if fid == 'formula_whiteboard'
+            else PAGE_GRID_PROMPT if fid == 'page_grid'
+            else TYPO_CHECK_PROMPT if fid == 'typo_check'
+            else ''
         )
     return cfg
 

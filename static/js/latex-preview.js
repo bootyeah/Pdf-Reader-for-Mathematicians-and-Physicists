@@ -35,6 +35,12 @@
             e.stopPropagation();
             moveCaretFromPreview(e.clientX, e.clientY);
         });
+        body.addEventListener('click', e => {
+            const typo = e.target.closest?.('.typo-underline');
+            if (typo && typo.dataset.typoId) {
+                window.TypoChecker?.focusIssueFromPreview?.(typo.dataset.typoId, typo.getBoundingClientRect());
+            }
+        });
 
         function moveCaretFromPreview(clientX, clientY) {
             if (closed || typeof textAnnotationOffsetAtPoint !== 'function') return;
@@ -82,6 +88,7 @@
                 body.innerHTML = nextInjectedHtml;
                 if (!lastText) body.appendChild(document.createTextNode('输入内容后在此预览'));
                 renderLatex(body);
+                window.TypoChecker?.decoratePreview?.(body, lastText);
             }
             followCursor = true;
             if (!positioning) schedulePosition();

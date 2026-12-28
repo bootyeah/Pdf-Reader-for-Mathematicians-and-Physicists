@@ -2891,6 +2891,214 @@ body.show-sidecars .pdf-virtual-pages .annotation-layer { width: calc(var(--anno
 #formula-input-panel #formula-phone-reconnect { align-self: flex-start; padding: 2px 6px; font-size: 10px; background: #f8fafc; }
 #note-modal.formula-expanded > .p-2 { min-height: 0; }
 #note-modal.formula-expanded #note-input { min-height: 60px; flex-basis: 72px; }
+
+/* 文本块错别字检查：极简底栏按钮、淡红色下划线与轻巧忽略/替换浮窗 */
+#typo-check-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-right: auto;
+    flex-shrink: 0;
+}
+#typo-check-wrap[hidden],
+#typo-clear-btn[hidden],
+#typo-status-msg[hidden],
+#note-typo-backdrop[hidden],
+#note-typo-popover[hidden] {
+    display: none !important;
+}
+#typo-check-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    color: #4b5563;
+    background: transparent;
+    cursor: pointer;
+}
+#typo-check-btn:hover {
+    color: #1f2937;
+    background: #f3f4f6;
+}
+#typo-check-btn.is-checking {
+    color: #2563eb;
+    background: #eff6ff;
+}
+#typo-check-btn.is-ok {
+    color: #16a34a;
+}
+#typo-check-btn.has-issues {
+    color: #dc2626;
+    background: rgba(254, 226, 226, 0.55);
+}
+#typo-check-btn.has-issues:hover {
+    background: rgba(254, 202, 202, 0.7);
+}
+#typo-clear-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #f87171;
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+#typo-clear-btn:hover {
+    color: #dc2626;
+    background: rgba(254, 226, 226, 0.75);
+}
+#typo-status-msg {
+    flex-shrink: 0;
+    margin: -4px 0 5px;
+    padding: 0 2px;
+    font-size: 11px;
+    line-height: 1.4;
+    color: #64748b;
+    overflow-wrap: anywhere;
+}
+#typo-status-msg.is-error {
+    color: #b45309;
+}
+#note-typo-backdrop {
+    position: absolute;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+    border-radius: 0.25rem;
+    background-color: #f9fafb;
+    box-sizing: border-box;
+}
+.note-typo-backdrop-content {
+    box-sizing: border-box;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    color: transparent;
+    will-change: transform;
+}
+#note-input.typo-active {
+    position: relative;
+    z-index: 1;
+    background-color: transparent !important;
+}
+.typo-backdrop-mark {
+    color: transparent;
+    background: transparent;
+    border-radius: 2px;
+    border-bottom: 1.5px solid rgba(239, 68, 68, 0.48);
+    padding-bottom: 0.5px;
+}
+.typo-backdrop-mark.is-active {
+    background: rgba(254, 226, 226, 0.45);
+    border-bottom-color: rgba(239, 68, 68, 0.72);
+}
+.typo-underline {
+    text-decoration-line: underline;
+    text-decoration-style: solid;
+    text-decoration-color: rgba(239, 68, 68, 0.48);
+    text-decoration-thickness: 1.5px;
+    text-underline-offset: 2px;
+    text-decoration-skip-ink: none;
+    border-radius: 2px;
+}
+.latex-live-preview .typo-underline {
+    cursor: pointer;
+}
+.latex-live-preview .typo-underline:hover {
+    background-color: rgba(254, 226, 226, 0.4);
+}
+#note-typo-popover {
+    position: fixed;
+    z-index: var(--z-popover);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: min(290px, calc(100vw - 16px));
+    padding: 4px 7px;
+    background: #ffffff;
+    border: 1px solid #fecaca;
+    border-radius: 7px;
+    box-shadow: 0 6px 18px -4px rgba(15, 23, 42, 0.16), 0 2px 6px -2px rgba(15, 23, 42, 0.08);
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: #374151;
+    user-select: none;
+}
+.typo-pop-label {
+    color: #b91c1c;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 150px;
+}
+.typo-pop-btn {
+    border: 1px solid #e5e7eb;
+    border-radius: 5px;
+    padding: 1.5px 7px;
+    font-size: 11px;
+    line-height: 1.4;
+    cursor: pointer;
+    white-space: nowrap;
+    background: #f9fafb;
+    color: #4b5563;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.typo-pop-btn:hover {
+    background: #f3f4f6;
+    border-color: #d1d5db;
+    color: #111827;
+}
+.typo-pop-btn.is-apply {
+    background: #fef2f2;
+    border-color: #fecaca;
+    color: #b91c1c;
+    font-weight: 500;
+}
+.typo-pop-btn.is-apply:hover {
+    background: #fee2e2;
+    border-color: #fca5a5;
+    color: #991b1b;
+}
+body.eye-protection-mode #note-typo-backdrop {
+    background-color: var(--reader-bg-surface-warm);
+}
+body.eye-protection-mode #note-modal:has(#note-input:focus) #note-typo-backdrop {
+    background-color: var(--reader-bg-surface);
+}
+body.eye-protection-mode #typo-check-btn {
+    color: var(--reader-text-secondary);
+}
+body.eye-protection-mode #typo-check-btn:hover {
+    background: var(--reader-bg-surface-hover);
+    color: var(--reader-text-primary);
+}
+body.eye-protection-mode #typo-check-btn.has-issues {
+    color: #b91c1c;
+    background: rgba(239, 68, 68, 0.12);
+}
+body.eye-protection-mode #note-typo-popover {
+    background: var(--reader-bg-surface);
+    border-color: rgba(239, 68, 68, 0.32);
+    color: var(--reader-text-primary);
+}
+body.eye-protection-mode .typo-pop-btn {
+    background: var(--reader-bg-surface-warm);
+    border-color: var(--reader-border-subtle);
+    color: var(--reader-text-primary);
+}
+body.eye-protection-mode .typo-pop-btn.is-apply {
+    background: rgba(239, 68, 68, 0.12);
+    border-color: rgba(239, 68, 68, 0.3);
+    color: #b91c1c;
+}
 #formula-crop-overlay { position: fixed; inset: 0; z-index: var(--z-overlay); cursor: crosshair; touch-action: none; background: rgba(15,23,42,.22); }
 .formula-crop-tip { position: absolute; top: 20px; left: 50%; transform: translateX(-50%); padding: 8px 16px; background: rgba(15, 23, 42, 0.94); border-radius: 6px; color: white; font-size: 13px; pointer-events: none; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15); }
 .formula-crop-box { position: absolute; border: 2px solid #2563eb; background: rgba(219,234,254,.18); pointer-events: none; border-radius: 2px; }

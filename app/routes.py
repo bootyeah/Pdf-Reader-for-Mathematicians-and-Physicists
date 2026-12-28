@@ -578,6 +578,255 @@ def handle_translate(handler):
         handler._json_response(502, {'ok': False, 'error': result['error']})
 
 
+_TYPO_LATEX_ENV_RE = re.compile(r'\\begin\{([a-zA-Z*]+)\}[\s\S]*?\\end\{\1\}')
+_TYPO_MATH_RE = re.compile(r'(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<!\\)\$[^$\n]+?(?<!\\)\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]')
+_TYPO_CMD_RE = re.compile(r'\\[A-Za-z]+')
+_TYPO_TEXT_CMD_RE = re.compile(r'\\text\s*\{')
+_TYPO_ASCII_WORD_RE = re.compile(r'^[A-Za-z]+$')
+
+
+def _utf16_index(text, py_idx):
+    return len(text[:py_idx].encode('utf-16-le')) // 2
+
+
+def _extract_typo_json(raw_text):
+    text = (raw_text or '').strip()
+    if text.startswith('```'):
+        text = re.sub(r'^```[a-zA-Z0-9_-]*\s*', '', text)
+        text = re.sub(r'\s*```$', '', text).strip()
+    for candidate in (text,):
+        try:
+            return json.loads(candidate)
+        except Exception:
+            pass
+    for pattern in (r'\{[\s\S]*\}', r'\[[\s\S]*\]'):
+        m = re.search(pattern, text)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                continue
+    return None
+
+
+def _scan_typo_latex_regions(source_text):
+    """Return (math_only_ranges, cmd_ranges, text_body_ranges) in Python char offsets."""
+    cmd_ranges = [(m.start(), m.end()) for m in _TYPO_CMD_RE.finditer(source_text)]
+    text_body_ranges = []
+    for m in _TYPO_TEXT_CMD_RE.finditer(source_text):
+        depth = 1
+        i = m.end()
+        while i < len(source_text) and depth > 0:
+            ch = source_text[i]
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+            i += 1
+        body_end = max(m.end(), i - (1 if depth == 0 else 0))
+        text_body_ranges.append((m.end(), body_end))
+
+    math_ranges = []
+    for regex in (_TYPO_LATEX_ENV_RE, _TYPO_MATH_RE):
+        for m in regex.finditer(source_text):
+            math_ranges.append((m.start(), m.end()))
+    return math_ranges, cmd_ranges, text_body_ranges
+
+
+def _parse_typo_check_output(raw_text, source_text):
+    parsed = _extract_typo_json(raw_text)
+    if parsed is None:
+        return None
+    if isinstance(parsed, dict):
+        raw_items = None
+        for key in ('issues', 'typos', 'errors'):
+            if key in parsed:
+                val = parsed[key]
+                raw_items = [] if val is None else val
+                break
+        if not isinstance(raw_items, list):
+            return None
+    elif isinstance(parsed, list):
+        raw_items = parsed
+    else:
+        return None
+
+    math_ranges, cmd_ranges, text_body_ranges = _scan_typo_latex_regions(source_text)
+
+    def overlaps(s, e, ranges):
+        return any(s < re_ and e > rs for rs, re_ in ranges)
+
+    def inside_any(s, e, ranges):
+        return any(rs <= s and e <= re_ for rs, re_ in ranges)
+
+    def in_non_prose_math(s, e):
+        if not overlaps(s, e, math_ranges):
+            return False
+        return not inside_any(s, e, text_body_ranges)
+
+    def slices_latex_cmd(s, e, wrong):
+        if wrong.startswith('\\'):
+            return False
+        return overlaps(s, e, cmd_ranges)
+
+    def iter_occurrences(haystack, needle):
+        start = 0
+        while True:
+            idx = haystack.find(needle, start)
+            if idx == -1:
+                break
+            yield idx
+            start = idx + 1
+
+    claimed = []
+    matched = []
+    for item in raw_items[:60]:
+        if not isinstance(item, dict):
+            continue
+        wrong = str(
+            item.get('wrong') or item.get('text') or item.get('original') or item.get('typo') or ''
+        )
+        if not wrong.strip():
+            continue
+        if wrong not in source_text and wrong.strip() in source_text:
+            wrong = wrong.strip()
+        if wrong not in source_text:
+            continue
+        suggestion = str(
+            item.get('suggestion') or item.get('correct') or item.get('fix') or item.get('replacement') or ''
+        ).strip()
+        if suggestion and suggestion == wrong.strip():
+            continue
+        context = str(item.get('context') or '')
+        if context and context not in source_text and context.strip() in source_text:
+            context = context.strip()
+
+        is_ascii_word = bool(_TYPO_ASCII_WORD_RE.fullmatch(wrong))
+
+        def has_word_boundary(s, e):
+            if not is_ascii_word:
+                return True
+            left_ok = (s == 0) or (not source_text[s - 1].isascii() or not source_text[s - 1].isalpha())
+            right_ok = (e == len(source_text)) or (not source_text[e].isascii() or not source_text[e].isalpha())
+            return left_ok and right_ok
+
+        chosen = None
+
+        # Tier 1: locate via provided surrounding context.
+        if context and wrong in context and context in source_text:
+            tier1 = []
+            for ctx_idx in iter_occurrences(source_text, context):
+                for rel in iter_occurrences(context, wrong):
+                    s = ctx_idx + rel
+                    e = s + len(wrong)
+                    if not overlaps(s, e, claimed):
+                        tier1.append((
+                            1 if slices_latex_cmd(s, e, wrong) else 0,
+                            1 if in_non_prose_math(s, e) else 0,
+                            0 if has_word_boundary(s, e) else 1,
+                            s,
+                            e,
+                        ))
+            if tier1:
+                tier1.sort()
+                chosen = (tier1[0][3], tier1[0][4])
+
+        # Tier 2: direct match in natural-language text (outside LaTeX math/commands).
+        if chosen is None:
+            tier2 = []
+            for s in iter_occurrences(source_text, wrong):
+                e = s + len(wrong)
+                if overlaps(s, e, claimed) or slices_latex_cmd(s, e, wrong) or in_non_prose_math(s, e):
+                    continue
+                tier2.append((0 if has_word_boundary(s, e) else 1, s, e))
+            if tier2:
+                tier2.sort()
+                chosen = (tier2[0][1], tier2[0][2])
+
+        # Tier 3: fallback anywhere not slicing a LaTeX command name.
+        if chosen is None:
+            for s in iter_occurrences(source_text, wrong):
+                e = s + len(wrong)
+                if overlaps(s, e, claimed) or slices_latex_cmd(s, e, wrong):
+                    continue
+                if has_word_boundary(s, e):
+                    chosen = (s, e)
+                    break
+
+        if chosen is None:
+            continue
+        s, e = chosen
+        claimed.append((s, e))
+        matched.append({
+            'py_start': s,
+            'py_end': e,
+            'wrong': source_text[s:e],
+            'suggestion': suggestion[:40],
+        })
+
+    matched.sort(key=lambda x: x['py_start'])
+    return [
+        {
+            'id': f'typo-{idx + 1}',
+            'start': _utf16_index(source_text, item['py_start']),
+            'end': _utf16_index(source_text, item['py_end']),
+            'wrong': item['wrong'],
+            'suggestion': item['suggestion'],
+        }
+        for idx, item in enumerate(matched)
+    ]
+
+
+def handle_typo_check(handler):
+    post_data = _read_bounded_body(handler, 256 * 1024, allow_empty=False)
+    if post_data is None:
+        return
+    try:
+        req_data = json.loads(post_data.decode('utf-8'))
+        if not isinstance(req_data, dict):
+            raise ValueError('not object')
+    except Exception:
+        handler._json_response(400, {'ok': False, 'error': '请求体解析失败'})
+        return
+
+    text = str(req_data.get('text') or '').replace('\r\n', '\n').replace('\r', '\n')
+    if not text.strip():
+        handler._json_response(400, {'ok': False, 'error': '文本块内容为空'})
+        return
+    if len(text) > 30000:
+        handler._json_response(400, {'ok': False, 'error': '文本内容过长（上限 30000 字符）'})
+        return
+
+    started = time.monotonic()
+    result = handler.check_typos(text)
+    if not result.get('ok'):
+        status = int(result.get('status') or 502)
+        if status not in (400, 401, 402, 429):
+            status = 502
+        print("[错别字检查] 失败 (%.1fs): %s" % (time.monotonic() - started, result.get('error')))
+        handler._json_response(status, {'ok': False, 'error': result.get('error') or '错别字检查失败'})
+        return
+
+    issues = _parse_typo_check_output(result.get('content', ''), text)
+    if issues is None:
+        print("[错别字检查] 解析失败 (%.1fs)" % (time.monotonic() - started))
+        handler._json_response(502, {'ok': False, 'error': '模型返回格式无法解析，请重试'})
+        return
+
+    model_used = result.get('model') or ''
+    print("[错别字检查] %s · %d 字 → %d 处疑似错字 (%.1fs)" % (
+        model_used, len(text), len(issues), time.monotonic() - started
+    ))
+    handler._json_response(200, {
+        'ok': True,
+        'model': model_used,
+        'issues': issues,
+    })
+
+
 def handle_chat(handler):
     raw = _read_bounded_body(handler, 64 * 1024 * 1024, allow_empty=False)
     if raw is None:
@@ -1002,6 +1251,7 @@ POST_ROUTES = {
     '/api/pick-video': handle_pick_video,
     '/api/render-tikz': handle_render_tikz,
     '/api/translate': handle_translate,
+    '/api/typo-check': handle_typo_check,
     '/api/chat': handle_chat,
     '/api/web-chat': web_chat.handle_action,
     '/api/web-chat/result': web_chat.handle_result,
@@ -1047,7 +1297,7 @@ def dispatch_post(handler):
         return True
 
     path = urllib.parse.urlsplit(handler.path).path
-    if path in ('/api/translate', '/api/page-grid') or path.startswith('/api/formula/'):
+    if path in ('/api/translate', '/api/page-grid', '/api/typo-check') or path.startswith('/api/formula/'):
         try:
             api_settings.load_document()
         except api_settings.ConfigError as exc:

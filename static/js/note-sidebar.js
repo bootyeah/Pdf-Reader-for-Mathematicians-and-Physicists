@@ -164,6 +164,7 @@
 
         function openNoteModal(anno, pageNum, clientX, clientY, forceEditMode = false) {
             window.FormulaInput?.reset();
+            window.TypoChecker?.reset?.();
             pendingCustomColorStart = null;
             closeAnnoColorPopover();
             state.activeAnnotationId = anno.id;
@@ -300,20 +301,24 @@
             closeAnnoColorPopover();
             closeNoteLivePreview?.();
             closeNoteLivePreview = null;
-            if (mode !== 'edit') window.FormulaInput?.reset();
+            if (mode !== 'edit') {
+                window.FormulaInput?.reset();
+                window.TypoChecker?.syncMode?.(false, false);
+            }
             const selectAllBtn = document.getElementById('select-all-btn'); 
             const copyBtn = document.getElementById('copy-note-btn');
             
             if (mode === 'edit') {
+                const activeAnno = state.annotations[state.activePageNum]?.find(a => a.id === state.activeAnnotationId);
                 if (!state.isEditingNote && !state.originalAnnoSnapshot) {
-                    const anno = state.annotations[state.activePageNum]?.find(a => a.id === state.activeAnnotationId);
-                    if (anno) state.originalAnnoSnapshot = JSON.parse(JSON.stringify(anno));
+                    if (activeAnno) state.originalAnnoSnapshot = JSON.parse(JSON.stringify(activeAnno));
                 }
                 els.noteInput.classList.remove('hidden'); els.notePreview.classList.add('hidden');
                 els.toggleEditBtn.textContent = '取消'; els.saveNoteBtn.textContent = '保存';
                 if (copyBtn) copyBtn.classList.remove('hidden');
                 if (selectAllBtn) selectAllBtn.classList.remove('hidden'); 
                 state.isEditingNote = true;
+                window.TypoChecker?.syncMode?.(true, activeAnno?.type === 'text');
                 closeNoteLivePreview = window.LatexLivePreview.open(els.noteInput, els.noteModal, {
                     // 预览右键改了光标后，立即把正文文本块上的红光标同步过去。
                     onCaretMove: () => {

@@ -91,6 +91,7 @@
             if (!els.noteModal.classList.contains('hidden')) {
                 if (state.isEditingNote) commitNoteEdit();
                 window.FormulaInput?.reset();
+                window.TypoChecker?.reset?.();
                 endCursorTracking();
                 els.noteModal.classList.add('hidden');
                 state.activeAnnotationId = null;

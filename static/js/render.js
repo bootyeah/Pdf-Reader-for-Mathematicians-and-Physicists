@@ -1242,6 +1242,7 @@
                     });
                 } catch(e) { console.warn("KaTeX render error", e); }
             }
+            window.TypoChecker?.decorateRendered?.(element, anno, pageNum);
         }
 
         // ==============================================================================
