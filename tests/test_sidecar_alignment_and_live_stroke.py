@@ -560,6 +560,145 @@ async function makeBeamerPdf() {
         }
 
         // =========================================================================
+        // PART 1b: Display math ($$...$$ aligned + multi-block) & tab-size parity
+        //          Ensures .katex-display keeps KaTeX's native margin: 1em 0 (not 0.35em)
+        //          and tab-size: 4 matches Tailwind preflight so underlines never shift onto formulas.
+        // =========================================================================
+        const displayAlignedText = [
+            '$$\\begin{aligned}',
+            '\\delta \\mathcal{L} &= \\bar{\\psi}(\\gamma^\\mu \\partial_\\mu - m)\\delta\\psi \\\\',
+            '&= -m\\bar{\\psi}\\delta\\psi + \\bar{\\psi}\\gamma^\\mu \\partial_\\mu \\delta\\psi \\\\',
+            '&= -m\\bar{\\psi}\\delta\\psi - (\\partial_\\mu \\bar{\\psi}\\gamma^\\mu)\\delta\\psi + \\partial_\\mu(\\bar{\\psi}\\gamma^\\mu \\delta\\psi)',
+            '\\end{aligned}$$',
+            '\t带制表符的结论行'
+        ].join('\n');
+
+        await pcPage.evaluate((txt) => {
+            performAction(() => {
+                state.annotations[1] = [{
+                    id: 'sidecar-display-math-align',
+                    type: 'text',
+                    text: txt,
+                    color: '#111827',
+                    fontSizeScale: 1.35,
+                    x: 1.06,
+                    y: 0.12
+                }];
+            }, [1]);
+            renderAnnotations(1, true);
+        }, displayAlignedText);
+
+        for (const includePdf of [false, true]) {
+            const dmAlign = await pcPage.evaluate(async (withPdfFlag) => {
+                const wrapper = document.getElementById('page-wrapper-1');
+                const div = wrapper.querySelector('.text-annotation');
+                const wRect = wrapper.getBoundingClientRect();
+
+                // Measure live PC DOM visual row midpoints (excluding hidden MathML) + tab-indented trailing line
+                const range = document.createRange();
+                const domRows = [];
+                let tabRect = null;
+                const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT);
+                let node;
+                while ((node = walker.nextNode())) {
+                    if (!node.nodeValue.trim()) continue;
+                    if (node.parentElement?.closest('.katex-mathml')) continue;
+                    if (!node.parentElement?.closest('.katex')) {
+                        const idx = node.nodeValue.indexOf('带制表符');
+                        if (idx >= 0) {
+                            range.setStart(node, idx);
+                            range.setEnd(node, node.nodeValue.length);
+                            tabRect = range.getBoundingClientRect();
+                        }
+                    }
+                    range.selectNodeContents(node);
+                    for (const rect of range.getClientRects()) {
+                        if (rect.width < 1 || rect.height < 1) continue;
+                        const cy = (rect.top + rect.bottom) / 2;
+                        const normY = (cy - wRect.top) / wRect.height;
+                        const existing = domRows.find(r => Math.abs(r.midY - normY) < 0.032);
+                        if (!existing) {
+                            domRows.push({
+                                top: (rect.top - wRect.top) / wRect.height,
+                                bottom: (rect.bottom - wRect.top) / wRect.height,
+                                midY: normY,
+                            });
+                        } else {
+                            existing.top = Math.min(existing.top, (rect.top - wRect.top) / wRect.height);
+                            existing.bottom = Math.max(existing.bottom, (rect.bottom - wRect.top) / wRect.height);
+                            existing.midY = (existing.top + existing.bottom) / 2;
+                        }
+                    }
+                }
+                domRows.sort((a, b) => a.midY - b.midY);
+                const domTab = {
+                    left: (tabRect.left - wRect.right) / wRect.width,
+                    midY: ((tabRect.top + tabRect.bottom) / 2 - wRect.top) / wRect.height,
+                };
+
+                // Capture snapshot and find dark bands (3 formula rows + 1 trailing Chinese line)
+                const dataUrl = await SidecarHandwriting.captureSnapshot(1, withPdfFlag);
+                const img = await new Promise((resolve, reject) => {
+                    const im = new Image(); im.onload = () => resolve(im); im.onerror = reject; im.src = dataUrl;
+                });
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth; c.height = img.naturalHeight;
+                const ctx = c.getContext('2d');
+                ctx.drawImage(img, 0, 0);
+                const startX = withPdfFlag ? Math.floor(c.width / 2) : 0;
+                const sideW = c.width - startX;
+                const sideH = c.height;
+                const data = ctx.getImageData(startX, 0, sideW, sideH).data;
+                const maxScanY = Math.floor(sideH * 0.88);
+                const bands = [];
+                let inBand = false, bStart = 0;
+                for (let y = 0; y < maxScanY; y++) {
+                    let cnt = 0;
+                    for (let x = 8; x < sideW - 8; x++) {
+                        const i = (y * sideW + x) * 4;
+                        if (data[i] < 145 && data[i + 1] < 145 && data[i + 2] < 145) cnt++;
+                    }
+                    if (cnt > 4 && !inBand) { inBand = true; bStart = y; }
+                    else if (cnt <= 4 && inBand) {
+                        inBand = false;
+                        if (y - bStart >= 4) {
+                            let minX = sideW;
+                            for (let yy = bStart; yy < y; yy++) {
+                                for (let x = 8; x < sideW - 8; x++) {
+                                    const i = (yy * sideW + x) * 4;
+                                    if (data[i] < 145 && data[i + 1] < 145 && data[i + 2] < 145 && x < minX) minX = x;
+                                }
+                            }
+                            bands.push({
+                                top: bStart / sideH,
+                                bottom: (y - 1) / sideH,
+                                midY: ((bStart + y - 1) / 2) / sideH,
+                                left: minX / sideW,
+                            });
+                        }
+                    }
+                }
+                return { domRows, domTab, bands };
+            }, includePdf);
+
+            assert.equal(dmAlign.domRows.length, 4,
+                `Expected 4 DOM visual rows (3 aligned formula rows + 1 trailing line), got ${dmAlign.domRows.length}`);
+            assert.equal(dmAlign.bands.length, 4,
+                `Expected 3 aligned formula rows + 1 trailing line in snapshot (withPdf=${includePdf}), got ${dmAlign.bands.length}`);
+            for (let i = 0; i < 4; i++) {
+                const rowDiff = Math.abs(dmAlign.bands[i].midY - dmAlign.domRows[i].midY);
+                assert.ok(rowDiff < 0.015,
+                    `Display math row ${i} Y drift (withPdf=${includePdf}) too large: ${rowDiff.toFixed(4)} (DOM=${dmAlign.domRows[i].midY.toFixed(4)}, Snap=${dmAlign.bands[i].midY.toFixed(4)})`);
+            }
+            const tabYDiff = Math.abs(dmAlign.bands[3].midY - dmAlign.domTab.midY);
+            const tabXDiff = Math.abs(dmAlign.bands[3].left - dmAlign.domTab.left);
+            assert.ok(tabYDiff < 0.015,
+                `Trailing line below display formula Y drift (withPdf=${includePdf}) too large: ${tabYDiff.toFixed(4)} (DOM=${dmAlign.domTab.midY.toFixed(4)}, Snap=${dmAlign.bands[3].midY.toFixed(4)})`);
+            assert.ok(tabXDiff < 0.012,
+                `Tab-indented line X drift (withPdf=${includePdf}) too large: ${tabXDiff.toFixed(4)} (DOM=${dmAlign.domTab.left.toFixed(4)}, Snap=${dmAlign.bands[3].left.toFixed(4)})`);
+        }
+
+        // =========================================================================
         // PART 2: Real-Time In-Stroke Tracking E2E (PC <-> AirtexServer <-> iPad page)
         // =========================================================================
         await pcPage.evaluate(() => SidecarHandwriting.activate(1));
@@ -680,6 +819,62 @@ async function makeBeamerPdf() {
         await pcPage.waitForFunction(() => (SidecarHandwriting.getPageDoc(1)?.strokes?.length || 0) === 1, { timeout: 5000 });
         const afterUpInk = await countPcSidecarRedInk();
         assert.ok(afterUpInk.count >= extInk.count * 0.8, 'Committed stroke must remain rendered cleanly after pen lift');
+
+        // Verify end-to-end display-math underline alignment: draw right underneath the 3rd equation
+        // row as seen on the iPad snapshot, then verify PC renders that underline BELOW line 3 (not across it).
+        const underlineTarget = await pcPage.evaluate(() => {
+            const wrapper = document.getElementById('page-wrapper-1');
+            const katexHtml = wrapper.querySelector('.text-annotation .katex-display .katex-html');
+            const wRect = wrapper.getBoundingClientRect();
+            const kr = katexHtml.getBoundingClientRect();
+            return {
+                normBottom: (kr.bottom - wRect.top) / wRect.height,
+                normLeft: (kr.left - wRect.right) / wRect.width,
+                normRight: (kr.right - wRect.right) / wRect.width,
+            };
+        });
+        await phonePage.evaluate(() => window.__airtex.clear());
+        await pcPage.waitForFunction(() => (SidecarHandwriting.getPageDoc(1)?.strokes?.length || 0) === 0, { timeout: 5000 });
+        const ipadUnderlinePts = await phonePage.evaluate(({ normBottom, normLeft, normRight }) => {
+            const c = document.getElementById('board');
+            const r = c.getBoundingClientRect();
+            const v = window.__airtex.view;
+            const [dw, dh] = window.__airtex.size;
+            const wy = (normBottom + 0.015) * dh;
+            const wx0 = Math.max(0.05, normLeft) * dw;
+            const wx1 = Math.min(0.95, normRight) * dw;
+            const toScreen = (wx, wyPt) => ({
+                x: r.left + (wx - v.x) * v.scale,
+                y: r.top + (wyPt - v.y) * v.scale
+            });
+            return [toScreen(wx0, wy), toScreen(wx1, wy)];
+        }, underlineTarget);
+        await phonePage.mouse.move(ipadUnderlinePts[0].x, ipadUnderlinePts[0].y);
+        await phonePage.mouse.down();
+        await phonePage.mouse.move(ipadUnderlinePts[1].x, ipadUnderlinePts[1].y, { steps: 6 });
+        await phonePage.mouse.up();
+        await pcPage.waitForFunction(() => (SidecarHandwriting.getPageDoc(1)?.strokes?.length || 0) === 1, { timeout: 5000 });
+        const pcUnderlineY = await pcPage.evaluate(() => {
+            const canvas = document.querySelector('#page-wrapper-1 .sidecar-ink-canvas');
+            const ctx = canvas.getContext('2d');
+            const img = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+            const halfX = Math.floor(canvas.width / 2);
+            let sumY = 0, cnt = 0;
+            for (let y = 0; y < canvas.height; y++) {
+                for (let x = halfX; x < canvas.width; x++) {
+                    const i = (y * canvas.width + x) * 4;
+                    if (img[i + 3] > 80 && img[i] > 170 && img[i] - img[i + 1] > 80) {
+                        sumY += y;
+                        cnt++;
+                    }
+                }
+            }
+            return cnt > 0 ? (sumY / cnt) / canvas.height : -1;
+        });
+        assert.ok(pcUnderlineY > underlineTarget.normBottom,
+            `PC underline must render BELOW display equation bottom (${underlineTarget.normBottom.toFixed(4)}), got ${pcUnderlineY.toFixed(4)}`);
+        assert.ok(Math.abs(pcUnderlineY - (underlineTarget.normBottom + 0.015)) < 0.010,
+            `PC underline Y mismatch: expected ${(underlineTarget.normBottom + 0.015).toFixed(4)}, got ${pcUnderlineY.toFixed(4)}`);
 
         // Also test Whiteboard real-time in-stroke tracking before pen lift!
         await pcPage.evaluate(() => HandwritingWhiteboard.show());

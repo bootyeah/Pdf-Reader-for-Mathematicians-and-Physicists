@@ -299,6 +299,56 @@ const shotDir = process.env.SMOOTH_WIDTH_SHOT_DIR || '';
         assert.ok(localCurveCheck.atCurveApex < 80 && localCurveCheck.atVertexB > 220,
             `Local canvas must render smooth quadratic Bezier curve (not polyline): ${JSON.stringify(localCurveCheck)}`);
 
+        // Verify start & end round caps stay 100% solid across all 4 quadrants (zero square notch)
+        // both during live Apple Pencil writing AND after pen-up, even with touchdown micro-jitter at max zoom.
+        await page.evaluate(() => __airtex.clear());
+        await page.waitForTimeout(220);
+        const capStart = { x: cx - 40, y: cy };
+        const capJitter = { x: cx - 38, y: cy - 2 };
+        const capEnd = { x: cx + 40, y: cy };
+        await page.evaluate(({ s, j, e }) => {
+            const board = document.getElementById('board');
+            const fire = (type, pt) => board.dispatchEvent(new PointerEvent(type, {
+                pointerId: 77, pointerType: 'pen', isPrimary: true,
+                clientX: pt.x, clientY: pt.y, buttons: type === 'pointerup' ? 0 : 1,
+                bubbles: true, cancelable: true
+            }));
+            fire('pointerdown', s);
+            fire('pointermove', j);
+            fire('pointermove', e);
+        }, { s: capStart, j: capJitter, e: capEnd });
+
+        const checkCapQuadrants = async (pt, label) => {
+            const q = await page.evaluate(({ x, y }) => {
+                const canvas = document.getElementById('board');
+                const r = canvas.getBoundingClientRect();
+                const dpr = canvas.width / r.width;
+                const ctx = canvas.getContext('2d');
+                // lw at view.scale=8, dpr=2, w=1.5 is 24 device px -> radius = 12 px; sample 4 quadrants at +-6px
+                const px = Math.round((x - r.left) * dpr);
+                const py = Math.round((y - r.top) * dpr);
+                const lum = (dx, dy) => {
+                    const d = ctx.getImageData(px + dx, py + dy, 1, 1).data;
+                    return (d[0] + d[1] + d[2]) / 3;
+                };
+                return { tl: lum(-6, -6), bl: lum(-6, 6), tr: lum(6, -6), br: lum(6, 6), left: lum(-9, 0) };
+            }, pt);
+            assert.ok(q.tl < 80 && q.bl < 80 && q.tr < 80 && q.br < 80 && q.left < 80,
+                `${label} must be completely filled across all 4 quadrants (no notch): ${JSON.stringify(q)}`);
+        };
+        await checkCapQuadrants(capStart, 'Live pen-down start cap');
+
+        await page.evaluate(({ e }) => {
+            const board = document.getElementById('board');
+            board.dispatchEvent(new PointerEvent('pointerup', {
+                pointerId: 77, pointerType: 'pen', isPrimary: true,
+                clientX: e.x, clientY: e.y, buttons: 0, bubbles: true, cancelable: true
+            }));
+        }, { e: capEnd });
+        await page.waitForTimeout(160);
+        await checkCapQuadrants(capStart, 'Committed start cap');
+        await checkCapQuadrants(capEnd, 'Committed end cap');
+
         // Verify PC PhoneHandwriting.drawStroke uses the exact same smooth quadratic Bezier curve AND fine width floor
         await page.addScriptTag({ url: `${origin}/js/phone-handwriting.js` });
         const pcCurveCheck = await page.evaluate(() => {

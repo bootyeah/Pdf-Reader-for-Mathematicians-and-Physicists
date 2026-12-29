@@ -884,21 +884,32 @@
         ctx.lineCap = ctx.lineJoin = 'round';
 
         const trace = () => {
+            const xs = [pts[0][0] * sx];
+            const ys = [pts[0][1] * sy];
+            let lastX = xs[0], lastY = ys[0];
+            for (let i = 1; i < pts.length; i++) {
+                const px = pts[i][0] * sx, py = pts[i][1] * sy;
+                const ddx = px - lastX, ddy = py - lastY;
+                if (ddx * ddx + ddy * ddy < 0.0025) continue;
+                xs.push(px);
+                ys.push(py);
+                lastX = px;
+                lastY = py;
+            }
+            const len = xs.length;
+            if (len < 2) return;
             ctx.beginPath();
-            const x0 = pts[0][0] * sx, y0 = pts[0][1] * sy;
-            ctx.moveTo(x0, y0);
-            if (pts.length === 2) {
-                ctx.lineTo(pts[1][0] * sx, pts[1][1] * sy);
-            } else if (pts.length > 2) {
-                const x1 = pts[1][0] * sx, y1 = pts[1][1] * sy;
-                ctx.lineTo((x0 + x1) * 0.5, (y0 + y1) * 0.5);
-                for (let i = 1; i < pts.length - 1; i++) {
-                    const cx = pts[i][0] * sx, cy = pts[i][1] * sy;
-                    const nx = pts[i + 1][0] * sx, ny = pts[i + 1][1] * sy;
+            ctx.moveTo(xs[0], ys[0]);
+            if (len === 2) {
+                ctx.lineTo(xs[1], ys[1]);
+            } else {
+                ctx.lineTo((xs[0] + xs[1]) * 0.5, (ys[0] + ys[1]) * 0.5);
+                for (let i = 1; i < len - 1; i++) {
+                    const cx = xs[i], cy = ys[i];
+                    const nx = xs[i + 1], ny = ys[i + 1];
                     ctx.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
                 }
-                const last = pts[pts.length - 1];
-                ctx.lineTo(last[0] * sx, last[1] * sy);
+                ctx.lineTo(xs[len - 1], ys[len - 1]);
             }
             ctx.stroke();
         };
@@ -912,15 +923,18 @@
         ctx.lineWidth = lw;
         trace();
 
+        const dimmed = Boolean(highlightSet && !isHighlighted && !isEraser);
         const radius = lw / 2;
-        ctx.beginPath();
-        ctx.arc(pts[0][0] * sx, pts[0][1] * sy, radius, 0, Math.PI * 2);
-        ctx.fill();
-        if (options?.capBothEnds && pts.length > 1) {
-            const last = pts[pts.length - 1];
+        if (!dimmed || pts.length === 1) {
             ctx.beginPath();
-            ctx.arc(last[0] * sx, last[1] * sy, radius, 0, Math.PI * 2);
+            ctx.arc(pts[0][0] * sx, pts[0][1] * sy, radius, 0, Math.PI * 2);
             ctx.fill();
+            if (pts.length > 1) {
+                const last = pts[pts.length - 1];
+                ctx.beginPath();
+                ctx.arc(last[0] * sx, last[1] * sy, radius, 0, Math.PI * 2);
+                ctx.fill();
+            }
         }
         if (needsStateRestore) ctx.restore();
     }

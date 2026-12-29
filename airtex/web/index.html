@@ -1179,55 +1179,126 @@
   }
 
   // ---------- 绘制 ----------
-  // 统一中点二次贝塞尔路径：保证 C1 连续平滑、零过冲，高倍缩放下依然丝滑无小折线。
-  function traceSmoothStrokeOn(c, p) {
-    var len = p.length;
+  // 显式实心圆帽：绕开 iOS/iPadOS Safari (WebKit/CoreGraphics) 在起笔短线段紧接二次贝塞尔曲线时
+  // kCGLineCapRound 偶发丢弃 1/4 圆弧形成“方块缺角”的渲染缺陷。
+  function fillRoundCapOn(c, x, y, r) {
+    if (!(r > 0)) return;
     c.beginPath();
-    var x0 = offX + p[0][0] * scale, y0 = offY + p[0][1] * scale;
-    c.moveTo(x0, y0);
+    c.arc(x, y, r, 0, Math.PI * 2);
+    c.fill();
+  }
+
+  // 统一中点二次贝塞尔路径：保证 C1 连续平滑、零过冲，高倍缩放下依然丝滑无小折线。
+  // 同时过滤亚像素重合点（防止 CoreGraphics 零长起笔切线退化）并对不透明超长笔画分批提交（避开 Safari ~256 点断笔缺陷）。
+  function traceSmoothStrokeOn(c, p, allowChunk) {
+    var rawLen = p.length;
+    if (rawLen < 2) return false;
+    var xs = [offX + p[0][0] * scale];
+    var ys = [offY + p[0][1] * scale];
+    var lastX = xs[0], lastY = ys[0];
+    for (var k = 1; k < rawLen; k++) {
+      var px = offX + p[k][0] * scale, py = offY + p[k][1] * scale;
+      var ddx = px - lastX, ddy = py - lastY;
+      if (ddx * ddx + ddy * ddy < 0.0625) continue;
+      xs.push(px);
+      ys.push(py);
+      lastX = px;
+      lastY = py;
+    }
+    var len = xs.length;
+    if (len < 2) return false;
+    c.beginPath();
+    c.moveTo(xs[0], ys[0]);
     if (len === 2) {
-      c.lineTo(offX + p[1][0] * scale, offY + p[1][1] * scale);
-    } else if (len > 2) {
-      var x1 = offX + p[1][0] * scale, y1 = offY + p[1][1] * scale;
-      c.lineTo((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+      c.lineTo(xs[1], ys[1]);
+    } else {
+      c.lineTo((xs[0] + xs[1]) * 0.5, (ys[0] + ys[1]) * 0.5);
+      var segCount = 1;
       for (var i = 1; i < len - 1; i++) {
-        var cx = offX + p[i][0] * scale, cy = offY + p[i][1] * scale;
-        var nx = offX + p[i + 1][0] * scale, ny = offY + p[i + 1][1] * scale;
-        c.quadraticCurveTo(cx, cy, (cx + nx) * 0.5, (cy + ny) * 0.5);
+        var cx = xs[i], cy = ys[i];
+        var mx = (cx + xs[i + 1]) * 0.5, my = (cy + ys[i + 1]) * 0.5;
+        c.quadraticCurveTo(cx, cy, mx, my);
+        segCount++;
+        if (allowChunk && segCount >= 120 && i < len - 2) {
+          c.stroke();
+          fillRoundCapOn(c, mx, my, c.lineWidth * 0.5);
+          c.beginPath();
+          c.moveTo(mx, my);
+          segCount = 0;
+        }
       }
-      c.lineTo(offX + p[len - 1][0] * scale, offY + p[len - 1][1] * scale);
+      c.lineTo(xs[len - 1], ys[len - 1]);
     }
     c.stroke();
+    return true;
   }
-  function traceSmoothStroke(p) { traceSmoothStrokeOn(ctx, p); }
+  function traceSmoothStroke(p) { return traceSmoothStrokeOn(ctx, p, true); }
 
   function strokePathOn(c, s, alpha, glow) {
     var p = s.p;
     if (!p || p.length === 0) return;
     var hasAlpha = typeof alpha === "number" && alpha < 1;
-    if (hasAlpha) {
-      c.save();
-      c.globalAlpha = alpha;
-    }
+    c.save();
+    c.lineCap = "round";
+    c.lineJoin = "round";
+    if (hasAlpha) c.globalAlpha = alpha;
     var lw = Math.max(0.75, (s.w || DEFAULT_PEN_WIDTH) * scale);
+    var r = lw * 0.5;
     if (glow && s.k !== "eraser" && p.length > 1) {
       c.strokeStyle = "rgba(79,70,229,0.28)";
       c.lineWidth = lw + 4 * dpr;
-      traceSmoothStrokeOn(c, p);
+      traceSmoothStrokeOn(c, p, false);
     }
     c.lineWidth = lw;
     c.strokeStyle = c.fillStyle = s.k === "eraser" ? "#ffffff" : (s.c || "#111111");
+    var x0 = offX + p[0][0] * scale, y0 = offY + p[0][1] * scale;
     if (p.length === 1) {
-      var r = c.lineWidth / 2;
-      c.beginPath();
-      c.arc(offX + p[0][0] * scale, offY + p[0][1] * scale, r, 0, Math.PI * 2);
-      c.fill();
+      fillRoundCapOn(c, x0, y0, r);
     } else {
-      traceSmoothStrokeOn(c, p);
+      var stroked = traceSmoothStrokeOn(c, p, !hasAlpha);
+      if (!stroked) {
+        fillRoundCapOn(c, x0, y0, r);
+      } else if (!hasAlpha) {
+        // 补绘起止实心圆帽，彻底消除 iOS/iPadOS Safari 偶发的起笔/收笔方块缺角（不透明笔迹零叠色副作用）。
+        fillRoundCapOn(c, x0, y0, r);
+        var last = p[p.length - 1];
+        fillRoundCapOn(c, offX + last[0] * scale, offY + last[1] * scale, r);
+      }
     }
-    if (hasAlpha) c.restore();
+    c.restore();
   }
   function strokePath(s, alpha, glow) { strokePathOn(ctx, s, alpha, glow); }
+
+  // 实时跟手增量绘制：与 strokePathOn 共享圆帽兜底，保证落笔书写过程同样无起笔缺角。
+  function drawLiveStrokeStep(stroke) {
+    var p = stroke && stroke.p;
+    var n = p ? p.length : 0;
+    if (n < 2) return;
+    var lw = Math.max(0.75, (stroke.w || DEFAULT_PEN_WIDTH) * scale);
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = lw;
+    ctx.strokeStyle = ctx.fillStyle = stroke.c || "#111111";
+    ctx.beginPath();
+    if (n === 2) {
+      var x0 = offX + p[0][0] * scale, y0 = offY + p[0][1] * scale;
+      var x1 = offX + p[1][0] * scale, y1 = offY + p[1][1] * scale;
+      ctx.moveTo(x0, y0);
+      ctx.lineTo((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+      ctx.stroke();
+      fillRoundCapOn(ctx, x0, y0, lw * 0.5);
+    } else {
+      var pPrev = p[n - 3], pCtrl = p[n - 2], pCur = p[n - 1];
+      ctx.moveTo(offX + (pPrev[0] + pCtrl[0]) * 0.5 * scale, offY + (pPrev[1] + pCtrl[1]) * 0.5 * scale);
+      ctx.quadraticCurveTo(
+        offX + pCtrl[0] * scale, offY + pCtrl[1] * scale,
+        offX + (pCtrl[0] + pCur[0]) * 0.5 * scale, offY + (pCtrl[1] + pCur[1]) * 0.5 * scale
+      );
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
 
   function paintBoardBackgroundOn(c) {
     c.save();
@@ -2358,29 +2429,7 @@
     drawing.p.push(xy);
     lastPt = xy;
     liveStrokeScheduleFlush();
-    var n = drawing.p.length;
-    if (n >= 2) {
-      ctx.save();
-      ctx.lineCap = "round"; ctx.lineJoin = "round";
-      ctx.lineWidth = Math.max(0.75, drawing.w * scale);
-      ctx.strokeStyle = drawing.c || "#111111";
-      ctx.beginPath();
-      if (n === 2) {
-        var p0 = drawing.p[0];
-        ctx.moveTo(offX + p0[0] * scale, offY + p0[1] * scale);
-        ctx.lineTo(offX + (p0[0] + xy[0]) * 0.5 * scale, offY + (p0[1] + xy[1]) * 0.5 * scale);
-      } else {
-        var pPrev = drawing.p[n - 3];
-        var pCtrl = drawing.p[n - 2];
-        ctx.moveTo(offX + (pPrev[0] + pCtrl[0]) * 0.5 * scale, offY + (pPrev[1] + pCtrl[1]) * 0.5 * scale);
-        ctx.quadraticCurveTo(
-          offX + pCtrl[0] * scale, offY + pCtrl[1] * scale,
-          offX + (pCtrl[0] + xy[0]) * 0.5 * scale, offY + (pCtrl[1] + xy[1]) * 0.5 * scale
-        );
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
+    drawLiveStrokeStep(drawing);
     e.preventDefault();
   }
 
@@ -2470,25 +2519,7 @@
     drawing.p.push(xy);
     lastPt = xy;
     liveStrokeScheduleFlush();
-    var n = drawing.p.length;
-    if (n >= 2) {
-      ctx.save();
-      ctx.lineCap = "round"; ctx.lineJoin = "round";
-      ctx.lineWidth = Math.max(0.75, drawing.w * scale);
-      ctx.strokeStyle = drawing.c || "#111111";
-      ctx.beginPath();
-      if (n === 2) {
-        var p0 = drawing.p[0];
-        ctx.moveTo(offX + p0[0] * scale, offY + p0[1] * scale);
-        ctx.lineTo(offX + (p0[0] + xy[0]) * 0.5 * scale, offY + (p0[1] + xy[1]) * 0.5 * scale);
-      } else {
-        var pPrev = drawing.p[n - 3], pCtrl = drawing.p[n - 2];
-        ctx.moveTo(offX + (pPrev[0] + pCtrl[0]) * 0.5 * scale, offY + (pPrev[1] + pCtrl[1]) * 0.5 * scale);
-        ctx.quadraticCurveTo(offX + pCtrl[0] * scale, offY + pCtrl[1] * scale, offX + (pCtrl[0] + xy[0]) * 0.5 * scale, offY + (pCtrl[1] + xy[1]) * 0.5 * scale);
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
+    drawLiveStrokeStep(drawing);
   }
   canvas.addEventListener("pointerdown", function (e) {
     if (e.pointerType !== "pen" || touchActive || activeTouchId !== null || activePenPointerId !== null) return;

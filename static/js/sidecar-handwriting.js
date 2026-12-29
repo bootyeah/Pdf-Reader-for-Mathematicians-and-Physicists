@@ -239,8 +239,8 @@
             ? ensurePdfPage(pageNum)
             : document.getElementById(`page-wrapper-${pageNum}`);
         let annoLayer = wrapper?.querySelector(`#annotation-layer-${pageNum}`);
-        // 若批注层尚挂着缩放手势的临时 transform，先对齐到当前 wrapper 坐标系再截图，避免批注坐标错位
-        if (wrapper && (wrapper._annotationView?._pdZooming || annoLayer?.style.transform) && typeof ensureAnnotationLayer === 'function') {
+        // 截图前始终对齐批注层到当前 wrapper 坐标系与缩放比例，避免残留 transform 或旧视口缓存导致批注错位
+        if (wrapper && typeof ensureAnnotationLayer === 'function') {
             annoLayer = ensureAnnotationLayer(pageNum) || annoLayer;
         }
         const dim = state.pageDimensions[pageNum - 1] || { width: 595, height: 842 };
@@ -288,17 +288,19 @@
         ctx.fillStyle = eyeMode ? '#FAF7F2' : '#FDFCF9';
         ctx.fillRect(0, 0, paperW, snapH);
 
-        // 康奈尔横线网格（与 .sidecar-bg 32px 行距一致）
-        const lineStep = Math.max(8, 32 * snapScaleY);
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.06)';
-        ctx.lineWidth = Math.max(1, snapScale * 0.9);
-        ctx.beginPath();
-        for (let y = lineStep; y < snapH; y += lineStep) {
-            const py = Math.round(y) + 0.5;
-            ctx.moveTo(0, py);
-            ctx.lineTo(paperW, py);
+        // 康奈尔横线网格（与 .sidecar-bg 32px 行距一致，高倍率缩放下不做硬下限截断以免网格累积错位）
+        const lineStep = 32 * snapScaleY;
+        if (lineStep >= 2) {
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.06)';
+            ctx.lineWidth = Math.max(1, snapScale * 0.9);
+            ctx.beginPath();
+            for (let y = lineStep; y < snapH; y += lineStep) {
+                const py = Math.round(y) + 0.5;
+                ctx.moveTo(0, py);
+                ctx.lineTo(paperW, py);
+            }
+            ctx.stroke();
         }
-        ctx.stroke();
 
         // 左侧虚线装订边
         ctx.strokeStyle = eyeMode ? '#D1CDA8' : '#CBD5E1';
@@ -321,6 +323,7 @@
                     composite.setAttribute('width', String(snapW));
                     composite.setAttribute('height', String(snapH));
                     composite.setAttribute('viewBox', `${originX} 0 ${cssW} ${cssH}`);
+                    composite.setAttribute('preserveAspectRatio', 'none');
                     const svgStyle = document.createElementNS(svgNS, 'style');
                     svgStyle.textContent = '.vector-path{fill:none;stroke-linecap:round;stroke-linejoin:round;}';
                     composite.appendChild(svgStyle);
@@ -344,6 +347,7 @@
                             clone.setAttribute('width', String(snapW));
                             clone.setAttribute('height', String(snapH));
                             clone.setAttribute('viewBox', `${originX} 0 ${cssW} ${cssH}`);
+                            clone.setAttribute('preserveAspectRatio', 'none');
                             const xml = new XMLSerializer().serializeToString(clone);
                             const img = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml));
                             ctx.drawImage(img, 0, 0, snapW, snapH);
@@ -377,16 +381,21 @@
                     const bodyFont = getComputedStyle(document.body).fontFamily || 'ui-sans-serif,system-ui,sans-serif';
                     const host = document.createElement('div');
                     host.setAttribute('lang', document.documentElement.lang || 'zh-CN');
-                    host.style.cssText = `position:relative;width:${cssW}px;height:${cssH}px;overflow:hidden;line-height:1.5;`;
+                    host.style.cssText = `position:relative;width:${cssW}px;height:${cssH}px;overflow:hidden;line-height:1.5;tab-size:4;-moz-tab-size:4;`;
                     host.style.fontFamily = bodyFont;
 
                     const styleEl = document.createElement('style');
-                    // 与主页面 Tailwind Preflight + KaTeX + style.css 保持完全一致，特别是 .text-annotation .katex { font-size: 1.0em }，
-                    // 避免行内公式被 KaTeX 默认 1.21em 撑宽导致草稿本自动折行与 PC 端不一致、笔迹上下错位。
+                    // 与主页面 Tailwind Preflight + KaTeX + style.css 保持完全一致：
+                    // 1) 保留 KaTeX 原生 .katex-display { margin: 1em 0 }（绝不改写为 0.35em，否则独立公式块会相对 PC 整体上移导致手写笔迹上下错位）；
+                    // 2) 保留 .text-annotation .katex { font-size: 1.0em } 与 tab-size: 4，确保自动折行与行内缩进和 PC 端像素级一致。
                     styleEl.textContent = `
                         *,::before,::after{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb;}
                         blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0;}
                         menu,ol,ul{list-style:none;margin:0;padding:0;}
+                        b,strong{font-weight:bolder;}
+                        sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline;}
+                        sub{bottom:-.25em;}
+                        sup{top:-.5em;}
                         img,svg{display:block;vertical-align:middle;}
                         img{max-width:100%;height:auto;}
                         ${katexCss}
@@ -395,10 +404,9 @@
                         .underline-rect{border-bottom-style:solid;box-sizing:border-box;}
                         .w-full{width:100%;}
                         .h-full{height:100%;}
-                        .text-annotation{position:absolute;background-color:rgba(255,255,255,0.3);border:none;line-height:1.5;white-space:pre-wrap;word-wrap:break-word;box-sizing:border-box;border-radius:6px;font-family:ui-sans-serif,system-ui,sans-serif;overflow:hidden;}
+                        .text-annotation{position:absolute;background-color:rgba(255,255,255,0.3);border:none;line-height:1.5;white-space:pre-wrap;word-wrap:break-word;box-sizing:border-box;border-radius:6px;box-shadow:0 1px 2px rgba(0,0,0,0.05);font-family:ui-sans-serif,system-ui,sans-serif;overflow:hidden;}
                         .text-annotation .katex{font-size:1.0em;}
                         .compact-prose p{margin-top:0.25em;margin-bottom:0.25em;}
-                        .katex-display{margin:0.35em 0;overflow:visible;}
                     `;
                     host.appendChild(styleEl);
 
@@ -412,8 +420,10 @@
                             clone.style.fontSize = cs.fontSize;
                             clone.style.fontWeight = cs.fontWeight;
                             clone.style.fontStyle = cs.fontStyle;
+                            clone.style.lineHeight = cs.lineHeight;
                             clone.style.letterSpacing = cs.letterSpacing;
                             clone.style.wordSpacing = cs.wordSpacing;
+                            clone.style.tabSize = cs.tabSize;
                             clone.style.textAlign = cs.textAlign;
                             clone.style.whiteSpace = cs.whiteSpace;
                             clone.style.wordWrap = cs.wordWrap;
@@ -432,7 +442,7 @@
                         host.appendChild(clone);
                     }
 
-                    const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" width="${snapW}" height="${snapH}" viewBox="0 0 ${cssW} ${cssH}"><foreignObject x="0" y="0" width="${cssW}" height="${cssH}">${new XMLSerializer().serializeToString(host)}</foreignObject></svg>`;
+                    const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" width="${snapW}" height="${snapH}" viewBox="0 0 ${cssW} ${cssH}" preserveAspectRatio="none"><foreignObject x="0" y="0" width="${cssW}" height="${cssH}">${new XMLSerializer().serializeToString(host)}</foreignObject></svg>`;
                     const img = await loadSvgMarkupImage(svgMarkup);
                     ctx.drawImage(img, 0, 0, snapW, snapH);
                     drawnByForeignObject = true;
@@ -1619,10 +1629,7 @@
             const pageW = parseFloat(wrapper?.style.width) || 0;
             const cssH = parseFloat(wrapper?.style.height) || 0;
             if (pageW > 0 && cssH > 0 && (Math.abs(pageW - lastSnapshotLayout.pageW) > 1 || Math.abs(cssH - lastSnapshotLayout.cssH) > 1)) {
-                const hasAnnos = Array.isArray(state.annotations?.[pageNum]) && state.annotations[pageNum].length > 0;
-                if (withPdf || hasAnnos || lastSnapshotLayout.withPdf !== withPdf) {
-                    notifyAnnotationsChanged(pageNum);
-                }
+                notifyAnnotationsChanged(pageNum);
             }
         }
     }
@@ -1650,11 +1657,8 @@
         const layoutChanged = !lastSnapshotLayout || lastSnapshotLayout.page !== activePage
             || Math.abs(pageW - lastSnapshotLayout.pageW) > 1
             || Math.abs(cssH - lastSnapshotLayout.cssH) > 1;
-        if (layoutChanged) {
-            const hasAnnos = Array.isArray(state.annotations?.[activePage]) && state.annotations[activePage].length > 0;
-            if (withPdf || hasAnnos || !lastSnapshotLayout || lastSnapshotLayout.page !== activePage || lastSnapshotLayout.withPdf !== withPdf) {
-                notifyAnnotationsChanged(activePage);
-            }
+        if (layoutChanged || lastSnapshotLayout.withPdf !== withPdf) {
+            notifyAnnotationsChanged(activePage);
         }
     }
 
