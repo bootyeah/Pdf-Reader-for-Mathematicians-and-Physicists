@@ -194,50 +194,58 @@
         }, true);
 
         document.addEventListener('keydown', (e) => {
-            // 智能判断：当前光标是否在输入框(INPUT)、文本域(TEXTAREA)、下拉框(SELECT)或可编辑区域内
-            const isTyping = Boolean(
-                e.target && (
-                    e.target.tagName === 'INPUT' ||
-                    e.target.tagName === 'TEXTAREA' ||
-                    e.target.tagName === 'SELECT' ||
-                    e.target.isContentEditable ||
-                    e.target.closest?.('[contenteditable="true"]')
+            // 智能判断：当前事件目标或焦点是否位于文本输入框(INPUT/TEXTAREA/SELECT/contenteditable)内
+            const isTyping = window.isReaderTypingEvent
+                ? window.isReaderTypingEvent(e)
+                : Boolean(
+                    e.target && (
+                        e.target.tagName === 'INPUT' ||
+                        e.target.tagName === 'TEXTAREA' ||
+                        e.target.tagName === 'SELECT' ||
+                        e.target.isContentEditable ||
+                        e.target.closest?.('[contenteditable="true"]')
+                    )
+                );
+            const matchKey = window.matchReaderKey || ((ev, code, ...keys) => (code && ev.code === code) || keys.includes(String(ev.key || '').toLowerCase()));
+
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+                if (matchKey(e, 'KeyZ', 'z')) {
+                    if (isTyping) return;
+                    e.preventDefault(); undo();
+                    return;
+                }
+                if (matchKey(e, 'KeyY', 'y')) {
+                    if (isTyping) return;
+                    e.preventDefault(); redo();
+                    return;
+                }
+                if (matchKey(e, 'KeyF', 'f')) {
+                    e.preventDefault(); toggleSearch();
+                    return;
+                }
+            }
+
+            // 只有在非打字状态、无遮罩模态框、焦点不在展开的导图内、未被其他组件拦截，且没有按住 Ctrl/Alt/Meta 等修饰键时才触发；
+            // 非编辑态按物理键码 e.code 兜底，不再被中文输入法残留的 keyCode === 229 / Process 误杀。
+            const mmPanel = document.getElementById('mindmap-panel');
+            const inMindmapFocus = Boolean(
+                mmPanel && !mmPanel.classList.contains('hidden') && (
+                    (e.target instanceof Node && mmPanel.contains(e.target)) ||
+                    (document.activeElement instanceof Node && mmPanel.contains(document.activeElement))
                 )
             );
-
-            if ((e.ctrlKey || e.metaKey) && e.key === 'z') { 
-                if (isTyping) return;
-                e.preventDefault(); undo(); 
-            }
-            if ((e.ctrlKey || e.metaKey) && e.key === 'y') { 
-                if (isTyping) return;
-                e.preventDefault(); redo(); 
-            }
-            
-            if ((e.ctrlKey || e.metaKey) && e.key === 'f') { e.preventDefault(); toggleSearch(); }
-
-            // 只有在非打字状态、无遮罩模态框、焦点不在导图卡片内、未被其他组件拦截，且没有按住 Ctrl/Alt/Meta 等修饰键时才触发
-            const inMindmapFocus = Boolean(
-                e.target?.closest?.('#mindmap-panel') ||
-                document.activeElement?.closest?.('#mindmap-panel')
-            );
-            if (!e.defaultPrevented && !isTyping && !inMindmapFocus && !window.isReaderModalOrOverlayBlockingKeys?.() &&
-                !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-                const key = e.key.toLowerCase(); // 兼容大小写（开启 CapsLock 也能用）
-                
-                if (key === 'z' && !e.repeat) {
+            if (!e.defaultPrevented && !e.repeat && !isTyping && !inMindmapFocus &&
+                !window.isReaderModalOrOverlayBlockingKeys?.() &&
+                !e.ctrlKey && !e.metaKey && !e.altKey) {
+                if (matchKey(e, 'KeyZ', 'z')) {
                     e.preventDefault();
                     const highlightBtn = document.querySelector('button[data-tool="highlight"]');
                     if (highlightBtn) highlightBtn.click(); // 多次按下在高亮/自由高亮块/关闭间切换
-                }
-                
-                if (key === 'x' && !e.repeat) {
+                } else if (matchKey(e, 'KeyX', 'x')) {
                     e.preventDefault();
                     const underlineBtn = document.querySelector('button[data-tool="underline"]');
                     if (underlineBtn) underlineBtn.click(); // 多次按下会自动在下划线/直线/关闭间切换
-                }
-
-                if (key === 'c' && !e.repeat) {
+                } else if (matchKey(e, 'KeyC', 'c')) {
                     e.preventDefault();
                     const parenthesisBtn = document.querySelector('button[data-tool="parenthesis"]');
                     if (parenthesisBtn) parenthesisBtn.click(); // 多次按下在括号/矩形框/自由括号/关闭间切换
@@ -254,6 +262,7 @@
                 if (typeof commitNoteEdit === 'function') commitNoteEdit();
                 if (typeof closeAnnoColorPopover === 'function') closeAnnoColorPopover();
                 window.TypoChecker?.reset?.();
+                window.blurReaderFocusWithin?.(els.noteModal);
                 els.noteModal.classList.add('hidden');
                 state.activeAnnotationId = null;
                 state.isEditingNote = false;
@@ -1243,6 +1252,7 @@
 
         function closeQuickFolderModal() {
             if (quickFolderModal) {
+                window.blurReaderFocusWithin?.(quickFolderModal);
                 quickFolderModal.classList.add('hidden');
             }
             currentEditingBtnKey = null;

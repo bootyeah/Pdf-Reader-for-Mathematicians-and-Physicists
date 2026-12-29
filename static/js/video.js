@@ -628,16 +628,16 @@
             if (e.key !== 'Shift') {
                 shiftCollapsePending = false;
             } else if (!e.repeat) {
-                shiftCollapsePending = panelVisible && !pointerDown && !isTypingTarget(e.target) &&
-                    !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey;
+                shiftCollapsePending = panelVisible && !pointerDown && !isTypingEvent(e) &&
+                    !e.ctrlKey && !e.metaKey && !e.altKey;
             }
         }, true);
         window.addEventListener('keyup', function (e) {
             if (e.key !== 'Shift') { shiftCollapsePending = false; return; }
             const shouldToggle = shiftCollapsePending;
             shiftCollapsePending = false;
-            if (shouldToggle && panelVisible && !isTypingTarget(e.target) &&
-                !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (shouldToggle && panelVisible && !isTypingEvent(e) &&
+                !e.ctrlKey && !e.metaKey && !e.altKey) {
                 toggleCollapse();
             }
         }, true);
@@ -661,9 +661,9 @@
 
         // 快捷键支持（捕获阶段处理悬停视频窗口时的 Z/X 倍速，避免与 PDF 批注快捷键 Z/X 冲突）
         document.addEventListener('keydown', function (e) {
-            const isTyping = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable);
+            const isTyping = isTypingEvent(e);
 
-            if (e.key === 'F9') {
+            if (e.key === 'F9' || e.code === 'F9') {
                 e.preventDefault();
                 togglePanel();
                 return;
@@ -672,16 +672,18 @@
             if (isTyping || e.ctrlKey || e.metaKey || e.altKey) return;
             if (!panelVisible || !hasLoadedVideo()) return;
 
+            const matchKey = window.matchReaderKey || ((ev, code, ...keys) => (code && ev.code === code) || keys.includes(String(ev.key || '').toLowerCase()));
+
             // 悬停在播放器上时的快捷控制（避免与阅读器批注快捷键 Z/X 及滚动冲突）
             if (isMouseOverPanel && panelVisible && !isCollapsed) {
-                if (e.key === 'z' || e.key === 'Z') {
+                if (matchKey(e, 'KeyZ', 'z')) {
                     e.preventDefault();
                     e.stopPropagation();
                     if (document.activeElement && typeof document.activeElement.blur === 'function') {
                         document.activeElement.blur();
                     }
                     setRateTenths(currentTenths() - 1);
-                } else if (e.key === 'x' || e.key === 'X') {
+                } else if (matchKey(e, 'KeyX', 'x')) {
                     e.preventDefault();
                     e.stopPropagation();
                     if (document.activeElement && typeof document.activeElement.blur === 'function') {
@@ -719,11 +721,16 @@
     }
 
     function isTypingTarget(target) {
+        if (window.isReaderEditableElement) return window.isReaderEditableElement(target);
         return Boolean(target && (
             ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
             target.isContentEditable ||
             target.closest?.('[contenteditable="true"]')
         ));
+    }
+
+    function isTypingEvent(e) {
+        return window.isReaderTypingEvent ? window.isReaderTypingEvent(e) : isTypingTarget(e?.target);
     }
 
     // ---------- 固定比例框选放大 ----------
@@ -898,6 +905,7 @@
         const minTop = 0;
         isCollapsed = !isCollapsed;
         if (isCollapsed) {
+            window.blurReaderFocusWithin?.(panel);
             panel.classList.add('is-collapsed');
             if (Layers && beforeRect.height > 0) {
                 panel.style.top = Layers.computeCollapseAnchorTop({
@@ -1269,7 +1277,10 @@
     }
 
     function toggleUrlInput(visible) {
-        if (!visible) { cancelOnlineRequest(); cancelBiliPlayback(); stopBiliLogin(); }
+        if (!visible) {
+            cancelOnlineRequest(); cancelBiliPlayback(); stopBiliLogin();
+            window.blurReaderFocusWithin?.(urlForm);
+        }
         urlForm.hidden = !visible;
         urlBtn.classList.toggle('active', visible);
         urlBtn.setAttribute('aria-expanded', String(visible));
@@ -1591,6 +1602,7 @@
     function hidePanel() {
         toggleUrlInput(false);
         cancelCropGesture();
+        window.blurReaderFocusWithin?.(panel);
         if (panel) panel.style.display = 'none';
         panelVisible = false;
         syncToolbarButton(false);

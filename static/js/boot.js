@@ -93,6 +93,7 @@
                 window.FormulaInput?.reset();
                 window.TypoChecker?.reset?.();
                 endCursorTracking();
+                window.blurReaderFocusWithin?.(els.noteModal);
                 els.noteModal.classList.add('hidden');
                 state.activeAnnotationId = null;
                 state.isEditingNote = false;

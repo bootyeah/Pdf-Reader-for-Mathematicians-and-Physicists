@@ -225,7 +225,11 @@
                 renderNotePreview(anno.note, anno, pageNum);
             } else {
                 setNoteMode('edit');
-                setTimeout(() => els.noteInput.focus(), 50);
+                setTimeout(() => {
+                    if (!els.noteModal.classList.contains('hidden') && state.isEditingNote) {
+                        els.noteInput.focus();
+                    }
+                }, 50);
             }
         }
 
@@ -336,6 +340,7 @@
                 else if (typeof window.syncVirtualCursor === 'function') window.syncVirtualCursor();
                 
             } else {
+                window.blurReaderFocusWithin?.(els.noteInput);
                 els.noteInput.classList.add('hidden'); els.notePreview.classList.remove('hidden');
                 els.toggleEditBtn.textContent = '编辑'; els.saveNoteBtn.textContent = '确定';
                 if (copyBtn) copyBtn.classList.add('hidden');
@@ -376,6 +381,7 @@
             } else {
                 flushPendingCustomColor();
                 closeAnnoColorPopover();
+                window.blurReaderFocusWithin?.(els.noteModal);
                 els.noteModal.classList.add('hidden');
                 state.activeAnnotationId = null;
             }
@@ -1026,6 +1032,7 @@
                     state.annotations[state.activePageNum] = state.annotations[state.activePageNum].filter(a => a.id !== targetId);
                 }
             }, [state.activePageNum]);
+            window.blurReaderFocusWithin?.(els.noteModal);
             els.noteModal.classList.add('hidden');
         });
         document.getElementById('close-note-btn').addEventListener('click', () => {
@@ -1034,6 +1041,7 @@
             closeAnnoColorPopover();
             rollbackLivePreview();
             setNoteMode('preview');
+            window.blurReaderFocusWithin?.(els.noteModal);
             els.noteModal.classList.add('hidden');
             state.activeAnnotationId = null;
         });

@@ -3427,6 +3427,7 @@
                 updateActivePageHighlight();
             }
         } else {
+            window.blurReaderFocusWithin?.(els.panel);
             els.panel.classList.add('hidden');
             els.btn.classList.remove('text-blue-600', 'bg-blue-50');
             els.btn.classList.add('text-gray-600');
@@ -3953,7 +3954,10 @@
         // 键盘快捷键（空格抓手平移、T 收起导图、Tab 侧向分支、Enter 下一阶段、Shift+Enter 开启并行分支、Alt+方向键 调整顺序与层级、R 点选挂载、M 合并连线、Alt+N 新建主链、Delete 删除、F2 编辑、P 绑定当前页）
         window.addEventListener('keydown', (e) => {
             const isSpaceKey = (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar');
-            const isInputTarget = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable || e.target.closest?.('[contenteditable="true"]'));
+            const isInputTarget = window.isReaderTypingEvent
+                ? window.isReaderTypingEvent(e)
+                : Boolean(e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable || e.target.closest?.('[contenteditable="true"]')));
+            const matchKey = window.matchReaderKey || ((ev, code, ...keys) => (code && ev.code === code) || keys.includes(String(ev.key || '').toLowerCase()));
 
             // 空格键平移抓手模式（允许悬停画布直接按住空格拖移）
             if (isSpaceKey && !isInputTarget && !window.isReaderModalOrOverlayBlockingKeys?.()) {
@@ -3968,13 +3972,11 @@
                 }
             }
 
-            if (isInputTarget || e.isComposing || e.keyCode === 229) return;
+            if (isInputTarget) return;
             if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
 
-            // T：打开 / 关闭思维导图
-            if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 't' || e.key === 'T' || e.code === 'KeyT')) {
-                const ae = document.activeElement;
-                if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable || ae.closest?.('[contenteditable="true"]'))) return;
+            // T：打开 / 关闭思维导图（非编辑态用物理键码 e.code 兜底，不受输入法残留 229 影响）
+            if (!e.defaultPrevented && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && matchKey(e, 'KeyT', 't')) {
                 e.preventDefault();
                 e.stopPropagation();
                 toggleMindmap();
@@ -4014,7 +4016,7 @@
             if (!isMindmapFocused(e)) return;
 
             // Alt+N：快速新建一条并列主链
-            if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'n' || e.key === 'N')) {
+            if (e.altKey && !e.ctrlKey && !e.metaKey && matchKey(e, 'KeyN', 'n')) {
                 e.preventDefault();
                 e.stopPropagation();
                 addMainChain();
@@ -4022,7 +4024,7 @@
             }
 
             // Alt+T：快速新增一页思维导图
-            if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 't' || e.key === 'T')) {
+            if (e.altKey && !e.ctrlKey && !e.metaKey && matchKey(e, 'KeyT', 't')) {
                 e.preventDefault();
                 e.stopPropagation();
                 addMindMapPage();
@@ -4051,7 +4053,7 @@
 
             // 未选中节点时按 P：直接为当前思维导图页绑定/解绑当前阅读页
             if (!selectedNodeId && selectedNodeIds.size === 0) {
-                if ((e.key === 'p' || e.key === 'P') && !hasModifier) {
+                if (matchKey(e, 'KeyP', 'p') && !hasModifier) {
                     const activePage = getActiveMindMapPage();
                     if (activePage) {
                         e.preventDefault();
@@ -4102,7 +4104,7 @@
                         addSiblingNode(selectedNodeId);
                     }
                 }
-            } else if ((e.key === 'r' || e.key === 'R') && !hasModifier) {
+            } else if (matchKey(e, 'KeyR', 'r') && !hasModifier) {
                 e.preventDefault();
                 e.stopPropagation();
                 if (reparentingSourceNodeId) {
@@ -4110,7 +4112,7 @@
                 } else if (selectedNodeId) {
                     startInteractiveReparentMode(selectedNodeId);
                 }
-            } else if ((e.key === 'm' || e.key === 'M') && !hasModifier) {
+            } else if (matchKey(e, 'KeyM', 'm') && !hasModifier) {
                 e.preventDefault();
                 e.stopPropagation();
                 const sources = selectedNodeIds.size > 1 ? Array.from(selectedNodeIds) : (selectedNodeId ? [selectedNodeId] : []);
@@ -4127,7 +4129,7 @@
                 e.preventDefault();
                 e.stopPropagation();
                 if (selectedNodeId) startEditingNode(selectedNodeId);
-            } else if ((e.key === 'p' || e.key === 'P') && !hasModifier) {
+            } else if (matchKey(e, 'KeyP', 'p') && !hasModifier) {
                 if (selectedNodeId) {
                     e.preventDefault();
                     e.stopPropagation();

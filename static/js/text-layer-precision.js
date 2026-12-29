@@ -701,6 +701,7 @@
             if (e.detail > 1) {
                 // 空白处双/三击不触发跨行或换行符误选；字词 span 上仍保留原生双/三击选词选行
                 if (startedOnBlank) {
+                    window.blurReaderFocusWithin?.();
                     e.preventDefault();
                     try { window.getSelection()?.removeAllRanges(); } catch (_) {}
                 }

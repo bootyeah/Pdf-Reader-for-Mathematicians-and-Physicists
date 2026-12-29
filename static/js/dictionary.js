@@ -126,20 +126,33 @@
             });
         });
 
-        // 阻止面板内部按键事件冒泡到阅读器全局快捷键
+        // 仅拦截面板内部真正消费的按键（输入、Esc、历史前进后退与按钮原生激活），避免吞掉全局阅读器快捷键
         panel.addEventListener('keydown', function (e) {
-            e.stopPropagation();
             if (e.key === 'Escape') {
                 e.preventDefault();
+                e.stopPropagation();
                 hideAll();
                 return;
             }
             if (e.altKey && e.key === 'ArrowLeft') {
                 e.preventDefault();
+                e.stopPropagation();
                 goHistory(-1);
-            } else if (e.altKey && e.key === 'ArrowRight') {
+                return;
+            }
+            if (e.altKey && e.key === 'ArrowRight') {
                 e.preventDefault();
+                e.stopPropagation();
                 goHistory(1);
+                return;
+            }
+            if (window.isReaderEditableElement?.(e.target)) {
+                e.stopPropagation();
+                return;
+            }
+            const isSpaceKey = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
+            if (e.target.closest?.('button') && (isSpaceKey || e.key === 'Enter')) {
+                e.stopPropagation();
             }
         });
 
@@ -1062,6 +1075,7 @@
     function hidePanel() {
         translationRequest?.abort();
         translationRequest = null;
+        window.blurReaderFocusWithin?.(panel);
         if (panel) panel.style.display = 'none';
         standaloneMode = false;
         if (searchBar) searchBar.hidden = true;

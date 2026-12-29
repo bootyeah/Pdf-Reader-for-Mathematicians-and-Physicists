@@ -1223,12 +1223,20 @@
             dock.addEventListener(evt, e => e.stopPropagation());
         }
         dock.addEventListener('keydown', e => {
-            if (e.key === 'Escape') {
-                if (regionSelectMode) { setRegionSelectMode(false, { syncServer: true }); e.stopPropagation(); return; }
-                if (!$('pairing').hidden) { showPairingPopover(false); e.stopPropagation(); return; }
-                if (!$('result').hidden) { dismissResult(); e.stopPropagation(); }
+            if (window.isReaderEditableElement?.(e.target)) {
+                e.stopPropagation();
+                return;
             }
-            e.stopPropagation();
+            const isSpaceKey = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
+            if (e.target.closest?.('button, a') && (isSpaceKey || e.key === 'Enter')) {
+                e.stopPropagation();
+                return;
+            }
+            if (e.key === 'Escape') {
+                if (regionSelectMode) { setRegionSelectMode(false, { syncServer: true }); e.preventDefault(); e.stopPropagation(); return; }
+                if (!$('pairing').hidden) { showPairingPopover(false); e.preventDefault(); e.stopPropagation(); return; }
+                if (!$('result').hidden) { dismissResult(); e.preventDefault(); e.stopPropagation(); }
+            }
         });
 
         const q = selector => dock.querySelector(selector);
@@ -1554,6 +1562,7 @@
         syncRegionOverlayDOM();
         if (prevPage > 0) scheduleDrawPageInk(prevPage);
         if (dock) {
+            window.blurReaderFocusWithin?.(dock);
             showPairingPopover(false);
             statusToast('');
             dock.remove();
@@ -1763,7 +1772,10 @@
         dragHighlightIndices = null;
         pendingLocalSelection = null;
         syncRegionOverlayDOM();
-        if (dock) dock.remove();
+        if (dock) {
+            window.blurReaderFocusWithin?.(dock);
+            dock.remove();
+        }
         if (phone?.id) {
             phone.action('sidecar_reset');
             if (wasActive) phone.schedule();

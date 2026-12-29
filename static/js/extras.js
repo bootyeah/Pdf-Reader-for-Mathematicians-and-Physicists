@@ -818,19 +818,11 @@ els.sidecarBtn.addEventListener('click', () => toggleSidecar());
 
 // Y：打开 / 折叠无界草稿本（与 T 思维导图对称）
 window.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
     if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
-    if (e.code !== 'KeyY' && e.key !== 'y' && e.key !== 'Y') return;
-    const isEditable = (el) => Boolean(
-        el && (
-            el.tagName === 'INPUT' ||
-            el.tagName === 'TEXTAREA' ||
-            el.tagName === 'SELECT' ||
-            el.isContentEditable ||
-            el.closest?.('[contenteditable="true"]')
-        )
-    );
-    if (isEditable(e.target) || isEditable(document.activeElement)) return;
+    if (window.isReaderTypingEvent?.(e)) return;
+    const matchKey = window.matchReaderKey || ((ev, code, ...keys) => (code && ev.code === code) || keys.includes(String(ev.key || '').toLowerCase()));
+    if (!matchKey(e, 'KeyY', 'y')) return;
     e.preventDefault();
     e.stopPropagation();
     toggleSidecar();
@@ -926,21 +918,24 @@ els.handToolBtn.addEventListener('click', () => {
 
 state.handDrag.isSpaceDown = false;
 window.addEventListener('keydown', (e) => {
-    // 当焦点不在输入框时，按空格键触发
-    if ((e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') && e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA' && !e.target.isContentEditable) {
+    // 当焦点不在文本输入框时，按空格键触发
+    const isTyping = window.isReaderTypingEvent
+        ? window.isReaderTypingEvent(e)
+        : Boolean(e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable));
+    if ((e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') && !isTyping) {
         if (state.handDrag.isSpaceDown) {
             e.preventDefault();
             return;
         }
-        // 如果当前交互发生在副阅读器小窗、白板、导图或对话/视频悬浮窗内，不劫持主阅读器状态
+        // 如果当前交互发生在未折叠的副阅读器小窗、白板、导图或对话/视频悬浮窗内，不劫持主阅读器状态
         const companionPanel = document.getElementById('companion-pdf-panel');
-        if (companionPanel && !companionPanel.hidden) {
+        if (companionPanel && !companionPanel.hidden && !companionPanel.classList.contains('cp-collapsed')) {
             if (e.target.closest?.('#companion-pdf-panel') || companionPanel.contains(document.activeElement) || companionPanel.matches?.(':hover')) {
                 return;
             }
         }
         const whiteboardPanel = document.getElementById('handwriting-whiteboard');
-        if (whiteboardPanel && !whiteboardPanel.hidden) {
+        if (whiteboardPanel && !whiteboardPanel.hidden && !whiteboardPanel.classList.contains('collapsed')) {
             if (e.target.closest?.('#handwriting-whiteboard') || whiteboardPanel.contains(document.activeElement) || whiteboardPanel.matches?.(':hover')) {
                 return;
             }
@@ -953,7 +948,8 @@ window.addEventListener('keydown', (e) => {
         }
         for (const sel of ['#ds-chat-panel', '#video-panel', '#formula-input-panel', '#sidecar-hw-dock']) {
             const panelEl = document.querySelector(sel);
-            if (panelEl && panelEl.style.display !== 'none' && !panelEl.classList.contains('hidden')) {
+            if (panelEl && !panelEl.hidden && panelEl.style.display !== 'none' &&
+                !panelEl.classList.contains('hidden') && !panelEl.classList.contains('is-collapsed')) {
                 if (e.target.closest?.(sel) || panelEl.contains(document.activeElement) || panelEl.matches?.(':hover')) {
                     return;
                 }
@@ -1010,6 +1006,8 @@ function canGrabViewer(target) {
 
 window.addEventListener('mousedown', e => {
     if ((e.button !== 0 && e.button !== 1) || !canGrabViewer(e.target)) return;
+    // preventDefault 会阻止浏览器失焦，主动释放停留在侧栏/浮窗/导图/输入框里的焦点。
+    window.blurReaderFocusWithin?.();
     e.preventDefault();
     e.stopPropagation();
     const drag = state.handDrag;

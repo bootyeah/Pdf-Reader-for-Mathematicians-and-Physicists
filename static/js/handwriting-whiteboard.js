@@ -167,6 +167,7 @@
     }
     function hide() {
         if (!panel) return;
+        window.blurReaderFocusWithin?.(panel);
         save(); panel.hidden = true;
         phone.schedule();
         setPureMode(false);
@@ -181,6 +182,7 @@
         };
         if (!collapsed && rect.height > 42) expandedHeight = rect.height;
         collapsed = !collapsed; panel.classList.toggle('collapsed', collapsed);
+        if (collapsed) window.blurReaderFocusWithin?.(panel);
         panel.classList.toggle('wb-pure-mode', pureMode && !collapsed);
         const maxH = Math.max(42, innerHeight - 88);
         const targetH = collapsed ? 42 : Math.max(Math.min(MIN_H, maxH), Math.min(expandedHeight, maxH));
@@ -214,11 +216,11 @@
     }
     // 白板显示时按 V 折叠/展开；输入文字、组合快捷键和长按不受影响。
     document.addEventListener('keydown', e => {
-        if (!panel || panel.hidden || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (!panel || panel.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
         if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
-        if (e.code !== 'KeyV' && e.key.toLowerCase() !== 'v') return;
-        const isEditing = el => el && (el.isContentEditable || el.closest?.('[contenteditable="true"]') || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-        if (isEditing(e.target) || isEditing(document.activeElement)) return;
+        if (window.isReaderTypingEvent?.(e)) return;
+        const matchKey = window.matchReaderKey || ((ev, code, ...keys) => (code && ev.code === code) || keys.includes(String(ev.key || '').toLowerCase()));
+        if (!matchKey(e, 'KeyV', 'v')) return;
         e.preventDefault(); e.stopImmediatePropagation();
         if (!e.repeat) toggleCollapsed();
     }, true);
@@ -610,8 +612,21 @@
             window.FloatingWindowLayers?.resetViewportBase(panel);
             save();
         });
-        // 快捷键支持：Esc 关闭配对、结果或纯白板模式，Ctrl+Enter 快捷触发识别，Ctrl+C 复制画板图片
+        // 快捷键支持：Esc 关闭配对、结果或纯白板模式，Ctrl+Enter 快捷触发识别，Ctrl+C 复制画板图片；
+        // 未消费的全局快捷键继续冒泡给主阅读器，避免点击白板按钮后锁死全局快捷键。
         panel.addEventListener('keydown', e => {
+            const isEditing = el => window.isReaderEditableElement
+                ? window.isReaderEditableElement(el)
+                : Boolean(el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)));
+            if (isEditing(e.target)) {
+                e.stopPropagation();
+                return;
+            }
+            const isSpaceKey = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
+            if (e.target.closest?.('button, [role="button"]') && (isSpaceKey || e.key === 'Enter')) {
+                e.stopPropagation();
+                return;
+            }
             if (e.key === 'Escape') {
                 if (!$('pairing').hidden) { pairing(false); e.stopPropagation(); return; }
                 if (!$('result').hidden) { showResult(false); e.stopPropagation(); return; }
@@ -620,16 +635,15 @@
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                 if (!$('recognize').disabled) { $('recognize').click(); e.preventDefault(); e.stopPropagation(); }
             }
-            if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
-                const isEditing = el => el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-                if (!isEditing(e.target) && !isEditing(document.activeElement) && !window.getSelection()?.toString()) {
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (window.matchReaderKey ? window.matchReaderKey(e, 'KeyC', 'c') : e.key.toLowerCase() === 'c')) {
+                if (!isEditing(document.activeElement) && !window.getSelection()?.toString()) {
                     e.preventDefault(); e.stopPropagation();
                     copyBoardImage();
                 }
             }
         });
-        // 窗口内操作不穿透到 PDF 的批注、快捷键和外部点击逻辑。
-        for (const event of ['click', 'mousedown', 'pointerdown', 'keydown', 'keyup', 'wheel']) panel.addEventListener(event, e => e.stopPropagation());
+        // 指针与滚轮操作不穿透到 PDF 的批注和外部点击逻辑；键盘事件按需由上方处理器精确隔离，不再一刀切吞掉全局快捷键和 keyup。
+        for (const event of ['click', 'mousedown', 'pointerdown', 'wheel']) panel.addEventListener(event, e => e.stopPropagation());
         new ResizeObserver(entries => {
             if (!panel.hidden) {
                 const w = entries[0]?.borderBoxSize?.[0]?.inlineSize;

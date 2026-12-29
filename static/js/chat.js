@@ -2090,19 +2090,11 @@
                 hidePanel();
                 return;
             }
-            if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+            if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
             if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
-            if (e.code !== 'KeyD' && String(e.key || '').toLowerCase() !== 'd') return;
-            const isEditable = function (el) {
-                return Boolean(el && (
-                    el.tagName === 'INPUT' ||
-                    el.tagName === 'TEXTAREA' ||
-                    el.tagName === 'SELECT' ||
-                    el.isContentEditable ||
-                    (el.closest && el.closest('[contenteditable="true"]'))
-                ));
-            };
-            if (isEditable(e.target) || isEditable(document.activeElement)) return;
+            if (window.isReaderTypingEvent?.(e)) return;
+            const matchKey = window.matchReaderKey || ((ev, code, ...keys) => (code && ev.code === code) || keys.includes(String(ev.key || '').toLowerCase()));
+            if (!matchKey(e, 'KeyD', 'd')) return;
             e.preventDefault();
             e.stopPropagation();
             togglePanel({ focusInput: false });
@@ -3997,13 +3989,14 @@
         }
         syncToolbarButton(true);
         if (focusInput) {
-            setTimeout(function () { if (inputEl) inputEl.focus(); }, 30);
+            setTimeout(function () { if (panelVisible && inputEl) inputEl.focus(); }, 30);
         }
     }
 
     function hidePanel() {
         if (cropModalOpen) closeImageCropModal();
         if (pdfPickerOpen) closePdfPicker();
+        window.blurReaderFocusWithin?.(panel);
         if (panel) panel.style.display = 'none';
         panelVisible = false;
         syncToolbarButton(false);

@@ -2234,9 +2234,10 @@
 
         // Esc 下方的反引号/波浪号物理键（数字 1 左侧 · 键）：默认按下时仅进入全屏；松开切换钮后在全屏下再按可退出全屏。
         window.addEventListener('keydown', e => {
-            if (e.code !== 'Backquote' || e.repeat || e.defaultPrevented || e.isComposing ||
+            if (e.code !== 'Backquote' || e.repeat || e.defaultPrevented ||
                 e.ctrlKey || e.metaKey || e.altKey) return;
-            if (e.target && (e.target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName))) return;
+            if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
+            if (window.isReaderTypingEvent?.(e)) return;
             const enterOnly = backquoteFullscreenToggle?.getAttribute('aria-pressed') !== 'false';
             if (document.fullscreenElement) {
                 if (enterOnly) return;

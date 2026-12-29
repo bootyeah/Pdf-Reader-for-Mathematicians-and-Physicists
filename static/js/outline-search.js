@@ -185,6 +185,7 @@
                 // 图标优雅翻转
                 icon.classList.add('rotate-180');
             } else {
+                window.blurReaderFocusWithin?.(panel);
                 // 丝滑收起：开启隐身，轻微上浮并微缩，阻断点击
                 panel.classList.remove('opacity-100', 'visible', 'scale-y-100', 'translate-y-0', 'pointer-events-auto');
                 panel.classList.add('opacity-0', 'invisible', 'scale-y-95', '-translate-y-3', 'pointer-events-none');
@@ -231,6 +232,7 @@
                 panel.classList.add('opacity-100', 'visible', 'scale-y-100', 'translate-y-0', 'pointer-events-auto');
                 icon?.classList.add('rotate-180');
             } else {
+                window.blurReaderFocusWithin?.(panel);
                 if (currentTimeIntervalId !== null) {
                     clearInterval(currentTimeIntervalId);
                     currentTimeIntervalId = null;
@@ -377,11 +379,26 @@
             });
             els.timePanel.addEventListener('click', (e) => e.stopPropagation());
             els.timePanel.addEventListener('keydown', (e) => {
-                e.stopPropagation();
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    toggleTimePanel(false);
+                    return;
+                }
                 if (e.key === 'Enter' && e.target === els.countdownSlider) {
                     e.preventDefault();
+                    e.stopPropagation();
                     countdownRemainingSec = readConfiguredCountdownSec();
                     if (!countdownRunning) toggleCountdownStartPause();
+                    return;
+                }
+                if (e.target === els.countdownSlider && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
+                    e.stopPropagation();
+                    return;
+                }
+                const isSpaceKey = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
+                if (e.target.closest?.('button') && (isSpaceKey || e.key === 'Enter')) {
+                    e.stopPropagation();
                 }
             });
             els.countdownSlider?.addEventListener('input', syncCountdownFromSlider);
@@ -467,6 +484,7 @@
                 els.searchBar.classList.remove('hidden');
                 els.searchInput.focus();
             } else {
+                window.blurReaderFocusWithin?.(els.searchBar);
                 els.searchBar.classList.add('hidden');
                 clearSearchHighlights();
                 if (state.searchAbortController) state.searchAbortController.abort();

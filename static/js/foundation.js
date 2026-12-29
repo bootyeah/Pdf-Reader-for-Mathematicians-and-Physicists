@@ -315,6 +315,53 @@
         }
         window.isReaderModalOrOverlayBlockingKeys = isReaderModalOrOverlayBlockingKeys;
 
+        // 统一快捷键辅助函数：区分真正的文本输入控件（排除颜色/滑块/按钮等非文本 input）、
+        // 支持物理键码 e.code 兜底以免疫 Windows 中文输入法残留态（keyCode === 229），
+        // 并在弹窗/面板关闭或折叠时主动释放焦点。
+        const NON_TEXT_INPUT_TYPES = new Set([
+            'button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'
+        ]);
+
+        function isReaderEditableElement(el) {
+            if (!el || el.nodeType !== 1) return false;
+            const tag = el.tagName;
+            if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+            if (tag === 'INPUT') {
+                const type = String(el.type || 'text').toLowerCase();
+                return !NON_TEXT_INPUT_TYPES.has(type);
+            }
+            if (el.isContentEditable) return true;
+            return Boolean(el.closest && el.closest('[contenteditable="true"]'));
+        }
+        window.isReaderEditableElement = isReaderEditableElement;
+
+        function isReaderTypingEvent(e) {
+            return isReaderEditableElement(e?.target) || isReaderEditableElement(document.activeElement);
+        }
+        window.isReaderTypingEvent = isReaderTypingEvent;
+
+        function matchReaderKey(e, code, ...keys) {
+            if (!e) return false;
+            if (code && e.code === code) return true;
+            const k = String(e.key || '').toLowerCase();
+            return keys.some(candidate => k === candidate);
+        }
+        window.matchReaderKey = matchReaderKey;
+
+        function blurReaderFocusWithin(container) {
+            const active = document.activeElement;
+            if (!active || active === document.body || active === document.documentElement) return false;
+            if (container && !(container === active || (typeof container.contains === 'function' && container.contains(active)))) {
+                return false;
+            }
+            if (typeof active.blur === 'function') {
+                try { active.blur(); } catch (_) {}
+                return true;
+            }
+            return false;
+        }
+        window.blurReaderFocusWithin = blurReaderFocusWithin;
+
         // 无界草稿本右边界统一阈值（供渲染、复制、侧边栏跳转与手写映射共享）
         const SIDECAR_X_MIN = 0.98;
         window.SIDECAR_X_MIN = SIDECAR_X_MIN;

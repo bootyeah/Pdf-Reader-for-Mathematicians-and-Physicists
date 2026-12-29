@@ -550,6 +550,7 @@
             currentScaleMode = normalizeScale(val);
             applyZoom();
             saveState();
+            panel.focus({ preventScroll: true });
         });
 
         zoomInBtn.addEventListener('click', e => {
@@ -667,19 +668,41 @@
             e.stopPropagation();
         }, { passive: false });
 
-        // 专属快捷键支持（当小窗处于激活或有焦点时生效）
+        // 专属快捷键支持（当小窗处于激活或有焦点时生效；未消费的主阅读器全局快捷键继续向上冒泡）
         panel.addEventListener('keydown', e => {
-            // 所有小窗按键都在此结束冒泡；复制、选择和输入仍由浏览器处理。
-            e.stopPropagation();
-            const isInput = e.target && (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable);
-            if (e.isComposing) return;
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                if (isInput) {
+            const isInput = window.isReaderEditableElement
+                ? window.isReaderEditableElement(e.target)
+                : Boolean(e.target && (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable));
+            const matchKey = window.matchReaderKey || ((ev, code, ...keys) => (code && ev.code === code) || keys.includes(String(ev.key || '').toLowerCase()));
+            if (isInput) {
+                if (e.isComposing || e.keyCode === 229) {
+                    e.stopPropagation();
+                    return;
+                }
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
                     pageInput.value = currentPage;
                     panel.focus({ preventScroll: true });
                     return;
                 }
+                e.stopPropagation();
+                return;
+            }
+            const isSpaceKey = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
+            if (e.target.closest('button') && (isSpaceKey || e.key === 'Enter')) {
+                if (isSpaceKey && !isCollapsed && viewportEl?.matches?.(':hover')) {
+                    e.target.blur();
+                    panel.focus({ preventScroll: true });
+                } else {
+                    e.stopPropagation();
+                    return;
+                }
+            }
+            if (e.key === 'Escape') {
+                if (isCollapsed) return;
+                e.preventDefault();
+                e.stopPropagation();
                 if (!outlineDrawer.hidden) {
                     toggleOutline(false);
                     return;
@@ -691,41 +714,36 @@
                 hide();
                 return;
             }
-            if (isInput) return;
-            const isSpaceKey = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
-            if (e.target.closest('button') && (isSpaceKey || e.key === 'Enter')) {
-                if (isSpaceKey && viewportEl?.matches?.(':hover')) {
-                    e.target.blur();
-                    panel.focus({ preventScroll: true });
-                } else {
-                    return;
-                }
-            }
-            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && matchKey(e, 'KeyO', 'o')) {
                 e.preventDefault();
+                e.stopPropagation();
                 openFilePicker();
                 return;
             }
-            if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'KeyP' || e.key.toLowerCase() === 'p')) {
+            if (!e.ctrlKey && !e.metaKey && !e.altKey && matchKey(e, 'KeyP', 'p')) {
                 e.preventDefault();
                 e.stopPropagation();
                 if (!e.repeat) toggleCollapsed();
                 return;
             }
+            if (isCollapsed) return;
             if (isSpaceKey) {
                 e.preventDefault();
                 e.stopPropagation();
-                if (!isCollapsed && companionDoc && !isSpaceDown) {
+                if (companionDoc && !isSpaceDown) {
                     isSpaceDown = true;
                     updateHandCursor();
                 }
                 return;
             }
             // 保留文字选择的 Shift+方向键与浏览器的复制等组合键。
-            if (e.shiftKey && e.key.startsWith('Arrow')) return;
+            if (e.shiftKey && e.key.startsWith('Arrow')) {
+                e.stopPropagation();
+                return;
+            }
             if ((e.ctrlKey || e.metaKey) && !['=', '+', '-', '_', '0'].includes(e.key)) return;
             if (e.altKey && !['ArrowUp', 'ArrowDown'].includes(e.key)) return;
-            if (isCollapsed || !companionDoc) return;
+            if (!companionDoc) return;
 
             if (e.key === 'PageUp' || (e.altKey && e.key === 'ArrowUp') || e.key === 'ArrowLeft') {
                 e.preventDefault();
@@ -783,8 +801,10 @@
         // 全局空格与失焦监听：与主阅读器体验保持一致，按下空格随时在副窗口抓手拖拽
         window.addEventListener('keydown', e => {
             if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
-                if (!isOpen || !panel || panel.hidden) return;
-                const isInput = e.target && (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable);
+                if (!isOpen || !panel || panel.hidden || isCollapsed) return;
+                const isInput = window.isReaderTypingEvent
+                    ? window.isReaderTypingEvent(e)
+                    : Boolean(e.target && (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable));
                 if (isInput) return;
                 const isOverPanel = panel.contains(document.activeElement) ||
                                     panel.contains(e.target) ||
@@ -1982,6 +2002,7 @@
         const maxBottom = isDocked ? dockBottom : Math.max(40, window.innerHeight - 8);
 
         if (isCollapsed) {
+            window.blurReaderFocusWithin?.(panel);
             if (handDrag.isDragging) endHandDrag();
             isSpaceDown = false;
             updateHandCursor();
@@ -2151,6 +2172,7 @@
         endHandDrag();
         window.resetPdfHandDrag?.();
         const hadFocus = panel.contains(document.activeElement);
+        window.blurReaderFocusWithin?.(panel);
         panel.hidden = true;
         isOpen = false;
         panel.classList.remove('cp-focused');
@@ -2229,7 +2251,7 @@
 
     // 在惰性创建 DOM 之前绑定，首次按 F10 也能打开窗口。
     window.addEventListener('keydown', e => {
-        if (e.key !== 'F10' || e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+        if ((e.key !== 'F10' && e.code !== 'F10') || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
         e.preventDefault();
         e.stopPropagation();
         toggle();
@@ -2237,12 +2259,18 @@
 
     // 小窗显示时按 P 快捷键折叠/展开；输入文字、组合快捷键（如 Ctrl+P 打印）、思维导图焦点和长按不受影响。
     document.addEventListener('keydown', e => {
-        if (!isOpen || !panel || panel.hidden || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (!isOpen || !panel || panel.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
         if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
-        if (e.code !== 'KeyP' && e.key.toLowerCase() !== 'p') return;
-        const isEditing = el => el && (el.isContentEditable || el.closest?.('[contenteditable="true"]') || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
-        if (isEditing(e.target) || isEditing(document.activeElement)) return;
-        const inMindmap = el => el?.closest?.('#mindmap-panel, #mm-popover-dialog, #mm-context-menu');
+        if (window.isReaderTypingEvent?.(e)) return;
+        const matchKey = window.matchReaderKey || ((ev, code, ...keys) => (code && ev.code === code) || keys.includes(String(ev.key || '').toLowerCase()));
+        if (!matchKey(e, 'KeyP', 'p')) return;
+        const mmPanel = document.getElementById('mindmap-panel');
+        const inMindmap = el => Boolean(
+            el && (
+                (mmPanel && !mmPanel.classList.contains('hidden') && mmPanel.contains(el)) ||
+                el.closest?.('#mm-popover-dialog, #mm-context-menu')
+            )
+        );
         if (inMindmap(e.target) || inMindmap(document.activeElement)) return;
         e.preventDefault();
         e.stopImmediatePropagation();

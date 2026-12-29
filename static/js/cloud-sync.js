@@ -882,6 +882,7 @@
                 if (info.reachable === false) probeReachability(true).then(ok => { if (ok) refreshPanel(true); });
             }
             function closePanel() {
+                window.blurReaderFocusWithin?.(dom.panel);
                 dom.panel?.classList.add('hidden');
             }
 

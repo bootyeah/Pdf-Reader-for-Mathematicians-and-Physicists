@@ -101,6 +101,7 @@
             // 🚀 【阶段二/三：多阶段复杂图形拦截器 (自由高亮块 & 自由跨行括号)】
             if (['free-parenthesis', 'highlight-block'].includes(state.currentTool) && state.drawingArrow.isDrawing) {
                 if (!e.target.closest('.page-wrapper') && !e.target.closest('#viewer-container')) return;
+                window.blurReaderFocusWithin?.();
                 e.preventDefault();
                 if (typeof ensureAnnotationLayer === 'function') ensureAnnotationLayer(state.drawingArrow.pageNum);
                 const rect = state.drawingArrow.pageWrapper.getBoundingClientRect();
@@ -186,6 +187,8 @@
             if (['arrow', 'brace', 'line', 'rect', 'implies', 'equivalence', 'highlight-block', 'free-parenthesis'].includes(state.currentTool)) {
                 const wrapper = e.target.closest('.page-wrapper');
                 if (!wrapper) return;
+                // preventDefault 会阻止浏览器失焦，主动释放停留在侧栏/浮窗/导图/输入框里的焦点。
+                window.blurReaderFocusWithin?.();
                 e.preventDefault();
                 // ⚠️ 先用 wrapper 的 client rect 对齐批注层，再取坐标：批注层若还挂着上一次
                 // 缩放的临时 transform，拖拽预览就会画进一个被缩放过的坐标系里，表现为
@@ -1435,6 +1438,9 @@
             if (!state.toolbarCollapsed && state.pageHudHidden) {
                 setPageHudHidden(false);
             }
+            if (state.toolbarCollapsed) {
+                window.blurReaderFocusWithin?.(document.getElementById('main-toolbar'));
+            }
             state.toolbarTransitioning = true;
             document.body.classList.toggle('toolbar-collapsed', state.toolbarCollapsed);
             if (els.toggleToolbarBtn) {
@@ -1689,19 +1695,10 @@
         scheduleToolbarLayoutSync();
 
         document.addEventListener('keydown', (e) => {
-            if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
+            if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
             if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
+            if (window.isReaderTypingEvent?.(e)) return;
             if (e.code === 'Minus' || ((e.key === '-' || e.key === '_') && e.code !== 'NumpadSubtract')) {
-                const isEditable = (el) => Boolean(
-                    el && (
-                        el.tagName === 'INPUT' ||
-                        el.tagName === 'TEXTAREA' ||
-                        el.tagName === 'SELECT' ||
-                        el.isContentEditable ||
-                        el.closest?.('[contenteditable="true"]')
-                    )
-                );
-                if (isEditable(e.target) || isEditable(document.activeElement)) return;
                 e.preventDefault();
                 handleMinusCollapseShortcut();
             }
