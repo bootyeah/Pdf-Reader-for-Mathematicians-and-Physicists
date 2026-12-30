@@ -575,13 +575,25 @@
             return `\\documentclass[border=4pt, tikz]{standalone}\n${ctexPackage}${packagesStr}\n${tikzLibsStr}\n${pgfLibsStr}\n\\begin{document}\n${body}\n\\end{document}`;
         }
 
-        // 在一段文本里找出所有 TikZ 环境：返回 [{start, end, env, code, complete}]（按出现顺序）。
-        // allowIncomplete=true（流式输出）时，末尾那个「开了头还没收尾」的块也会返回，
-        // 调用方据此先摆占位符，等它闭合再交给引擎；false 时未闭合的块直接不算数。
-        function scanTikzBlocks(text, allowIncomplete) {
-            const src = String(text == null ? '' : text);
+        const TIKZ_FENCE_LANG_RE = /^(?:tikz|latex|tex|tikzpicture)?$/i;
+
+        // 判断围栏体内除单个 TikZ 环境外是否仅含空白、注释或常见 LaTeX 导言/文档外壳
+        function isCleanTikzFenceExterior(text) {
+            if (!text) return true;
+            const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+            for (let i = 0; i < lines.length; i++) {
+                const trimmed = lines[i].trim();
+                if (!trimmed || trimmed.startsWith('%')) continue;
+                if (/^\\(?:documentclass|usepackage|usetikzlibrary|usepgfplotslibrary|pgfplotsset|tikzset)(?:\[[^\]]*\])?\{[^}]*\}\s*(?:%.*)?$/.test(trimmed)) continue;
+                if (/^\\(?:begin|end)\{document\}\s*(?:%.*)?$/.test(trimmed)) continue;
+                return false;
+            }
+            return true;
+        }
+
+        function scanBareTikzBlocks(src, allowIncomplete, envPattern) {
             const blocks = [];
-            const openRe = new RegExp('\\\\begin\\{(' + tikzEnvPattern() + ')\\}', 'g');
+            const openRe = new RegExp('\\\\begin\\{(' + envPattern + ')\\}', 'g');
             let m;
             while ((m = openRe.exec(src)) !== null) {
                 const env = m[1];
@@ -599,6 +611,96 @@
                     break;
                 }
             }
+            return blocks;
+        }
+
+        // 在一段文本（或 HTML）里找出所有 TikZ 块：兼容裸写 \begin{tikzpicture}...\end{tikzpicture}
+        // 与 AI 对话常见的 ```tikz / ```latex / ``` 围栏包裹；返回 [{start, end, env, code, complete, fenced?}]。
+        function scanTikzBlocks(text, allowIncomplete, opts) {
+            const src = String(text == null ? '' : text);
+            const htmlMode = Boolean(opts && opts.htmlMode);
+            const envPattern = tikzEnvPattern();
+            const hasFenceHint = src.indexOf('```') !== -1 || src.indexOf('~~~') !== -1;
+            if (!hasFenceHint) {
+                return scanBareTikzBlocks(src, allowIncomplete, envPattern);
+            }
+
+            // 逐个识别围栏块（绝不跨围栏闭合行匹配），命中有效 TikZ 围栏时用整个围栏区间替换，其余段走裸块扫描。
+            const blocks = [];
+            const len = src.length;
+            let cursor = 0;
+
+            const pushBareRange = (rangeStart, rangeEnd) => {
+                if (rangeStart >= rangeEnd) return;
+                const sub = scanBareTikzBlocks(src.slice(rangeStart, rangeEnd), allowIncomplete, envPattern);
+                for (let k = 0; k < sub.length; k++) {
+                    blocks.push({
+                        start: rangeStart + sub[k].start,
+                        end: rangeStart + sub[k].end,
+                        env: sub[k].env,
+                        code: sub[k].code,
+                        complete: sub[k].complete
+                    });
+                }
+            };
+
+            const fenceOpenRe = htmlMode
+                ? /(?:^|\r?\n|>)([ \t]*)(```|~~~)[ \t]*([^\r\n<]*)[ \t]*\r?\n/g
+                : /(?:^|\r?\n)([ \t]*)(```|~~~)[ \t]*([^\r\n]*)[ \t]*\r?\n/g;
+
+            let fm;
+            while ((fm = fenceOpenRe.exec(src)) !== null) {
+                const fullPrefix = fm[0];
+                let fenceStart = fm.index;
+                if (fullPrefix.startsWith('\r\n')) fenceStart += 2;
+                else if (fullPrefix.startsWith('\n') || (htmlMode && fullPrefix.startsWith('>'))) fenceStart += 1;
+                if (fenceStart < cursor) continue;
+
+                const marker = fm[2];
+                const lang = (fm[3] || '').trim();
+                const bodyStart = fm.index + fullPrefix.length;
+
+                // 寻找紧随其后的第一个闭合围栏行
+                const closeRe = htmlMode
+                    ? new RegExp('(?:^|\\r?\\n)[ \\t]*' + marker + '[ \\t]*(?=$|\\r?\\n|<)', 'g')
+                    : new RegExp('(?:^|\\r?\\n)[ \\t]*' + marker + '[ \\t]*(?=$|\\r?\\n)', 'g');
+                closeRe.lastIndex = bodyStart;
+                const cm = closeRe.exec(src);
+                if (!cm) continue;
+
+                const bodyEnd = cm.index;
+                const fenceEnd = cm.index + cm[0].length;
+                if (!TIKZ_FENCE_LANG_RE.test(lang)) {
+                    // 非 TikZ 语言围栏（如 ```js），原样跳过以免误解析其中的示例文本
+                    pushBareRange(cursor, fenceStart);
+                    cursor = fenceEnd;
+                    fenceOpenRe.lastIndex = fenceEnd;
+                    continue;
+                }
+
+                const bodyRaw = src.slice(bodyStart, bodyEnd);
+                const innerBlocks = scanBareTikzBlocks(bodyRaw, false, envPattern);
+                if (innerBlocks.length === 1) {
+                    const b = innerBlocks[0];
+                    const beforeClean = isCleanTikzFenceExterior(bodyRaw.slice(0, b.start));
+                    const afterClean = isCleanTikzFenceExterior(bodyRaw.slice(b.end));
+                    if (beforeClean && afterClean) {
+                        pushBareRange(cursor, fenceStart);
+                        blocks.push({
+                            start: fenceStart,
+                            end: fenceEnd,
+                            env: b.env,
+                            code: b.code,
+                            complete: true,
+                            fenced: true
+                        });
+                        cursor = fenceEnd;
+                        fenceOpenRe.lastIndex = fenceEnd;
+                    }
+                }
+            }
+
+            pushBareRange(cursor, len);
             return blocks;
         }
 
@@ -1182,26 +1284,42 @@
         window.renderCachedKatexHtml = renderCachedKatexHtml;
         window.renderMathInElementCached = renderMathInElementCached;
 
-        function renderLatex(element, anno = null, pageNum = null) {
+        function renderLatex(element, anno = null, pageNum = null, opts = null) {
             if (element.classList.contains('text-annotation')) {
                 textAnnotationSources.set(element, (anno?.text || '').replace(/\r\n?/g, '\n'));
                 textAnnotationRenderVersion++;
             }
+            if (!opts?.markdownApplied
+                && !element.classList.contains('text-placeholder')
+                && !element.classList.contains('is-empty')
+                && window.AnnotationMarkdown) {
+                const rawSource = element.textContent || '';
+                if (window.AnnotationMarkdown.mayHaveMarkdownSyntax(rawSource)) {
+                    const mdRes = window.AnnotationMarkdown.renderSourceToHtmlResult(rawSource, { includeSourceMap: true });
+                    if (mdRes.hasMarkdown) {
+                        element.innerHTML = mdRes.html;
+                    }
+                }
+            }
             const graphicScale = textResizeDataMap.get(element)?.scale || 1;
-            const envs = LATEX_CONFIG.environments.join('|');
-            const tikzRegex = new RegExp("\\\\begin\\{(" + envs + ")\\}[\\s\\S]*?\\\\end\\{\\1\\}", 'g');
-            
-            const tikzMatches = element.innerHTML.match(tikzRegex);
-            if (tikzMatches) {
-                element.innerHTML = element.innerHTML.replace(tikzRegex, (match) => {
-                    const cleanTikz = match.replace(/<br\s*\/?>/gi, '\n')
+            const currentHtml = element.innerHTML;
+            const tikzBlocks = currentHtml.includes('\\begin{')
+                ? scanTikzBlocks(currentHtml, false, { htmlMode: true })
+                : [];
+            if (tikzBlocks.length > 0) {
+                let replacedHtml = '';
+                let htmlCursor = 0;
+                for (let bIdx = 0; bIdx < tikzBlocks.length; bIdx++) {
+                    const block = tikzBlocks[bIdx];
+                    replacedHtml += currentHtml.slice(htmlCursor, block.start);
+                    const cleanTikz = block.code.replace(/<br\s*\/?>/gi, '\n')
                                            .replace(/&lt;/g, '<')
                                            .replace(/&gt;/g, '>')
                                            .replace(/&amp;/g, '&')
                                            .replace(/&quot;/g, '"')
                                            .replace(/&#0?39;/g, "'")
                                            .replace(/&nbsp;/g, ' ');
-                    const cachedAnno = tikzMatches.length === 1 ? anno : null;
+                    const cachedAnno = tikzBlocks.length === 1 ? anno : null;
                     const cacheKey = tikzCacheKey(buildStandaloneTex(cleanTikz, { extractBody: false }));
                     const cachedEntry = TIKZ_CACHE.get(cacheKey);
                     if (cachedEntry && cachedEntry.status === 'done') {
@@ -1212,19 +1330,20 @@
                     if (cachedSrc) {
                         const h = cachedHeight ? (cachedHeight / 8) + 'em' : 'auto';
                         // 🌟 压平为一行，彻底消灭渲染图片时的换行空白！
-                        return `<div class="ignored-by-katex" style="margin: ${8 * graphicScale}px 0;"><img src="${cachedSrc}" ${cachedHeight ? '' : 'data-tikz-auto-height'} style="height: ${h}; width: auto; max-width: none; display: block; margin: 0 auto; pointer-events: none;"></div>`;
+                        replacedHtml += `<div class="ignored-by-katex" style="margin: ${8 * graphicScale}px 0;"><img src="${cachedSrc}" ${cachedHeight ? '' : 'data-tikz-auto-height'} style="height: ${h}; width: auto; max-width: none; display: block; margin: 0 auto; pointer-events: none;"></div>`;
+                    } else {
+                        const id = 'tikz-' + (++tikzBoxSeq);
+                        setTimeout(() => {
+                            const targetBox = element.querySelector('#' + id);
+                            renderTikzToImg(cleanTikz, targetBox, cachedAnno, pageNum, { graphicScale });
+                        }, 20);
+                        // 🌟 占位提示符同样压平为一行
+                        replacedHtml += `<div id="${id}" class="ignored-by-katex" data-graphic-scale="${graphicScale}" style="margin: ${8 * graphicScale}px 0; text-align: center; min-height: ${40 * graphicScale}px; display: flex; justify-content: center; align-items: center; background: rgba(0,0,0,0.02); border-radius: ${4 * graphicScale}px; border: ${graphicScale}px dashed #cbd5e1;"><span class="animate-pulse text-blue-500 font-bold" style="font-size: ${12 * graphicScale}px;">[ 渲染图形中... ]</span></div>`;
                     }
-
-                    const id = 'tikz-' + (++tikzBoxSeq);
-                    
-                    setTimeout(() => {
-                        const targetBox = element.querySelector('#' + id);
-                        renderTikzToImg(cleanTikz, targetBox, cachedAnno, pageNum, { graphicScale });
-                    }, 20);
-
-                    // 🌟 占位提示符同样压平为一行
-                    return `<div id="${id}" class="ignored-by-katex" data-graphic-scale="${graphicScale}" style="margin: ${8 * graphicScale}px 0; text-align: center; min-height: ${40 * graphicScale}px; display: flex; justify-content: center; align-items: center; background: rgba(0,0,0,0.02); border-radius: ${4 * graphicScale}px; border: ${graphicScale}px dashed #cbd5e1;"><span class="animate-pulse text-blue-500 font-bold" style="font-size: ${12 * graphicScale}px;">[ 渲染图形中... ]</span></div>`;
-                });
+                    htmlCursor = block.end;
+                }
+                replacedHtml += currentHtml.slice(htmlCursor);
+                element.innerHTML = replacedHtml;
                 // 缓存可能先由对话或导图生成，尚无文本块的自然高度记录。
                 for (const img of element.querySelectorAll('img[data-tikz-auto-height]')) {
                     const setHeight = () => { img.style.height = (img.naturalHeight / 8) + 'em'; };

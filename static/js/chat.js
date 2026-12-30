@@ -554,6 +554,8 @@
                     '<span class="ds-tikz-grow"></span>' +
                     '<button type="button" class="ds-tikz-btn ds-tikz-toggle' + (open ? ' active' : '') +
                         '" title="查看 / 收起 TikZ 源码"><i class="ph ph-code"></i></button>' +
+                    '<button type="button" class="ds-tikz-btn ds-tikz-stamp" title="拍入无界草稿（仅拍入此 TikZ 图代码；未展开草稿本时自动展开）" aria-label="拍入无界草稿">' +
+                        '<i class="ph ph-hand-palm"></i></button>' +
                     '<button type="button" class="ds-tikz-btn ds-tikz-copy" title="复制 TikZ 源码">' +
                         '<i class="ph ph-copy"></i></button>' +
                 '</figcaption>' +
@@ -780,23 +782,34 @@
                 const indent = li[1].replace(/\t/g, '    ').length;
                 const depth = Math.min(3, Math.floor(indent / 2)) + 1;
                 const kind = /\d/.test(li[2]) ? 'ol' : 'ul';
+                const olNum = kind === 'ol' ? parseInt(li[2], 10) : NaN;
+                const openOlTag = function (useStart) {
+                    return (useStart && Number.isFinite(olNum) && olNum !== 1)
+                        ? '<ol start="' + olNum + '">'
+                        : '<ol>';
+                };
                 while (stack.length > depth) html += stack.pop() === 'ol' ? '</ol>' : '</ul>';
                 if (stack.length < depth) {
-                    while (stack.length < depth) { stack.push(kind); html += kind === 'ol' ? '<ol>' : '<ul>'; }
+                    while (stack.length < depth) {
+                        const isTargetDepth = stack.length === depth - 1;
+                        stack.push(kind);
+                        html += kind === 'ol' ? openOlTag(isTargetDepth) : '<ul>';
+                    }
                 } else if (stack[stack.length - 1] !== kind) {
                     html += stack.pop() === 'ol' ? '</ol>' : '</ul>';
                     stack.push(kind);
-                    html += kind === 'ol' ? '<ol>' : '<ul>';
+                    html += kind === 'ol' ? openOlTag(true) : '<ul>';
                 }
                 const text = li[3];
+                const liValAttr = (kind === 'ol' && Number.isFinite(olNum)) ? ' value="' + olNum + '"' : '';
                 // 任务列表（- [x] 已办）
                 const task = /^\[([ xX])\]\s+(.*)$/.exec(text);
                 if (task) {
-                    html += '<li class="ds-li-task" data-ds-marker="' + li[2] + '"><input type="checkbox" disabled' +
+                    html += '<li class="ds-li-task"' + liValAttr + ' data-ds-marker="' + li[2] + '"><input type="checkbox" disabled' +
                         (task[1].toLowerCase() === 'x' ? ' checked' : '') + '> ' +
                         inlineMarkdown(task[2], tk.tokens) + '</li>';
                 } else {
-                    html += '<li data-ds-marker="' + li[2] + '">' + inlineMarkdown(text, tk.tokens) + '</li>';
+                    html += '<li' + liValAttr + ' data-ds-marker="' + li[2] + '">' + inlineMarkdown(text, tk.tokens) + '</li>';
                 }
                 i++;
                 continue;
@@ -895,7 +908,13 @@
         copy.className = 'ds-message-copy';
         copy.title = '复制选中的 Markdown / LaTeX；未框选时复制完整回答（含 TikZ 源码）';
         copy.setAttribute('aria-live', 'polite');
-        copy.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i><span>复制 Markdown</span>';
+        copy.innerHTML = '<i class="ph ph-copy" aria-hidden="true"></i><span>复制</span>';
+        const stamp = document.createElement('button');
+        stamp.type = 'button';
+        stamp.className = 'ds-message-stamp';
+        stamp.title = '拍入无界草稿（框选时仅拍入选中内容；未展开草稿本时自动展开）';
+        stamp.setAttribute('aria-label', '拍入无界草稿');
+        stamp.innerHTML = '<i class="ph ph-hand-palm" aria-hidden="true"></i>';
         const edit = document.createElement('button');
         edit.type = 'button';
         edit.className = 'ds-msg-action ds-msg-edit';
@@ -908,6 +927,7 @@
         del.innerHTML = '<i class="ph ph-trash" aria-hidden="true"></i><span>删除</span>';
         // 放在气泡外：流式输出、TikZ 编译完成和历史恢复都不改动操作按钮。
         actions.appendChild(copy);
+        actions.appendChild(stamp);
         actions.appendChild(edit);
         actions.appendChild(del);
     }
@@ -1864,6 +1884,14 @@
                 if (record) copyWithFeedback(messageCopy, selected == null ? record.markdown : selected, true);
                 return;
             }
+            const messageStamp = e.target.closest && e.target.closest('.ds-message-stamp');
+            if (messageStamp) {
+                const wrap = messageStamp.closest('.ds-msg-assistant');
+                const selected = selectedMarkdown(wrap);
+                const record = paintedMessages.get(wrap.querySelector('.ds-content'));
+                if (record) stampToSidecarWithFeedback(messageStamp, selected == null ? record.markdown : selected);
+                return;
+            }
             const copy = e.target.closest && e.target.closest('.ds-code-copy');
             if (copy) {
                 const code = copy.closest('.ds-code-block').querySelector('code');
@@ -1879,6 +1907,12 @@
                 if (open) openTikzSources.add(code); else openTikzSources.delete(code);
                 if (source) source.toggleAttribute('hidden', !open);
                 tikzToggle.classList.toggle('active', open);
+                return;
+            }
+            const tikzStamp = e.target.closest && e.target.closest('.ds-tikz-stamp');
+            if (tikzStamp) {
+                const source = tikzStamp.closest('.ds-tikz').querySelector('.ds-tikz-source code');
+                stampToSidecarWithFeedback(tikzStamp, source ? source.textContent : '');
                 return;
             }
             const tikzCopy = e.target.closest && e.target.closest('.ds-tikz-copy');
@@ -1917,7 +1951,7 @@
         panel.addEventListener('contextmenu', function (e) { e.stopPropagation(); });
         panel.addEventListener('wheel', function (e) { e.stopPropagation(); }, { passive: true });
         bodyEl.addEventListener('mousedown', function (e) {
-            if (e.target.closest('.ds-message-copy, .ds-msg-action, .ds-edit-btn, .ds-edit-thumb-del, .ds-tikz-retry-btn')) { e.preventDefault(); return; }
+            if (e.target.closest('.ds-message-copy, .ds-message-stamp, .ds-tikz-stamp, .ds-msg-action, .ds-edit-btn, .ds-edit-thumb-del, .ds-tikz-retry-btn')) { e.preventDefault(); return; }
             if (e.button === 0) selectingBody = e.target.closest('.ds-content');
         });
         document.addEventListener('mouseup', function () {
@@ -2198,6 +2232,83 @@
     }
 
     let copyingText = false; // execCommand 的内部复制不经过选区 Markdown 转换
+
+    function stampToSidecarWithFeedback(button, text) {
+        const content = String(text == null ? '' : text).trim();
+        if (!content) {
+            flashHint('暂无可拍入无界草稿的内容');
+            return;
+        }
+        const rs = getReaderState();
+        if (!rs || !rs.pdfDoc) {
+            flashHint('请先在主阅读器中打开 PDF 文档');
+            return;
+        }
+        if (typeof window.stampTextAnnotation !== 'function') {
+            flashHint('拍入组件未就绪，请刷新后重试');
+            return;
+        }
+
+        const targetPageNum = getCurrentPdfPage(rs, rs.pdfDoc.numPages);
+        const wasSidecarOpen = Boolean(rs.isSidecarOpen || document.body.classList.contains('show-sidecars'));
+        if (!wasSidecarOpen && typeof window.toggleSidecar === 'function') {
+            window.toggleSidecar(true, false);
+        }
+
+        const wrapper = document.getElementById('page-wrapper-' + targetPageNum)
+            || document.querySelector('.page-wrapper[data-page-num="' + targetPageNum + '"]');
+        const container = document.getElementById('viewer-container');
+        let relX = 1.06;
+        let relY = 0.10;
+        if (wrapper && container) {
+            const wr = wrapper.getBoundingClientRect();
+            const cr = container.getBoundingClientRect();
+            const visibleTop = Math.max(wr.top, cr.top);
+            const visibleBottom = Math.min(wr.bottom, cr.bottom);
+            if (wr.height > 0 && visibleBottom > visibleTop) {
+                const anchorY = visibleTop + (visibleBottom - visibleTop) * 0.22;
+                relY = Math.max(0.05, Math.min(0.80, (anchorY - wr.top) / wr.height));
+            }
+        }
+
+        // 连续拍入多条内容时自动错开坐标，避免直接叠在同一个像素上
+        const pageList = (rs.annotations && rs.annotations[targetPageNum]) || [];
+        const isOccupied = function (cx, cy) {
+            return pageList.some(function (a) {
+                return a && a.type === 'text' && Math.abs((a.x || 0) - cx) < 0.03 && Math.abs((a.y || 0) - cy) < 0.03;
+            });
+        };
+        for (let step = 0; step < 10 && isOccupied(relX, relY); step++) {
+            relY += 0.08;
+            if (relY > 0.84) {
+                relY = 0.08 + ((step % 4) * 0.04);
+                relX = Math.min(1.62, relX + 0.16);
+            }
+        }
+
+        window.stampTextAnnotation(targetPageNum, {
+            text: content,
+            x: relX,
+            y: relY,
+            wrapper: wrapper,
+            flash: true,
+            notifySidecar: true
+        });
+
+        if (button) {
+            if (button._stampTimer) clearTimeout(button._stampTimer);
+            const original = button._stampOriginalHtml || button.innerHTML;
+            button._stampOriginalHtml = original;
+            button.innerHTML = '<i class="ph ph-check" aria-hidden="true"></i>';
+            button.classList.add('stamped');
+            button._stampTimer = setTimeout(function () {
+                button.innerHTML = original;
+                button.classList.remove('stamped');
+                button._stampTimer = 0;
+            }, 1400);
+        }
+        flashHint('已拍入第 ' + targetPageNum + ' 页无界草稿');
+    }
 
     async function copyWithFeedback(button, text, showLabel) {
         if (button.disabled) return;

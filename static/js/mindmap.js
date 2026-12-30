@@ -2103,7 +2103,7 @@
         const hint = document.createElement('div');
         hint.className = 'mm-editor-hint';
         hint.innerHTML = '<span>Shift+Enter 保存 · Enter 换行 · Esc 取消</span>';
-        hint.title = 'Tab：跳到下一个公式占位 / 无占位时添加子节点\nShift+Enter / Ctrl+Enter 保存退出；Enter 换行；支持 LaTeX 公式、TikZ 绘图与速录（mk, dm, beg, fr...）';
+        hint.title = 'Tab：跳到下一个公式占位 / 无占位时添加子节点\nShift+Enter / Ctrl+Enter 保存退出；Enter 换行；Ctrl+B 加粗、Ctrl+I 斜体、"- "/"* " 分点、"# " 标题；支持 LaTeX 公式、TikZ 绘图与速录（mk, dm, beg, fr...）';
         editorContainer.appendChild(hint);
 
         bodyEl.appendChild(editorContainer);
@@ -2131,6 +2131,11 @@
         };
         autoHeight();
         textarea.addEventListener('input', autoHeight);
+        window.AnnotationMarkdown?.bindFormatShortcuts?.(textarea, {
+            onAfterFormat: () => {
+                requestAnimationFrame(autoHeight);
+            }
+        });
 
         textarea.focus({ preventScroll: true });
         // 新建节点（占位文字）自动全选，方便直接覆盖输入；已有内容则把光标放到末尾，避免误删
@@ -2256,11 +2261,12 @@
         });
     }
 
-    function renderNodeTikz(targetEl, code) {
+    function renderNodeTikz(targetEl, code, slotEl = null) {
         const figure = document.createElement('div');
         figure.className = 'mm-tikz ignored-by-katex';
         figure.setAttribute('role', 'status');
-        targetEl.appendChild(figure);
+        if (slotEl && slotEl.parentNode) slotEl.replaceWith(figure);
+        else targetEl.appendChild(figure);
 
         const loadToken = state.loadToken;
         let attemptSeq = 0;
@@ -2347,52 +2353,85 @@
         const mayHaveTikz = Boolean(window.TikzRender && source.includes('\\begin{'));
         const blocks = mayHaveTikz ? window.TikzRender.scanTikzBlocks(source, false) : [];
         const hasMath = source.includes('$') || source.includes('\\(') || source.includes('\\[');
+        const md = window.AnnotationMarkdown;
+        const mayHaveMd = Boolean(md && md.mayHaveMarkdownSyntax(source));
 
         if (blocks.length === 0) {
             const renderMathFn = window.renderMathInElementCached || window.renderMathInElement;
-            if (!hasMath || !renderMathFn) {
+            if (!hasMath && !mayHaveMd) {
                 targetEl.textContent = source;
                 return;
             }
             const cachedHtml = _nodeContentHtmlCache.get(source);
             if (cachedHtml !== undefined) {
-                // LRU 命中：直接复用已渲染的 KaTeX HTML，跳过重复公式解析
+                // LRU 命中：直接复用已渲染的 Markdown / KaTeX HTML，跳过重复解析
                 _nodeContentHtmlCache.delete(source);
                 _nodeContentHtmlCache.set(source, cachedHtml);
                 targetEl.innerHTML = cachedHtml;
                 return;
             }
-            targetEl.textContent = source;
-            try {
-                renderMathFn(targetEl, {
-                    delimiters: [
-                        { left: '$$', right: '$$', display: true },
-                        { left: '$', right: '$', display: false },
-                        { left: '\\(', right: '\\)', display: false },
-                        { left: '\\[', right: '\\]', display: true }
-                    ],
-                    throwOnError: false,
-                    strict: false,
-                    ignoredClasses: ['ignored-by-katex']
-                });
-                if (_nodeContentHtmlCache.size >= MAX_NODE_CONTENT_CACHE) {
-                    _nodeContentHtmlCache.delete(_nodeContentHtmlCache.keys().next().value);
-                }
-                _nodeContentHtmlCache.set(source, targetEl.innerHTML);
-            } catch (err) {
-                console.warn('KaTeX render warning:', err);
+            const mdRes = mayHaveMd
+                ? md.renderSourceToHtmlResult(source, { includeSourceMap: false })
+                : { hasMarkdown: false, html: '' };
+            if (!mdRes.hasMarkdown && (!hasMath || !renderMathFn)) {
+                targetEl.textContent = source;
+                return;
             }
+            if (mdRes.hasMarkdown) {
+                targetEl.innerHTML = mdRes.html;
+            } else {
+                targetEl.textContent = source;
+            }
+            if (hasMath && renderMathFn) {
+                try {
+                    renderMathFn(targetEl, {
+                        delimiters: [
+                            { left: '$$', right: '$$', display: true },
+                            { left: '$', right: '$', display: false },
+                            { left: '\\(', right: '\\)', display: false },
+                            { left: '\\[', right: '\\]', display: true }
+                        ],
+                        throwOnError: false,
+                        strict: false,
+                        ignoredClasses: ['ignored-by-katex']
+                    });
+                } catch (err) {
+                    console.warn('KaTeX render warning:', err);
+                }
+            }
+            if (_nodeContentHtmlCache.size >= MAX_NODE_CONTENT_CACHE) {
+                _nodeContentHtmlCache.delete(_nodeContentHtmlCache.keys().next().value);
+            }
+            _nodeContentHtmlCache.set(source, targetEl.innerHTML);
             return;
         }
 
-        targetEl.innerHTML = '';
-        let offset = 0;
-        blocks.forEach(block => {
-            targetEl.appendChild(document.createTextNode(source.slice(offset, block.start)));
-            renderNodeTikz(targetEl, block.code);
-            offset = block.end;
-        });
-        targetEl.appendChild(document.createTextNode(source.slice(offset)));
+        const mdMixedRes = mayHaveMd
+            ? md.renderSourceToHtmlResult(source, {
+                includeSourceMap: false,
+                renderTikz: (_block, idx) => `<span class="mm-tikz-slot" data-mm-tikz-idx="${idx}"></span>`
+            })
+            : { hasMarkdown: false, html: '' };
+
+        if (mdMixedRes.hasMarkdown) {
+            targetEl.innerHTML = mdMixedRes.html;
+            const slots = targetEl.querySelectorAll('.mm-tikz-slot');
+            slots.forEach((slot) => {
+                const idx = Number(slot.dataset.mmTikzIdx);
+                const block = blocks[idx];
+                if (block) renderNodeTikz(targetEl, block.code, slot);
+                else slot.remove();
+            });
+        } else {
+            targetEl.innerHTML = '';
+            let offset = 0;
+            blocks.forEach(block => {
+                targetEl.appendChild(document.createTextNode(source.slice(offset, block.start)));
+                renderNodeTikz(targetEl, block.code);
+                offset = block.end;
+            });
+            targetEl.appendChild(document.createTextNode(source.slice(offset)));
+        }
 
         const renderMixedMathFn = window.renderMathInElementCached || window.renderMathInElement;
         if (hasMath && renderMixedMathFn) {

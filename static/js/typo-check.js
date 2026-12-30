@@ -291,7 +291,45 @@
                 return;
             }
             if (node.nodeType !== Node.ELEMENT_NODE) return;
-            if (node.id === 'phantom-cursor' || node.id === 'latex-preview-phantom') return;
+            if (node.id === 'phantom-cursor' || node.id === 'latex-preview-phantom' || node.dataset?.mdIgnore === '1') return;
+            if (node.classList.contains('md-empty-line') || node.classList.contains('md-trailing-empty')) {
+                const lineE = Number(node.dataset.mdE ?? node.dataset.mdS);
+                if (!Number.isNaN(lineE)) offset = lineE;
+                return;
+            }
+            if (node.classList.contains('md-heading') || node.classList.contains('md-bullet-item')) {
+                const cs = Number(node.dataset.mdCs);
+                const lineE = Number(node.dataset.mdE);
+                if (!Number.isNaN(cs)) offset = cs;
+                for (let i = 0; i < node.childNodes.length; i++) {
+                    visit(node.childNodes[i]);
+                    if (aborted) return;
+                }
+                if (!Number.isNaN(lineE)) offset = lineE;
+                return;
+            }
+            if (node.classList.contains('md-line') || node.classList.contains('md-bullet-content')) {
+                const s = Number(node.dataset.mdS);
+                const e = Number(node.dataset.mdE);
+                if (!Number.isNaN(s)) offset = s;
+                for (let i = 0; i < node.childNodes.length; i++) {
+                    visit(node.childNodes[i]);
+                    if (aborted) return;
+                }
+                if (!Number.isNaN(e)) offset = e;
+                return;
+            }
+            if (node.dataset && node.dataset.mdIs !== undefined && node.dataset.mdIe !== undefined) {
+                const outerE = Number(node.dataset.mdE);
+                const innerS = Number(node.dataset.mdIs);
+                if (!Number.isNaN(innerS)) offset = innerS;
+                for (let i = 0; i < node.childNodes.length; i++) {
+                    visit(node.childNodes[i]);
+                    if (aborted) return;
+                }
+                if (!Number.isNaN(outerE)) offset = outerE;
+                return;
+            }
             if (node.classList.contains('ignored-by-katex')) {
                 const block = tikzBlocks.find(item => item.start === offset);
                 if (!block) {

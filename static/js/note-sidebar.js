@@ -391,11 +391,23 @@
 
         // 【挂载启动引擎】
         new QuantumSnippetEngine(els.noteInput, LATEX_SNIPPETS);
+        window.AnnotationMarkdown?.bindFormatShortcuts?.(els.noteInput, {
+            onAfterFormat: () => {
+                scheduleVirtualCursorSync();
+            }
+        });
 
         
-        // 1. 上下文嗅探与幻影注入
+        // 1. 上下文嗅探、轻量 Markdown 与幻影光标注入
         function injectPhantomCursor(text, cursorIndex, idPrefix = 'phantom-cursor') {
             if (typeof text !== 'string') return '';
+            if (window.AnnotationMarkdown && typeof window.AnnotationMarkdown.renderSourceToHtml === 'function') {
+                return window.AnnotationMarkdown.renderSourceToHtml(text, {
+                    cursorIndex: typeof cursorIndex === 'number' ? cursorIndex : 0,
+                    cursorIdPrefix: idPrefix,
+                    includeSourceMap: true
+                });
+            }
             if (text.length === 0) return `<span id="${idPrefix}" style="display:inline-block;width:0;height:1em;vertical-align:middle;"></span>`;
 
             const escapeHTML = (str) => str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -526,7 +538,7 @@
                 div.classList.remove('text-placeholder');
                 div.innerHTML = nextHtml;
             }
-            renderLatex(div, anno, pageNum);
+            renderLatex(div, anno, pageNum, { markdownApplied: true });
             phantomMemo = { div, annotationId, pageNum, version: textAnnotationRenderVersion, cursor: index, text: source, injectedHtml: nextHtml };
         }
 
@@ -729,8 +741,8 @@
                             textDiv.classList.remove('text-placeholder');
                             textDiv.innerHTML = nextHtml;
                         }
-                        // 3. 调用原生的渲染引擎重新生成
-                        renderLatex(textDiv, anno, targetPage);
+                        // 3. 调用原生的渲染引擎重新生成（Markdown 已在 injectPhantomCursor 阶段渲染完毕）
+                        renderLatex(textDiv, anno, targetPage, { markdownApplied: true });
                     }
                     phantomMemo = { div: textDiv, annotationId: targetId, pageNum: targetPage, version: textAnnotationRenderVersion, cursor: cursorPos, text: newText, injectedHtml: nextHtml };
                     scheduleVirtualCursorSync();

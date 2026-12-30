@@ -185,7 +185,7 @@
                     .mm-inline-mirror-editor { white-space: pre-wrap; word-break: break-word; min-height: 28px; padding: 4px 6px; border-radius: 6px; border: 1.5px solid #3b82f6; background: #ffffff; color: #0f172a; font-size: 12.5px; line-height: 1.45; box-shadow: 0 0 0 2px rgba(59,130,246,0.18); }
                     .mm-mirror-caret { display: inline-block; width: 1.5px; height: 1.15em; background: #2563eb; vertical-align: text-bottom; margin-left: 0.5px; }
                 `;
-                return `${twText}\n${rootVars}\n${mmCss}\n${extraHoverCss}`;
+                return `${twText}\n${rootVars}\n${mmCss}\n${window.AnnotationMarkdown?.EMBEDDED_CSS || ''}\n${extraHoverCss}`;
             } catch (_) {
                 return '';
             }

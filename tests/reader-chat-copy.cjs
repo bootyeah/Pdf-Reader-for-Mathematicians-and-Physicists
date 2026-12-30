@@ -245,7 +245,7 @@ const stubChat = () => {
             document.querySelector('.ds-message-copy').click();
         });
         await page.waitForFunction(() => document.querySelector('.ds-chat-flash.show')?.textContent.includes('复制失败'));
-        assert.equal(await buttons.first().textContent(), '复制 Markdown');
+        assert.equal(await buttons.first().textContent(), '复制');
         assert.equal(await buttons.first().isEnabled(), true);
         await page.evaluate(() => { navigator.clipboard.writeText = window.__clipboardWrite; });
         await checkCopy(buttons.first(), answer + tail);

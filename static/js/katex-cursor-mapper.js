@@ -969,7 +969,87 @@
                 offset += node.length;
                 return;
             }
-            if (node.nodeType !== Node.ELEMENT_NODE || node.id === 'phantom-cursor' || node.id === 'latex-preview-phantom') return;
+            if (node.nodeType !== Node.ELEMENT_NODE
+                || node.id === 'phantom-cursor'
+                || node.id === 'latex-preview-phantom'
+                || node.dataset?.mdIgnore === '1') return;
+            if (node.classList.contains('md-empty-line') || node.classList.contains('md-trailing-empty')) {
+                const lineS = Number(node.dataset.mdS);
+                const lineE = Number(node.dataset.mdE);
+                if (!Number.isNaN(lineS)) {
+                    const rect = node.getBoundingClientRect();
+                    if (rect.height > 0) {
+                        consider(lineS, { left: rect.left, right: rect.left, top: rect.top, bottom: rect.bottom, height: rect.height });
+                    }
+                    offset = Number.isNaN(lineE) ? lineS : lineE;
+                }
+                return;
+            }
+            if (node.classList.contains('md-heading')) {
+                const cs = Number(node.dataset.mdCs);
+                const lineE = Number(node.dataset.mdE);
+                if (!Number.isNaN(cs)) offset = cs;
+                if (!Number.isNaN(cs) && cs === lineE) {
+                    const rect = node.getBoundingClientRect();
+                    if (rect.height > 0) {
+                        consider(cs, { left: rect.left, right: rect.left, top: rect.top, bottom: rect.bottom, height: rect.height });
+                    }
+                } else {
+                    node.childNodes.forEach(visit);
+                }
+                if (!Number.isNaN(lineE)) offset = lineE;
+                return;
+            }
+            if (node.classList.contains('md-bullet-item')) {
+                const cs = Number(node.dataset.mdCs);
+                const lineE = Number(node.dataset.mdE);
+                if (!Number.isNaN(cs)) offset = cs;
+                const contentEl = node.querySelector(':scope > .md-bullet-content');
+                if (contentEl && !Number.isNaN(cs) && cs === lineE) {
+                    const rect = contentEl.getBoundingClientRect();
+                    if (rect.height > 0) {
+                        consider(cs, { left: rect.left, right: rect.left, top: rect.top, bottom: rect.bottom, height: rect.height });
+                    }
+                } else {
+                    node.childNodes.forEach(visit);
+                }
+                if (!Number.isNaN(lineE)) offset = lineE;
+                return;
+            }
+            if (node.classList.contains('md-line') || node.classList.contains('md-bullet-content')) {
+                const s = Number(node.dataset.mdS);
+                const e = Number(node.dataset.mdE);
+                if (!Number.isNaN(s)) offset = s;
+                node.childNodes.forEach(visit);
+                if (!Number.isNaN(e)) offset = e;
+                return;
+            }
+            if (node.dataset && node.dataset.mdIs !== undefined && node.dataset.mdIe !== undefined) {
+                const outerS = Number(node.dataset.mdS);
+                const outerE = Number(node.dataset.mdE);
+                const innerS = Number(node.dataset.mdIs);
+                const innerE = Number(node.dataset.mdIe);
+                if (!Number.isNaN(innerS)) offset = innerS;
+                node.childNodes.forEach(visit);
+                if (!Number.isNaN(outerS) && !Number.isNaN(outerE)) {
+                    const isOutermostEmphasis = !(node.parentElement && node.parentElement.dataset && node.parentElement.dataset.mdIs !== undefined);
+                    if (isOutermostEmphasis) {
+                        const rects = node.getClientRects();
+                        if (rects.length > 0) {
+                            const firstR = rects[0];
+                            const lastR = rects[rects.length - 1];
+                            if (!node.previousSibling || node.previousSibling.nodeType !== Node.TEXT_NODE) {
+                                consider(outerS, { left: firstR.left - 4, right: firstR.left - 4, top: firstR.top, bottom: firstR.bottom, height: firstR.height });
+                            }
+                            if (!node.nextSibling || node.nextSibling.nodeType !== Node.TEXT_NODE) {
+                                consider(outerE, { left: lastR.right + 4, right: lastR.right + 4, top: lastR.top, bottom: lastR.bottom, height: lastR.height });
+                            }
+                        }
+                    }
+                    offset = outerE;
+                }
+                return;
+            }
             if (node.classList.contains('ignored-by-katex')) {
                 const block = tikzBlocks.find(item => item.start === offset);
                 if (block) {
@@ -1590,27 +1670,30 @@
         if (container.querySelector('#' + idPrefix + '-block')) return false;
         if (cursorIndex < 0 || cursorIndex > source.length) return false;
 
-        const envs = (typeof LATEX_CONFIG !== 'undefined' && Array.isArray(LATEX_CONFIG.environments) && LATEX_CONFIG.environments.length)
-            ? LATEX_CONFIG.environments.join('|')
-            : 'tikzpicture';
-        const tikzRegex = new RegExp('\\\\begin\\{(' + envs + ')\\}[\\s\\S]*?\\\\end\\{\\1\\}', 'g');
-        let match;
-        while ((match = tikzRegex.exec(source)) !== null) {
-            if (cursorIndex >= match.index && cursorIndex <= tikzRegex.lastIndex) return false;
+        const tikzBlocks = typeof scanTikzBlocks === 'function' ? scanTikzBlocks(source, false) : [];
+        for (let i = 0; i < tikzBlocks.length; i++) {
+            if (cursorIndex >= tikzBlocks[i].start && cursorIndex <= tikzBlocks[i].end) return false;
         }
+        let match;
         const phantomMathRegex = /(\$\$[\s\S]*?\$\$|\$[\s\S]*?\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\])/g;
         while ((match = phantomMathRegex.exec(source)) !== null) {
             if (cursorIndex >= match.index && cursorIndex <= phantomMathRegex.lastIndex) return false;
         }
 
         const existing = container.querySelector('#' + idPrefix);
+        if (existing && existing.parentElement && (
+            existing.parentElement.classList.contains('md-trailing-empty')
+            || existing.parentElement.classList.contains('md-empty-line')
+            || (existing.parentElement.classList.contains('md-heading') && existing.parentElement.childNodes.length === 1)
+            || (existing.parentElement.classList.contains('md-bullet-content') && existing.parentElement.childNodes.length === 1)
+        )) {
+            return false;
+        }
         if (existing) {
             const parent = existing.parentNode;
             existing.remove();
             if (parent) parent.normalize();
         }
-
-        const tikzBlocks = typeof scanTikzBlocks === 'function' ? scanTikzBlocks(source, false) : [];
         const delimiters = [['$$', '$$'], ['$', '$'], ['\\(', '\\)'], ['\\[', '\\]']];
         let offset = 0;
         let aborted = false;
@@ -1635,7 +1718,84 @@
                 return;
             }
             if (node.nodeType !== Node.ELEMENT_NODE) return;
-            if (node.id === idPrefix || node.id === idPrefix + '-block') return;
+            if (node.id === idPrefix || node.id === idPrefix + '-block' || node.dataset?.mdIgnore === '1') return;
+            if (node.classList.contains('md-empty-line') || node.classList.contains('md-trailing-empty')) {
+                const lineS = Number(node.dataset.mdS);
+                const lineE = Number(node.dataset.mdE);
+                if (Number.isNaN(lineS)) { aborted = true; return; }
+                const endVal = Number.isNaN(lineE) ? lineS : lineE;
+                if (cursorIndex >= lineS && cursorIndex <= endVal) {
+                    aborted = true;
+                    return;
+                }
+                offset = endVal;
+                return;
+            }
+            if (node.classList.contains('md-heading')) {
+                const lineS = Number(node.dataset.mdS);
+                const cs = Number(node.dataset.mdCs);
+                const lineE = Number(node.dataset.mdE);
+                if (Number.isNaN(lineS) || Number.isNaN(cs) || Number.isNaN(lineE)) { aborted = true; return; }
+                if (cursorIndex >= lineS && cursorIndex < cs) {
+                    aborted = true;
+                    return;
+                }
+                offset = cs;
+                for (let i = 0; i < node.childNodes.length; i++) {
+                    visit(node.childNodes[i]);
+                    if (aborted) return;
+                }
+                if (offset !== lineE) { aborted = true; return; }
+                return;
+            }
+            if (node.classList.contains('md-bullet-item')) {
+                const lineS = Number(node.dataset.mdS);
+                const cs = Number(node.dataset.mdCs);
+                const lineE = Number(node.dataset.mdE);
+                if (Number.isNaN(lineS) || Number.isNaN(cs) || Number.isNaN(lineE)) { aborted = true; return; }
+                if (cursorIndex >= lineS && cursorIndex < cs) {
+                    aborted = true;
+                    return;
+                }
+                offset = cs;
+                for (let i = 0; i < node.childNodes.length; i++) {
+                    visit(node.childNodes[i]);
+                    if (aborted) return;
+                }
+                if (offset !== lineE) { aborted = true; return; }
+                return;
+            }
+            if (node.classList.contains('md-line') || node.classList.contains('md-bullet-content')) {
+                const s = Number(node.dataset.mdS);
+                const e = Number(node.dataset.mdE);
+                if (Number.isNaN(s) || Number.isNaN(e)) { aborted = true; return; }
+                offset = s;
+                for (let i = 0; i < node.childNodes.length; i++) {
+                    visit(node.childNodes[i]);
+                    if (aborted) return;
+                }
+                if (offset !== e) { aborted = true; return; }
+                return;
+            }
+            if (node.dataset && node.dataset.mdIs !== undefined && node.dataset.mdIe !== undefined) {
+                const outerS = Number(node.dataset.mdS);
+                const outerE = Number(node.dataset.mdE);
+                const innerS = Number(node.dataset.mdIs);
+                const innerE = Number(node.dataset.mdIe);
+                if (offset !== outerS) { aborted = true; return; }
+                if ((cursorIndex > outerS && cursorIndex < innerS) || (cursorIndex > innerE && cursorIndex < outerE)) {
+                    aborted = true;
+                    return;
+                }
+                offset = innerS;
+                for (let i = 0; i < node.childNodes.length; i++) {
+                    visit(node.childNodes[i]);
+                    if (aborted) return;
+                }
+                if (offset !== innerE) { aborted = true; return; }
+                offset = outerE;
+                return;
+            }
             if (node.classList.contains('ignored-by-katex')) {
                 const block = tikzBlocks.find(item => item.start === offset);
                 if (!block) {

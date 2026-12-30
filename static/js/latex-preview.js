@@ -87,7 +87,7 @@
                 // 独立的幻影节点命名，避免与正文红标的清理、定位相互干扰。
                 body.innerHTML = nextInjectedHtml;
                 if (!lastText) body.appendChild(document.createTextNode('输入内容后在此预览'));
-                renderLatex(body);
+                renderLatex(body, null, null, { markdownApplied: true });
                 window.TypoChecker?.decoratePreview?.(body, lastText);
             }
             followCursor = true;

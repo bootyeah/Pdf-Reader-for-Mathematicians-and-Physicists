@@ -460,6 +460,11 @@
             // 核心拦截层
             this.textarea.addEventListener('input', (e) => {
                 if (this.isExpanding) return;
+                if (this.textarea._suppressNextSnippetInput) {
+                    this.textarea._suppressNextSnippetInput = false;
+                    this.lastValLength = this.textarea.value.length;
+                    return;
+                }
 
                 let currentVal = this.textarea.value;
                 const delta = currentVal.length - this.lastValLength;

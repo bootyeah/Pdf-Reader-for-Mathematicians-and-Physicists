@@ -401,6 +401,61 @@ body.eye-protection-mode {
         .text-annotation .katex { font-size: 1.0em; }
         .text-annotation.text-placeholder { color: #9ca3af !important; }
 
+        /* 批注 / 文本块 / 旁侧预览 / 思维导图轻量 Markdown 样式（加粗、斜体、"- "/"* " 分点、"# " 多级标题；全相对 em 单位并继承批注色） */
+        .md-bold { font-weight: 700; }
+        .md-italic { font-style: italic; }
+        .md-line { display: block; margin: 0; padding: 0; }
+        .md-trailing-empty { display: block; min-height: 0; line-height: 0; margin: 0; padding: 0; }
+        .md-trailing-empty.md-has-cursor { line-height: inherit; }
+        .md-heading {
+            display: block;
+            font-weight: 700;
+            line-height: 1.38;
+            margin: 0.28em 0 0.12em;
+            padding: 0;
+        }
+        .md-heading:first-child { margin-top: 0; }
+        .md-heading:last-child { margin-bottom: 0; }
+        .md-h1 { font-size: 1.45em; line-height: 1.32; }
+        .md-h2 { font-size: 1.28em; line-height: 1.35; }
+        .md-h3 { font-size: 1.15em; line-height: 1.38; }
+        .md-h4 { font-size: 1.06em; line-height: 1.42; }
+        .md-h5 { font-size: 1.0em; line-height: 1.45; }
+        .md-h6 { font-size: 0.94em; line-height: 1.45; opacity: 0.85; }
+        .md-bullet-item {
+            display: block;
+            position: relative;
+            margin: 0;
+            padding-left: 1.2em;
+        }
+        .md-bullet-item[data-md-indent="1"] { padding-left: 2.35em; }
+        .md-bullet-item[data-md-indent="2"] { padding-left: 3.5em; }
+        .md-bullet-item[data-md-indent="3"] { padding-left: 4.65em; }
+        .md-bullet-marker {
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 1.2em;
+            text-align: center;
+            user-select: none;
+            pointer-events: none;
+        }
+        .md-bullet-item[data-md-indent="1"] > .md-bullet-marker { left: 1.15em; }
+        .md-bullet-item[data-md-indent="2"] > .md-bullet-marker { left: 2.3em; }
+        .md-bullet-item[data-md-indent="3"] > .md-bullet-marker { left: 3.45em; }
+        .md-bullet-marker::before {
+            content: '\2022';
+            font-weight: 700;
+            opacity: 0.82;
+        }
+        .md-bullet-item[data-md-indent="1"] > .md-bullet-marker::before { content: '\25E6'; font-weight: 600; }
+        .md-bullet-item[data-md-indent="2"] > .md-bullet-marker::before { content: '\25AA'; font-size: 0.78em; }
+        .md-bullet-item[data-md-indent="3"] > .md-bullet-marker::before { content: '\25AA'; font-size: 0.78em; opacity: 0.65; }
+        .md-bullet-content {
+            display: block;
+            min-width: 0;
+        }
+
         /* TikZ 渲染失败提示与按需出现的刷新按钮 */
         .tikz-error-wrap {
             display: inline-flex;
@@ -1678,6 +1733,33 @@ body.eye-protection-mode {
         .ds-message-copy:disabled,
         .ds-msg-action:disabled { cursor: default; opacity: 0.45; }
 
+        .ds-message-stamp {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 24px;
+            height: 24px;
+            padding: 0;
+            border: 1px solid #e2e8f0;
+            border-radius: 6px;
+            background: #ffffff;
+            color: #475569;
+            font-size: 14px;
+            cursor: pointer;
+            transition: color 0.15s, background-color 0.15s, border-color 0.15s, box-shadow 0.15s;
+        }
+        .ds-message-stamp:hover {
+            background: #f8fafc;
+            color: #1e293b;
+            border-color: #cbd5e1;
+        }
+        .ds-message-stamp:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+        .ds-message-stamp.stamped {
+            background: #f0fdf4 !important;
+            border-color: #bbf7d0 !important;
+            color: #15803d !important;
+        }
+
         .ds-edit-box {
             width: 100%;
             display: flex;
@@ -1932,6 +2014,22 @@ body.eye-protection-mode {
         }
         .ds-tikz-btn:hover { background: #e2e8f0; color: #334155; }
         .ds-tikz-btn.active { background: #e0edff; color: #1d4ed8; }
+        .ds-tikz-btn.ds-tikz-stamp {
+            border: 1px solid #e2e8f0;
+            background: #ffffff;
+            color: #475569;
+            font-size: 13px;
+        }
+        .ds-tikz-btn.ds-tikz-stamp:hover {
+            background: #f8fafc;
+            color: #1e293b;
+            border-color: #cbd5e1;
+        }
+        .ds-tikz-btn.ds-tikz-stamp.stamped {
+            background: #f0fdf4 !important;
+            border-color: #bbf7d0 !important;
+            color: #15803d !important;
+        }
         .ds-tikz-source {
             margin: 0;
             padding: 8px 10px;
@@ -2681,6 +2779,17 @@ body.eye-protection-mode {
         body.eye-protection-mode .ds-edit-btn:not(.ds-edit-primary) { background: var(--reader-bg-surface); border-color: var(--reader-border-subtle); color: var(--reader-text-secondary); }
         body.eye-protection-mode .ds-message-copy:hover,
         body.eye-protection-mode .ds-msg-action:not(.ds-msg-delete):hover { background: #EFE9DD; }
+        body.eye-protection-mode .ds-message-stamp,
+        body.eye-protection-mode .ds-tikz-stamp {
+            background: var(--reader-bg-surface);
+            border-color: var(--reader-border-subtle);
+            color: var(--reader-text-secondary);
+        }
+        body.eye-protection-mode .ds-message-stamp:hover,
+        body.eye-protection-mode .ds-tikz-stamp:hover {
+            background: #EFE9DD;
+            color: var(--reader-text-primary);
+        }
 
         /* 侧栏折叠过渡微动效：固定内部子容器宽度避免折叠动画每帧触发批注文本重折行 */
         aside#sidebar {

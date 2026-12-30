@@ -541,6 +541,7 @@
                         .text-annotation{position:absolute;background-color:rgba(255,255,255,0.3);border:none;line-height:1.5;white-space:pre-wrap;word-wrap:break-word;box-sizing:border-box;border-radius:6px;box-shadow:0 1px 2px rgba(0,0,0,0.05);font-family:ui-sans-serif,system-ui,sans-serif;overflow:hidden;}
                         .text-annotation .katex{font-size:1.0em;}
                         .compact-prose p{margin-top:0.25em;margin-bottom:0.25em;}
+                        ${window.AnnotationMarkdown?.EMBEDDED_CSS || ''}
                     `;
                     host.appendChild(styleEl);
 

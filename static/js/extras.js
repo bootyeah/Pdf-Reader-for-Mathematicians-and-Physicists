@@ -1217,9 +1217,9 @@ function renderSnippetsSidebar() {
             }, ['snippets']);
         };
 
-        // 渲染 LaTeX 预览
+        // 渲染 LaTeX / Markdown 预览
         const previewBox = document.createElement('div');
-        previewBox.className = 'text-sm text-gray-700 bg-gray-50 p-2 rounded pointer-events-none mt-1';
+        previewBox.className = 'text-sm text-gray-700 bg-gray-50 p-2 rounded pointer-events-none mt-1 whitespace-pre-wrap';
         previewBox.style.color = snip.color || '#000';
         previewBox.textContent = snip.text; // 预先填充
 
