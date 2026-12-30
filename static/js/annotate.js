@@ -298,6 +298,7 @@
 
                     // 🚀 【核心隔离区】：自由高亮块的专属逻辑流 (支持带圆角的旋转矩形)
                     if (state.drawingArrow.type === 'highlight-block') {
+                        window.ExtendedScreen?.notifyPdfLiveChange?.(state.drawingArrow.pageNum);
                         if (state.drawingArrow.phase === 1) {
                             state.drawingArrow.endX = currentX;
                             state.drawingArrow.endY = currentY;
@@ -509,7 +510,8 @@
                 
                 if (isDragging && draggingElement) {
                     draggingElement.style.display = 'none'; 
-                    const elemBelow = document.elementFromPoint(e.clientX, e.clientY);
+                    const hitFn = window.ExtendedCursor?.elementFromPoint || document.elementFromPoint.bind(document);
+                    const elemBelow = hitFn(e.clientX, e.clientY);
                     draggingElement.style.display = 'block'; 
                     
                     const targetWrapper = elemBelow ? elemBelow.closest('.page-wrapper') : null;

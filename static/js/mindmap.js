@@ -13,6 +13,17 @@
 (() => {
     // 内部状态
     let isMindmapOpen = false;
+    let isAttachedMode = false;
+    let attachedWidth = 560;
+    try {
+        isAttachedMode = localStorage.getItem('reader_mindmap_attached') === '1';
+        const savedAttachedW = parseInt(localStorage.getItem('reader_mindmap_attached_width') || '', 10);
+        if (savedAttachedW >= 320 && savedAttachedW <= 1200) attachedWidth = savedAttachedW;
+    } catch (_) {}
+    let attachedRail = null;
+    let originalPanelParent = null;
+    let originalPanelNextSibling = null;
+    let attachedResizeObserver = null;
     let currentZoom = 1.0;
     let panX = 0;
     let panY = 0;
@@ -30,6 +41,7 @@
     let activeSheetTargetId = null;
     let isSpaceDown = false;
     let isPanning = false;
+    let isHandPanSession = false;
     let startPanX = 0, startPanY = 0;
     let panStartX = 0, panStartY = 0;
     let didPanMove = false;
@@ -38,7 +50,7 @@
     // 拦截平移后的 click / dblclick，直至下次按下或会话结束。
     let suppressPanClick = false;
     function resetPanGesture() {
-        isPanning = isRightMouseDown = isSpaceDown = false;
+        isPanning = isHandPanSession = isRightMouseDown = isSpaceDown = false;
         didPanMove = rightPanMoved = suppressPanClick = false;
         updateCanvasCursor();
     }
@@ -114,6 +126,8 @@
             shortcutBtn: document.getElementById('mindmap-shortcut-btn'),
             centerBtn: document.getElementById('mindmap-center-btn'),
             toggleAllBtn: document.getElementById('mindmap-toggle-all-btn'),
+            attachBtn: document.getElementById('mindmap-attach-btn'),
+            phoneBtn: document.getElementById('mindmap-phone-btn'),
             dock: document.getElementById('mm-command-dock'),
             dockTray: document.getElementById('mm-dock-tray'),
             dockBar: document.getElementById('mm-dock-bar')
@@ -2042,7 +2056,9 @@
     }
 
     function renderCommandDock(options = {}) {
-        return dockUi.renderCommandDock(options);
+        const res = dockUi.renderCommandDock(options);
+        window.ExtendedScreen?.notifyMindmapChanged?.('dock');
+        return res;
     }
 
     // ==========================================
@@ -3088,6 +3104,7 @@
         if (!options.skipSvg) {
             updateSvgConnections({ data, renderIndex, skipConvergencePosition: true });
         }
+        window.ExtendedScreen?.notifyMindmapChanged?.('render');
     }
 
     // ==========================================
@@ -3123,6 +3140,7 @@
             // 避免异步保存期间用户浏览平移被误判为数据未保存。
             pageViewportCache.set(activePage.id, { panX, panY, zoom: currentZoom });
         }
+        window.ExtendedScreen?.notifyMindmapChanged?.('transform');
     }
 
     function applyZoom(scale) {
@@ -3220,10 +3238,11 @@
     function updateCanvasCursor() {
         const els = getEls();
         if (!els.viewport) return;
-        if (isPanning && didPanMove) {
+        const handActive = Boolean(isSpaceDown || window.__readerGlobalSpaceDown || (typeof state !== 'undefined' && state.isHandToolActive));
+        if (isPanning && (didPanMove || isHandPanSession)) {
             els.viewport.classList.add('is-panning');
             els.viewport.classList.remove('can-grab');
-        } else if (isSpaceDown) {
+        } else if (handActive) {
             els.viewport.classList.remove('is-panning');
             els.viewport.classList.add('can-grab');
         } else {
@@ -3397,6 +3416,171 @@
         els.pagesList?.replaceChildren();
     }
 
+    function getAttachedOffset() {
+        return (isMindmapOpen && isAttachedMode) ? attachedWidth : 0;
+    }
+
+    function ensureAttachedRail() {
+        if (attachedRail && attachedRail.isConnected) return attachedRail;
+        const viewer = document.getElementById('viewer-container');
+        if (!viewer) return null;
+        let rail = document.getElementById('mindmap-attached-rail');
+        if (!rail) {
+            rail = document.createElement('div');
+            rail.id = 'mindmap-attached-rail';
+            rail.className = 'mindmap-attached-rail';
+            const pagesEl = document.getElementById('pages-container');
+            if (pagesEl && pagesEl.parentElement === viewer) {
+                viewer.insertBefore(rail, pagesEl);
+            } else {
+                viewer.appendChild(rail);
+            }
+        }
+        attachedRail = rail;
+        if (!attachedResizeObserver && typeof ResizeObserver === 'function') {
+            attachedResizeObserver = new ResizeObserver(() => {
+                if (isMindmapOpen && isAttachedMode) syncAttachedRailLayout();
+            });
+            attachedResizeObserver.observe(viewer);
+        }
+        return rail;
+    }
+
+    function updateAttachButtonUI() {
+        const els = getEls();
+        if (els.attachBtn) {
+            els.attachBtn.classList.toggle('is-active', isAttachedMode);
+            els.attachBtn.setAttribute('aria-pressed', String(isAttachedMode));
+            els.attachBtn.title = isAttachedMode
+                ? '已贴附在 PDF 左侧（点击恢复为独立侧栏）'
+                : '贴附到 PDF 页面左侧（像无界草稿本一样扩展同一画布，便于副屏跨屏操作）';
+        }
+        if (els.phoneBtn) {
+            els.phoneBtn.hidden = !isAttachedMode;
+        }
+    }
+
+    function syncAttachedRailLayout() {
+        const els = getEls();
+        if (!els.panel) return;
+        const active = isMindmapOpen && isAttachedMode;
+        document.body.classList.toggle('mindmap-attached', active);
+        els.panel.classList.toggle('mm-attached', active);
+        updateAttachButtonUI();
+        if (!active) {
+            if (attachedRail) attachedRail.hidden = true;
+            return;
+        }
+        const viewer = document.getElementById('viewer-container');
+        const pagesEl = document.getElementById('pages-container');
+        const rail = ensureAttachedRail();
+        if (!viewer || !rail) return;
+        rail.hidden = false;
+        if (els.panel.parentElement !== rail) {
+            rail.appendChild(els.panel);
+        }
+        const pagesOffsetLeft = pagesEl ? pagesEl.offsetLeft : 0;
+        const pagesOffsetTop = pagesEl ? pagesEl.offsetTop : 0;
+        const curPage = Math.max(1, Math.min(state.pageDimensions?.length || 1, state.currentPhysicalPage || 1));
+        const pdfLeft = (typeof window.pdfPageLeft === 'function' && state.pdfDoc && state.pageDimensions?.length)
+            ? window.pdfPageLeft(curPage)
+            : attachedWidth;
+        const railLeft = pagesOffsetLeft + Math.max(0, pdfLeft - attachedWidth);
+        const panelH = Math.max(360, viewer.clientHeight - 28);
+        const railH = Math.max(pagesEl ? pagesEl.offsetHeight : 0, panelH + 32, viewer.clientHeight - pagesOffsetTop);
+        rail.style.left = `${Math.round(railLeft)}px`;
+        rail.style.top = `${Math.round(pagesOffsetTop)}px`;
+        rail.style.width = `${Math.round(attachedWidth)}px`;
+        rail.style.height = `${Math.round(railH)}px`;
+        els.panel.style.width = '';
+        els.panel.style.setProperty('--mm-attached-height', `${Math.round(panelH)}px`);
+        window.ExtendedScreen?.onMindmapLayoutChange?.();
+    }
+
+    function applyPanelHost(skipScroll = false) {
+        const els = getEls();
+        if (!els.panel) return;
+        if (!originalPanelParent) {
+            originalPanelParent = els.panel.parentElement;
+            originalPanelNextSibling = els.panel.nextSibling;
+        }
+        const viewer = document.getElementById('viewer-container');
+        if (isMindmapOpen && isAttachedMode) {
+            const rail = ensureAttachedRail();
+            if (rail && els.panel.parentElement !== rail) {
+                rail.appendChild(els.panel);
+            }
+            document.body.classList.add('mindmap-attached');
+            els.panel.classList.add('mm-attached');
+            els.panel.style.width = '';
+            if (typeof window.layoutPdfWindow === 'function' && state.pdfDoc) {
+                window.layoutPdfWindow();
+            }
+            syncAttachedRailLayout();
+            if (!skipScroll && viewer) {
+                const curPage = Math.max(1, Math.min(state.pageDimensions?.length || 1, state.currentPhysicalPage || 1));
+                const dim = state.pageDimensions?.[curPage - 1];
+                const pageW = dim ? dim.width * (state.scale || 1) : 600;
+                const pagesEl = document.getElementById('pages-container');
+                const pagesOffsetLeft = pagesEl ? pagesEl.offsetLeft : 0;
+                const pdfLeft = (typeof window.pdfPageLeft === 'function' && state.pdfDoc)
+                    ? window.pdfPageLeft(curPage)
+                    : attachedWidth;
+                const peek = Math.min(attachedWidth, Math.max(180, Math.round((viewer.clientWidth - pageW) / 2)));
+                const targetScroll = Math.max(0, Math.round(pagesOffsetLeft + pdfLeft - peek));
+                requestAnimationFrame(() => {
+                    try { viewer.scrollTo({ left: targetScroll, behavior: 'smooth' }); }
+                    catch (_) { viewer.scrollLeft = targetScroll; }
+                });
+            }
+        } else {
+            document.body.classList.remove('mindmap-attached');
+            els.panel.classList.remove('mm-attached');
+            if (attachedRail) attachedRail.hidden = true;
+            if (originalPanelParent && els.panel.parentElement !== originalPanelParent) {
+                if (originalPanelNextSibling && originalPanelNextSibling.parentElement === originalPanelParent) {
+                    originalPanelParent.insertBefore(els.panel, originalPanelNextSibling);
+                } else {
+                    originalPanelParent.appendChild(els.panel);
+                }
+            }
+            const savedSidebarW = parseInt(localStorage.getItem('reader_mindmap_width') || '', 10);
+            els.panel.style.width = (savedSidebarW >= 280 && savedSidebarW <= 860) ? `${savedSidebarW}px` : '400px';
+            if (typeof window.layoutPdfWindow === 'function' && state.pdfDoc) {
+                window.layoutPdfWindow();
+            }
+            if (!skipScroll && viewer && viewer.scrollLeft > 0 && !document.body.classList.contains('show-sidecars')) {
+                requestAnimationFrame(() => {
+                    try { viewer.scrollTo({ left: 0, behavior: 'smooth' }); }
+                    catch (_) { viewer.scrollLeft = 0; }
+                });
+            }
+        }
+        updateAttachButtonUI();
+    }
+
+    function setAttachedMode(nextAttached, options = {}) {
+        const target = !!nextAttached;
+        if (isAttachedMode === target && (isMindmapOpen ? document.body.classList.contains('mindmap-attached') === target : true)) {
+            updateAttachButtonUI();
+            return;
+        }
+        isAttachedMode = target;
+        if (options.persist !== false) {
+            try { localStorage.setItem('reader_mindmap_attached', isAttachedMode ? '1' : '0'); } catch (_) {}
+        }
+        if (isMindmapOpen) {
+            applyPanelHost(!!options.skipScroll);
+            requestAnimationFrame(() => {
+                updateSvgConnections();
+                window.ExtendedScreen?.onMindmapLayoutChange?.();
+                window.ExtendedScreen?.notifyMindmapChanged?.('attach');
+            });
+        } else {
+            updateAttachButtonUI();
+        }
+    }
+
     function toggleMindmap(forceOpen = null) {
         const targetState = forceOpen !== null ? forceOpen : !isMindmapOpen;
         if (isMindmapOpen === targetState) return;
@@ -3411,6 +3595,7 @@
             els.panel.classList.remove('hidden');
             els.btn.classList.add('text-blue-600', 'bg-blue-50');
             els.btn.classList.remove('text-gray-600');
+            applyPanelHost(false);
             if (state.annotationsLoading) return;
             const data = getMindMapData();
             const needsRender = _mindmapDomDirty ||
@@ -3426,15 +3611,19 @@
                 centerView(false, true, { skipSvg: true });
                 updateActivePageHighlight();
             }
+            window.ExtendedScreen?.onMindmapLayoutChange?.();
+            window.ExtendedScreen?.notifyMindmapChanged?.('open');
         } else {
             window.blurReaderFocusWithin?.(els.panel);
             els.panel.classList.add('hidden');
             els.btn.classList.remove('text-blue-600', 'bg-blue-50');
             els.btn.classList.add('text-gray-600');
+            applyPanelHost(false);
             resetPanGesture();
             stopInteractiveMergeMode();
             stopInteractiveReparentMode();
             closeAllPopovers();
+            window.ExtendedScreen?.onMindmapLayoutChange?.();
             releaseTreeTimer = setTimeout(releaseHiddenTree, 30000);
         }
     }
@@ -3446,10 +3635,11 @@
         const savedWidth = localStorage.getItem('reader_mindmap_width');
         if (savedWidth) {
             const w = parseInt(savedWidth, 10);
-            if (w >= 280 && w <= 860) {
+            if (w >= 280 && w <= 860 && !isAttachedMode) {
                 els.panel.style.width = `${w}px`;
             }
         }
+        updateAttachButtonUI();
 
         let isDragging = false;
         let resizerPointerId = null;
@@ -3457,6 +3647,19 @@
         let startWidth = 0;
         let pendingWidth = null;
         let resizerRaf = 0;
+
+        const applyWidthLive = (w) => {
+            if (isAttachedMode) {
+                attachedWidth = w;
+                if (typeof window.layoutPdfWindow === 'function' && state.pdfDoc) {
+                    window.layoutPdfWindow(true);
+                } else {
+                    syncAttachedRailLayout();
+                }
+            } else {
+                els.panel.style.width = `${w}px`;
+            }
+        };
 
         const finishResize = (e) => {
             if (!isDragging) return;
@@ -3469,7 +3672,7 @@
                 resizerRaf = 0;
             }
             if (pendingWidth !== null) {
-                els.panel.style.width = `${pendingWidth}px`;
+                applyWidthLive(pendingWidth);
                 pendingWidth = null;
             }
             document.body.style.cursor = '';
@@ -3477,8 +3680,14 @@
             if (pid !== null && els.resizer.hasPointerCapture?.(pid)) {
                 try { els.resizer.releasePointerCapture(pid); } catch (_) {}
             }
-            localStorage.setItem('reader_mindmap_width', els.panel.offsetWidth);
+            if (isAttachedMode) {
+                try { localStorage.setItem('reader_mindmap_attached_width', String(Math.round(attachedWidth))); } catch (_) {}
+                if (typeof window.layoutPdfWindow === 'function' && state.pdfDoc) window.layoutPdfWindow();
+            } else {
+                localStorage.setItem('reader_mindmap_width', els.panel.offsetWidth);
+            }
             updateSvgConnections();
+            window.ExtendedScreen?.notifyMindmapChanged?.('resize');
         };
 
         els.resizer.addEventListener('pointerdown', (e) => {
@@ -3486,7 +3695,7 @@
             isDragging = true;
             resizerPointerId = e.pointerId;
             startX = e.clientX;
-            startWidth = els.panel.offsetWidth;
+            startWidth = isAttachedMode ? attachedWidth : els.panel.offsetWidth;
             pendingWidth = null;
             document.body.style.cursor = 'col-resize';
             document.body.style.userSelect = 'none';
@@ -3497,12 +3706,14 @@
         els.resizer.addEventListener('pointermove', (e) => {
             if (!isDragging || (resizerPointerId !== null && e.pointerId !== resizerPointerId)) return;
             if (!(e.buttons & 1)) { finishResize(e); return; }
-            pendingWidth = Math.min(860, Math.max(280, startWidth + (e.clientX - startX)));
+            const minW = isAttachedMode ? 320 : 280;
+            const maxW = isAttachedMode ? 1200 : 860;
+            pendingWidth = Math.min(maxW, Math.max(minW, startWidth + (e.clientX - startX)));
             if (!resizerRaf) {
                 resizerRaf = requestAnimationFrame(() => {
                     resizerRaf = 0;
                     if (pendingWidth !== null) {
-                        els.panel.style.width = `${pendingWidth}px`;
+                        applyWidthLive(pendingWidth);
                         pendingWidth = null;
                     }
                 });
@@ -3555,6 +3766,17 @@
             els.toggleAllBtn.addEventListener('click', () => {
                 toggleAllNodes(null);
             });
+        }
+        if (els.attachBtn) {
+            els.attachBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                setAttachedMode(!isAttachedMode);
+            });
+        }
+        if (els.panel) {
+            els.panel.addEventListener('input', () => {
+                window.ExtendedScreen?.notifyMindmapChanged?.('input');
+            }, true);
         }
         if (els.addPageBtn) {
             els.addPageBtn.addEventListener('click', (e) => {
@@ -3758,17 +3980,19 @@
                     return;
                 }
 
-                // 允许在画布空白处直接左键拖拽平移，或按住空格/中键在任意位置拖拽平移
-                if (isMiddle || (isLeft && (!isOverCard && !isOverButton || isSpaceDown))) {
+                // 允许在画布空白处直接左键拖拽平移，或按住空格/抓手工具/中键在任意位置拖拽平移
+                const handActive = Boolean(isSpaceDown || window.__readerGlobalSpaceDown || (typeof state !== 'undefined' && state.isHandToolActive));
+                if (isMiddle || (isLeft && (!isOverCard && !isOverButton || (handActive && !isOverButton)))) {
                     isPanning = true;
+                    isHandPanSession = Boolean(isMiddle || handActive);
                     didPanMove = false;
-                    suppressPanClick = isSpaceDown;
+                    suppressPanClick = isHandPanSession;
                     startPanX = e.clientX;
                     startPanY = e.clientY;
                     panStartX = panX;
                     panStartY = panY;
                     updateCanvasCursor();
-                    if (isMiddle || isSpaceDown) e.preventDefault();
+                    if (isMiddle || handActive) e.preventDefault();
                 }
             });
 
@@ -3855,9 +4079,32 @@
                 if (!isPanning) return;
                 if (!(e.buttons & 1) && !(e.buttons & 4)) {
                     isPanning = false;
+                    isHandPanSession = false;
                     didPanMove = false;
                     updateCanvasCursor();
                     return;
+                }
+                // 抓手拖动兼容：在思维导图区开始抓手拖动后，若鼠标移入 PDF 页面区域，立即无缝交接给 PDF 页面抓手拖动
+                if (isHandPanSession && els.panel) {
+                    const mmRect = els.panel.getBoundingClientRect();
+                    const outsideMindmap = (e.clientX < mmRect.left || e.clientX > mmRect.right || e.clientY < mmRect.top || e.clientY > mmRect.bottom);
+                    const viewerEl = document.getElementById('viewer-container');
+                    if (outsideMindmap && viewerEl) {
+                        const vr = viewerEl.getBoundingClientRect();
+                        const hitTarget = (window.ExtendedCursor?.isActive?.() ? window.ExtendedCursor.elementFromPoint(e.clientX, e.clientY) : e.target);
+                        const overPdfViewer = (e.clientX >= vr.left && e.clientX <= vr.right && e.clientY >= vr.top && e.clientY <= vr.bottom)
+                            || Boolean(hitTarget?.closest?.('.page-wrapper, #pages-container'));
+                        if (overPdfViewer && typeof window.beginPdfHandDragAt === 'function') {
+                            isPanning = false;
+                            isHandPanSession = false;
+                            didPanMove = false;
+                            if (isSpaceDown) isSpaceDown = false;
+                            updateCanvasCursor();
+                            window.beginPdfHandDragAt(e.clientX, e.clientY);
+                            e.preventDefault();
+                            return;
+                        }
+                    }
                 }
                 const dx = e.clientX - startPanX;
                 const dy = e.clientY - startPanY;
@@ -3879,6 +4126,7 @@
                 }
                 if (isPanning) {
                     isPanning = false;
+                    isHandPanSession = false;
                     didPanMove = false;
                     updateCanvasCursor();
                 }
@@ -3915,13 +4163,39 @@
                 }
             }, { capture: true });
 
-            // 鼠标移出导图视口时，立刻清理可能残留的空格抓手与平移状态，防止状态被卡住
-            els.viewport.addEventListener('mouseleave', () => {
+            // 鼠标移出导图视口时，若正在抓手拖动并进入 PDF 区域，立即无缝交接给 PDF 抓手；若仍按住鼠标键刚经过边线/调宽条，保留拖拽状态交由 window mousemove 接管
+            els.viewport.addEventListener('mouseleave', (e) => {
+                if (isPanning && isHandPanSession && (e.buttons & 5) && els.panel) {
+                    const mmRect = els.panel.getBoundingClientRect();
+                    const outsidePanel = (e.clientX < mmRect.left || e.clientX > mmRect.right || e.clientY < mmRect.top || e.clientY > mmRect.bottom);
+                    const viewerEl = document.getElementById('viewer-container');
+                    if (outsidePanel && viewerEl && typeof window.beginPdfHandDragAt === 'function') {
+                        const vr = viewerEl.getBoundingClientRect();
+                        if (e.clientX >= vr.left && e.clientX <= vr.right && e.clientY >= vr.top && e.clientY <= vr.bottom) {
+                            isPanning = false;
+                            isHandPanSession = false;
+                            didPanMove = false;
+                            isSpaceDown = false;
+                            updateCanvasCursor();
+                            window.beginPdfHandDragAt(e.clientX, e.clientY);
+                            return;
+                        }
+                    }
+                    // 仍按住鼠标键且尚未完全离开导图面板（例如滑过 #mindmap-resizer），保持抓手拖动状态
+                    return;
+                }
+                if (isPanning && (e.buttons & 5)) {
+                    return;
+                }
                 if (isSpaceDown) {
                     isSpaceDown = false;
+                    if (window.__readerGlobalSpaceDown) {
+                        window.activatePdfSpaceHandIfHeld?.();
+                    }
                 }
                 if (isPanning) {
                     isPanning = false;
+                    isHandPanSession = false;
                     didPanMove = false;
                 }
                 updateCanvasCursor();
@@ -3930,7 +4204,11 @@
             els.viewport.addEventListener('mouseenter', (e) => {
                 if (!e.buttons) {
                     isPanning = false;
+                    isHandPanSession = false;
                     didPanMove = false;
+                }
+                if (window.__readerGlobalSpaceDown) {
+                    isSpaceDown = true;
                 }
                 updateCanvasCursor();
             });
@@ -3948,7 +4226,7 @@
             const els = getEls();
             if (!isMindmapOpen || !els.panel || els.panel.classList.contains('hidden')) return false;
             if (isMindmapFocused(e)) return true;
-            return Boolean(els.panel.matches && els.panel.matches(':hover'));
+            return Boolean((els.panel.matches && els.panel.matches(':hover')) || window.ExtendedCursor?.isHovering?.(els.panel));
         }
 
         // 键盘快捷键（空格抓手平移、T 收起导图、Tab 侧向分支、Enter 下一阶段、Shift+Enter 开启并行分支、Alt+方向键 调整顺序与层级、R 点选挂载、M 合并连线、Alt+N 新建主链、Delete 删除、F2 编辑、P 绑定当前页）
@@ -3964,6 +4242,7 @@
                 if (isMindmapInteractive(e)) {
                     e.preventDefault();
                     e.stopPropagation();
+                    window.__readerGlobalSpaceDown = true;
                     if (!isSpaceDown) {
                         isSpaceDown = true;
                         updateCanvasCursor();
@@ -4149,6 +4428,7 @@
         window.addEventListener('keyup', (e) => {
             const isSpaceKey = (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar');
             if (isSpaceKey) {
+                window.__readerGlobalSpaceDown = false;
                 if (isSpaceDown) {
                     isSpaceDown = false;
                     updateCanvasCursor();
@@ -4309,6 +4589,14 @@
     // 导出全局对象
     window.MindMap = {
         toggle: toggleMindmap,
+        isOpen: () => isMindmapOpen,
+        isAttached: () => isMindmapOpen && isAttachedMode,
+        getAttachedMode: () => isAttachedMode,
+        setAttachedMode: setAttachedMode,
+        getAttachedOffset: getAttachedOffset,
+        syncAttachedRailLayout: syncAttachedRailLayout,
+        syncHandToolState: updateCanvasCursor,
+        getPanelElement: () => getEls().panel,
         render: renderTree,
         commitActiveEdit: commitActiveEdit,
         onAnnotationsLoaded: onAnnotationsLoaded,

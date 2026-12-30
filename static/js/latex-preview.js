@@ -173,36 +173,61 @@
                 const rect = anchor.getBoundingClientRect();
                 if (!input.isConnected || !rect.width || !rect.height) { close(); return; }
                 const gap = 10, margin = 8;
+                const toolbarBottom = typeof window.getReaderHeaderHeight === 'function'
+                    ? window.getReaderHeaderHeight()
+                    : (document.getElementById('main-toolbar')?.getBoundingClientRect().bottom || 56);
+                const safeTop = Math.max(margin, Math.ceil(toolbarBottom) + 8);
                 const width = Math.min(320, innerWidth - margin * 2);
-                const height = Math.min(Math.max(rect.height, 180), 400, innerHeight - margin * 2);
-                const sideTop = Math.max(margin, Math.min(rect.top, innerHeight - height - margin));
-                // 优先放在输入框左右两侧；窄视口下左右都放不下时回退到上下空隙，避免遮挡编辑窗本身。
-                const sides = [
-                    { left: rect.right + gap, top: sideTop, maxHeight: height },
-                    { left: rect.left - width - gap, top: sideTop, maxHeight: height }
-                ];
-                const candidates = sides.filter(p => p.left >= margin && p.left + width <= innerWidth - margin);
-                if (!candidates.length) {
-                    const alignedLeft = Math.max(margin, Math.min(rect.left, innerWidth - width - margin));
-                    const belowSpace = innerHeight - margin - (rect.bottom + gap);
-                    const aboveSpace = (rect.top - gap) - margin;
-                    const vertical = [];
-                    if (belowSpace >= 80) {
-                        const h = Math.min(height, belowSpace);
-                        vertical.push({ left: alignedLeft, top: rect.bottom + gap, maxHeight: h, space: belowSpace });
+                const height = Math.min(Math.max(rect.height, 180), 400, Math.max(120, innerHeight - safeTop - margin));
+                const sideTop = Math.max(safeTop, Math.min(rect.top, innerHeight - height - margin));
+                const offLeft = rect.right <= margin + 12;
+                const offRight = rect.left >= innerWidth - margin - 12;
+                panel.classList.toggle('is-offscreen-preview', offLeft || offRight);
+
+                let placement = null;
+                if (offLeft || offRight) {
+                    // 副屏编辑（贴附导图或无界草稿本落在电脑屏幕外）时，预览框稳固锚定在主屏对应侧边缘，绝不被顶部工具栏或侧栏遮挡
+                    let left;
+                    if (offLeft) {
+                        const sidebarEl = document.getElementById('sidebar');
+                        const sr = (sidebarEl && !sidebarEl.classList.contains('hidden')) ? sidebarEl.getBoundingClientRect() : null;
+                        const minLeft = (sr && sr.width > 20 && sr.right < innerWidth - width - 20)
+                            ? Math.ceil(sr.right) + 10
+                            : (margin + 4);
+                        left = Math.min(minLeft, innerWidth - width - margin);
+                    } else {
+                        left = Math.max(margin, innerWidth - width - margin - 4);
                     }
-                    if (aboveSpace >= 80) {
-                        const h = Math.min(height, aboveSpace);
-                        vertical.push({ left: alignedLeft, top: rect.top - gap - h, maxHeight: h, space: aboveSpace });
+                    placement = { left, top: sideTop, maxHeight: height };
+                } else {
+                    // 优先放在输入框左右两侧；窄视口下左右都放不下时回退到上下空隙，避免遮挡编辑窗本身。
+                    const sides = [
+                        { left: rect.right + gap, top: sideTop, maxHeight: height },
+                        { left: rect.left - width - gap, top: sideTop, maxHeight: height }
+                    ];
+                    const candidates = sides.filter(p => p.left >= margin && p.left + width <= innerWidth - margin);
+                    if (!candidates.length) {
+                        const alignedLeft = Math.max(margin, Math.min(rect.left, innerWidth - width - margin));
+                        const belowSpace = innerHeight - margin - (rect.bottom + gap);
+                        const aboveSpace = (rect.top - gap) - safeTop;
+                        const vertical = [];
+                        if (belowSpace >= 80) {
+                            const h = Math.min(height, belowSpace);
+                            vertical.push({ left: alignedLeft, top: rect.bottom + gap, maxHeight: h, space: belowSpace });
+                        }
+                        if (aboveSpace >= 80) {
+                            const h = Math.min(height, aboveSpace);
+                            vertical.push({ left: alignedLeft, top: rect.top - gap - h, maxHeight: h, space: aboveSpace });
+                        }
+                        vertical.sort((a, b) => b.space - a.space);
+                        candidates.push(...vertical);
                     }
-                    vertical.sort((a, b) => b.space - a.space);
-                    candidates.push(...vertical);
+                    // 两侧都放不下时，贴着空间更大的一侧并夹进视口。
+                    const roomRight = innerWidth - rect.right, roomLeft = rect.left;
+                    placement = candidates[0] || {
+                        left: roomRight >= roomLeft ? innerWidth - width - margin : margin, top: sideTop, maxHeight: height
+                    };
                 }
-                // 两侧都放不下时，贴着空间更大的一侧并夹进视口。
-                const roomRight = innerWidth - rect.right, roomLeft = rect.left;
-                const placement = candidates[0] || {
-                    left: roomRight >= roomLeft ? innerWidth - width - margin : margin, top: sideTop, maxHeight: height
-                };
                 const { left, top, maxHeight } = placement;
                 const nextPosition = [left, top, width, maxHeight].map(Math.round).join(',');
                 if (nextPosition !== lastPosition) {

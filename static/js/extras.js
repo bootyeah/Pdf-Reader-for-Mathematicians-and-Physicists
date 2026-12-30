@@ -868,7 +868,34 @@ function syncHandSurface() {
     const active = state.isHandToolActive || state.handDrag.isSpaceDown;
     handSurface.classList.toggle('active', active);
     els.container.style.cursor = active ? (state.handDrag.isDragging ? 'grabbing' : 'grab') : '';
+    window.MindMap?.syncHandToolState?.();
 }
+
+function beginPdfHandDragAt(clientX, clientY) {
+    const drag = state.handDrag;
+    if (drag.isDragging) return;
+    if (window.__readerGlobalSpaceDown && !drag.isSpaceDown) {
+        drag.isSpaceDown = true;
+    }
+    drag.startX = clientX;
+    drag.startY = clientY;
+    drag.scrollLeft = els.container.scrollLeft;
+    drag.scrollTop = els.container.scrollTop;
+    drag.isDragging = true;
+    markHandMovement();
+    syncHandSurface();
+}
+window.beginPdfHandDragAt = beginPdfHandDragAt;
+
+function activatePdfSpaceHandIfHeld() {
+    if (!window.__readerGlobalSpaceDown) return;
+    if (!state.handDrag.isSpaceDown) {
+        state.handDrag.isSpaceDown = true;
+        syncHandSurface();
+        switchToHandCursor();
+    }
+}
+window.activatePdfSpaceHandIfHeld = activatePdfSpaceHandIfHeld;
 
 function endHandDrag({ releaseSpace = false, resume = true } = {}) {
     const drag = state.handDrag;
@@ -942,7 +969,13 @@ window.addEventListener('keydown', (e) => {
         }
         const mindmapPanel = document.getElementById('mindmap-panel');
         if (mindmapPanel && !mindmapPanel.classList.contains('hidden')) {
-            if (e.target.closest?.('#mindmap-panel') || mindmapPanel.contains(document.activeElement) || mindmapPanel.matches?.(':hover')) {
+            const overMindmap = Boolean(
+                e.target.closest?.('#mindmap-panel') ||
+                mindmapPanel.contains(document.activeElement) ||
+                mindmapPanel.matches?.(':hover') ||
+                window.ExtendedCursor?.isHovering?.(mindmapPanel)
+            );
+            if (overMindmap) {
                 return;
             }
         }
@@ -950,7 +983,7 @@ window.addEventListener('keydown', (e) => {
             const panelEl = document.querySelector(sel);
             if (panelEl && !panelEl.hidden && panelEl.style.display !== 'none' &&
                 !panelEl.classList.contains('hidden') && !panelEl.classList.contains('is-collapsed')) {
-                if (e.target.closest?.(sel) || panelEl.contains(document.activeElement) || panelEl.matches?.(':hover')) {
+                if (e.target.closest?.(sel) || panelEl.contains(document.activeElement) || panelEl.matches?.(':hover') || window.ExtendedCursor?.isHovering?.(panelEl)) {
                     return;
                 }
             }
@@ -960,6 +993,7 @@ window.addEventListener('keydown', (e) => {
         if (document.activeElement && document.activeElement !== document.body) {
             document.activeElement.blur();
         }
+        window.__readerGlobalSpaceDown = true;
         state.handDrag.isSpaceDown = true;
         syncHandSurface();
         switchToHandCursor();
@@ -970,12 +1004,16 @@ window.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('keyup', (e) => {
-    if (state.handDrag.isSpaceDown && (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar')) {
-        resetPdfHandDrag();
+    if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
+        window.__readerGlobalSpaceDown = false;
+        if (state.handDrag.isSpaceDown) {
+            resetPdfHandDrag();
+        }
     }
 });
 
 window.addEventListener('blur', () => {
+    window.__readerGlobalSpaceDown = false;
     if (state.handDrag.isSpaceDown || state.handDrag.isDragging) resetPdfHandDrag();
 });
 
@@ -1001,10 +1039,11 @@ els.container.addEventListener('pointerenter', e => {
 
 function canGrabViewer(target) {
     return (state.isHandToolActive || state.handDrag.isSpaceDown) &&
-        target.closest?.('#viewer-container') && !target.closest('#page-hud');
+        target.closest?.('#viewer-container') && !target.closest('#page-hud') && !target.closest('#mindmap-panel');
 }
 
 window.addEventListener('mousedown', e => {
+    if (e.isTrusted && window.ExtendedCursor?.isLockIntercepting?.()) return;
     if ((e.button !== 0 && e.button !== 1) || !canGrabViewer(e.target)) return;
     // preventDefault 会阻止浏览器失焦，主动释放停留在侧栏/浮窗/导图/输入框里的焦点。
     window.blurReaderFocusWithin?.();
@@ -1030,12 +1069,13 @@ function markHandMovement() {
     clearTimeout(drag.idleTimer);
     drag.idleTimer = setTimeout(() => {
         drag.moving = false;
-        if (drag.isDragging) window.resumePdfWorkAfterHandDrag?.();
-    }, 110);
+        if (drag.isDragging) window.resumePdfWorkAfterHandDrag?.({ midDrag: true });
+    }, 260);
 }
 
 // 3. 鼠标移动：更新滚动条
 window.addEventListener('mousemove', (e) => {
+    if (e.isTrusted && window.ExtendedCursor?.isLockIntercepting?.()) return;
     if (state.handDrag.isDragging) {
         // 如果左键和中键都松开了，强行终止拖拽
         // (e.buttons = 1 是左键, 4 是中键，如果都不是说明物理松手了)
@@ -1058,12 +1098,14 @@ window.addEventListener('mousemove', (e) => {
 
 // 4. 正常的鼠标松开处理（捕获阶段，防止子元素 stopPropagation 导致抓手状态卡死）
 window.addEventListener('mouseup', (e) => {
+    if (e.isTrusted && window.ExtendedCursor?.isLockIntercepting?.()) return;
     if (state.handDrag.isDragging && (e.button === 0 || e.button === 1)) {
         endHandDrag();
     }
 }, { capture: true });
 
 window.addEventListener('click', (e) => {
+    if (e.isTrusted && window.ExtendedCursor?.isLockIntercepting?.()) return;
     if (canGrabViewer(e.target)) {
         e.stopPropagation(); // 绝对拦截，吃掉点击事件
         e.preventDefault();

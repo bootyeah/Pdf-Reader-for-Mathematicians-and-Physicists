@@ -7551,7 +7551,6 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 6px;
     pointer-events: none;
     max-width: min(340px, calc(100% - 12px));
 }
@@ -7559,63 +7558,127 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
     display: none !important;
 }
 .sidecar-hw-bar {
-    pointer-events: auto;
+    pointer-events: none;
     display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 3px 4px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    padding: 0;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+}
+.sidecar-hw-btn.sidecar-hw-pair-btn {
+    pointer-events: auto;
+    position: relative;
+    justify-content: flex-start;
+    height: 26px;
+    padding: 0 9px 0 8px;
     background: rgba(255, 255, 255, 0.96);
     border: 1px solid #dbeafe;
     border-radius: 999px;
-    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
+}
+.sidecar-hw-btn.sidecar-hw-pair-btn:hover:not(:disabled) {
+    background: #f8fafc;
+    border-color: #bfdbfe;
+    color: #0f172a;
 }
 .sidecar-hw-pair-btn .ph-device-mobile {
     display: none;
 }
-/* 鼠标移开后只留手机图标。键盘操作或打开面板时保留完整工具栏。 */
+.sidecar-hw-actions {
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    width: 32px;
+    padding: 4px 2px;
+    background: rgba(255, 255, 255, 0.96);
+    border: 1px solid #dbeafe;
+    border-radius: 16px;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+}
+.sidecar-hw-side-stack {
+    position: absolute;
+    top: 31px;
+    left: 40px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    pointer-events: none;
+}
+/* 鼠标移开后只留手机图标；悬停胶囊后竖向向下展开，键盘操作或打开面板时保留完整工具栏。 */
 @media (hover: hover) {
     .sidecar-hw-bar {
-        max-width: 300px;
-        overflow: clip;
-        transition: max-width 0.15s, padding 0.15s, opacity 0.15s, box-shadow 0.15s;
-        & > button { flex: none; }
-        & > :not(.sidecar-hw-pair-btn),
+        max-width: 120px;
+        max-height: 260px;
+        transition: max-width 0.15s, max-height 0.18s, gap 0.15s;
         & .sidecar-hw-pair-text,
-        & .ph-qr-code { transition: opacity 0.15s, visibility 0.15s, background 0.15s, color 0.15s; }
+        & .ph-qr-code { transition: opacity 0.15s, visibility 0.15s, color 0.15s; }
         & .sidecar-hw-pair-btn {
-            position: relative;
-            justify-content: flex-start;
-            max-width: 130px;
+            max-width: 112px;
             overflow: clip;
-            transition: max-width 0.15s, background 0.15s, color 0.15s;
+            transition: max-width 0.15s, opacity 0.15s, box-shadow 0.15s, background 0.15s, border-color 0.15s, color 0.15s;
         }
         & .ph-device-mobile {
             display: block;
             position: absolute;
-            left: 4px;
+            left: 5px;
             font-size: 14px;
             opacity: 0;
             transition: opacity 0.15s;
         }
         & .sidecar-hw-dot { transition: transform 0.15s; }
+        & .sidecar-hw-actions {
+            max-width: 32px;
+            max-height: 220px;
+            overflow: clip;
+            transform-origin: top center;
+            transition: max-height 0.18s ease, max-width 0.15s, padding 0.16s, opacity 0.15s, visibility 0.15s, border-width 0.15s, transform 0.16s ease;
+        }
     }
-    .sidecar-hw-dock:not(:hover, :has(:focus-visible, .sidecar-hw-popover:not([hidden]))) .sidecar-hw-bar {
+    .sidecar-hw-dock:not(.is-expanded, .ext-hover, :hover, :has(:focus-visible, .sidecar-hw-popover:not([hidden]))) .sidecar-hw-bar {
         max-width: 26px;
-        padding: 0;
-        opacity: 0.8;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
-        & > :not(.sidecar-hw-pair-btn),
+        max-height: 26px;
+        gap: 0;
         & .sidecar-hw-pair-text,
         & .ph-qr-code { opacity: 0; visibility: hidden; pointer-events: none; }
-        & .sidecar-hw-pair-btn { max-width: 24px; }
+        & .sidecar-hw-pair-btn {
+            max-width: 26px;
+            opacity: 0.82;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+        }
         & .ph-device-mobile { opacity: 1; }
         & .sidecar-hw-dot { transform: translate(5px, 5px) scale(0.83); }
+        & .sidecar-hw-actions {
+            max-width: 26px;
+            max-height: 0;
+            padding-top: 0;
+            padding-bottom: 0;
+            border-width: 0;
+            box-shadow: none;
+            opacity: 0;
+            visibility: hidden;
+            pointer-events: none;
+            transform: translateY(-4px);
+        }
+    }
+    .sidecar-hw-dock:not(.is-expanded, .ext-hover, :hover, :has(:focus-visible, .sidecar-hw-popover:not([hidden]))) .sidecar-hw-side-stack {
+        top: 1px;
+        left: 34px;
     }
 }
 #sidecar-hw-pdf {
+    width: 26px;
+    height: 22px;
+    padding: 0;
     font-family: "Arial Rounded MT Bold", ui-rounded, "Segoe UI", sans-serif;
+    font-size: 9.5px;
     font-weight: 800;
-    letter-spacing: 0.02em;
+    letter-spacing: 0.01em;
 }
 .sidecar-hw-btn {
     display: inline-flex;
@@ -7649,7 +7712,7 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
 }
 .sidecar-hw-icon-btn.is-pinned,
 .sidecar-hw-icon-btn.is-active,
-.sidecar-hw-pair-btn.is-active,
+.sidecar-hw-btn.sidecar-hw-pair-btn.is-active,
 #sidecar-hw-pdf[aria-pressed="true"] {
     color: #2563eb;
     background: #eff6ff;
@@ -7681,6 +7744,9 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
     color: #dc2626;
 }
 .sidecar-hw-status {
+    pointer-events: auto;
+    width: max-content;
+    max-width: 260px;
     font-size: 11px;
     padding: 3px 9px;
     border-radius: 8px;
@@ -7825,7 +7891,8 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
     margin-top: 8px;
 }
 body.eye-protection-mode .sidecar-hw-trigger,
-body.eye-protection-mode .sidecar-hw-bar,
+body.eye-protection-mode .sidecar-hw-pair-btn:not(.is-active),
+body.eye-protection-mode .sidecar-hw-actions,
 body.eye-protection-mode .sidecar-hw-popover {
     background: rgba(250, 247, 242, 0.96);
     border-color: #E6E2D6;
@@ -8643,14 +8710,16 @@ body.eye-protection-mode .countdown-range-slider:hover:not(:disabled)::-moz-rang
 }
 
 #main-toolbar #toolbar-view-group > div:has(> #mindmap-btn) {
-    width: calc(30px * var(--tb-scale, 1)) !important;
+    width: auto !important;
     height: calc(30px * var(--tb-scale, 1)) !important;
+    overflow: visible;
 }
 
 #main-toolbar #mindmap-btn,
 #main-toolbar #sidecar-btn {
-    width: 50%;
+    width: calc(15px * var(--tb-scale, 1));
     height: 100%;
+    flex-shrink: 0;
 }
 
 #main-toolbar #mindmap-btn > svg,
@@ -9044,6 +9113,503 @@ body:not(.toolbar-collapsed) #main-toolbar.toolbar-wrap-3 #fullscreen-window-dro
         height: calc(17px * var(--tb-scale, 1));
     }
 }
+
+/* =========================================================================
+   贴附式思维导图（贴在 PDF 页面左侧，与右侧无界草稿本形成对称扩展画布）
+   ========================================================================= */
+.mindmap-attached-rail {
+    position: absolute;
+    pointer-events: none;
+    z-index: 25;
+}
+.mindmap-attached-rail[hidden] {
+    display: none !important;
+}
+
+#mindmap-panel.mm-attached {
+    position: sticky;
+    top: -20px;
+    width: 100%;
+    min-width: 320px;
+    max-width: 1200px;
+    height: var(--mm-attached-height, calc(100vh - 116px));
+    pointer-events: auto;
+    border: 1px solid #e5e7eb;
+    border-right: 2px dashed #cbd5e1;
+    border-radius: 6px 0 0 6px;
+    box-shadow: -10px 0 25px -5px rgba(0, 0, 0, 0.05);
+    z-index: 25;
+}
+
+#mindmap-panel.mm-attached #mindmap-resizer {
+    right: -3px;
+    width: 6px;
+}
+
+body.eye-protection-mode #mindmap-panel.mm-attached {
+    border-color: var(--reader-border-subtle);
+    border-right-color: var(--reader-border-dashed);
+    box-shadow: -10px 0 25px -5px rgba(63, 58, 51, 0.07);
+}
+
+#mindmap-phone-btn {
+    position: relative;
+}
+#mindmap-phone-btn[hidden] {
+    display: none !important;
+}
+#mindmap-phone-btn .mm-phone-dot {
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: #cbd5e1;
+    pointer-events: none;
+}
+#mindmap-phone-btn[data-online="true"] .mm-phone-dot {
+    background: #22c55e;
+    box-shadow: 0 0 0 1.5px rgba(34, 197, 94, 0.22);
+}
+
+.mm-phone-pairing-pop {
+    position: absolute;
+    top: 44px;
+    right: 8px;
+    z-index: 50;
+}
+.mm-phone-pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+}
+.mm-phone-pop-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #334155;
+}
+body.eye-protection-mode .mm-phone-pairing-pop {
+    background-color: var(--reader-bg-surface);
+    border-color: var(--reader-border-subtle);
+}
+body.eye-protection-mode .mm-phone-pop-title {
+    color: var(--reader-text-primary);
+}
+
+/* =========================================================================
+   副屏跨屏鼠标入口（融合在左右分屏按钮正中间）与虚拟光标
+   ========================================================================= */
+.split-wings-control {
+    position: relative;
+    overflow: visible;
+}
+.split-wings-control:has(#extended-cursor-wrapper:not([hidden])) {
+    border-color: rgba(203, 213, 225, 0.85);
+    background: rgba(255, 255, 255, 0.6);
+}
+body.eye-protection-mode .split-wings-control:has(#extended-cursor-wrapper:not([hidden])) {
+    border-color: var(--reader-border-subtle);
+    background: rgba(251, 249, 242, 0.72);
+}
+
+#extended-cursor-wrapper {
+    position: relative;
+    height: 100%;
+    flex-shrink: 0;
+}
+#extended-cursor-wrapper[hidden] {
+    display: none !important;
+}
+.extended-cursor-btn {
+    position: relative;
+    width: calc(26px * var(--tb-scale, 1));
+    height: 100%;
+    padding: 0;
+    border-left: 1px solid rgba(203, 213, 225, 0.72);
+    border-right: 1px solid rgba(203, 213, 225, 0.72);
+    border-radius: 0;
+    flex-shrink: 0;
+}
+.extended-cursor-icon {
+    width: calc(16px * var(--tb-scale, 1));
+    height: calc(16px * var(--tb-scale, 1));
+}
+.extended-cursor-btn.is-active {
+    background: #eff6ff;
+    color: #2563eb;
+    box-shadow: inset 0 0 0 1px #bfdbfe;
+}
+body.eye-protection-mode .extended-cursor-btn {
+    border-left-color: var(--reader-border-subtle);
+    border-right-color: var(--reader-border-subtle);
+}
+body.eye-protection-mode .extended-cursor-btn.is-active {
+    background: #EFE9DD;
+    color: #1d4ed8;
+    box-shadow: inset 0 0 0 1px #C9C2B2;
+}
+.extended-online-dot {
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: #22c55e;
+    box-shadow: 0 0 0 1.2px #ffffff;
+    pointer-events: none;
+}
+
+.extended-cursor-dropdown {
+    position: absolute;
+    top: 100%;
+    left: 50%;
+    transform: translateX(-50%);
+    padding-top: 7px;
+    width: max-content;
+    min-width: 218px;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 0.16s ease, visibility 0.16s ease;
+    z-index: 80;
+}
+#extended-cursor-wrapper:hover .extended-cursor-dropdown,
+#extended-cursor-wrapper:focus-within .extended-cursor-dropdown,
+body.extended-cursor-active #extended-cursor-wrapper.ext-hover .extended-cursor-dropdown {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+}
+.extended-cursor-card {
+    width: 218px;
+    min-width: 218px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    box-shadow: 0 14px 30px -10px rgba(15, 23, 42, 0.18), 0 4px 10px -4px rgba(15, 23, 42, 0.06);
+    padding: 8px 9px 9px;
+    box-sizing: border-box;
+}
+.extended-cursor-status {
+    font-size: 11px;
+    line-height: 1.45;
+    color: #64748b;
+    padding: 0 2px 7px;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    user-select: none;
+}
+.extended-view-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+}
+.extended-view-btn {
+    height: 25px;
+    padding: 0 3px;
+    border-radius: 6px;
+    border: 1px solid #e2e8f0;
+    background: #f8fafc;
+    color: #475569;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.extended-view-btn:hover:not(:disabled),
+.extended-view-btn.ext-hover:not(:disabled) {
+    background: #ffffff;
+    color: #0f172a;
+    border-color: #cbd5e1;
+}
+.extended-view-btn.is-active {
+    background: #eff6ff;
+    color: #2563eb;
+    border-color: #bfdbfe;
+    font-weight: 600;
+}
+.extended-view-btn:disabled {
+    opacity: 0.36;
+    cursor: not-allowed;
+}
+
+body.eye-protection-mode .extended-cursor-card {
+    background-color: var(--reader-bg-surface);
+    border-color: var(--reader-border-subtle);
+}
+body.eye-protection-mode .extended-cursor-status {
+    color: var(--reader-text-secondary);
+}
+body.eye-protection-mode .extended-view-btn {
+    background-color: var(--reader-bg-surface-warm);
+    border-color: var(--reader-border-subtle);
+    color: var(--reader-text-secondary);
+}
+body.eye-protection-mode .extended-view-btn.is-active {
+    background-color: #EFE9DD;
+    border-color: #C9C2B2;
+    color: #1d4ed8;
+}
+
+/* 副屏编辑时固定在电脑主屏边缘的实时预览强化样式 */
+.latex-live-preview.is-offscreen-preview {
+    border-color: #93c5fd;
+    box-shadow: 0 12px 30px -8px rgba(37, 99, 235, 0.18), 0 4px 12px -4px rgba(15, 23, 42, 0.08);
+}
+body.eye-protection-mode .latex-live-preview.is-offscreen-preview {
+    border-color: #b7aa92;
+    box-shadow: 0 12px 28px -8px rgba(63, 58, 51, 0.16);
+}
+
+#extended-virtual-cursor {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 24px;
+    height: 24px;
+    pointer-events: none;
+    z-index: 2147483647;
+    will-change: transform;
+    overflow: visible;
+}
+#extended-virtual-cursor[hidden] {
+    display: none !important;
+}
+#extended-virtual-cursor svg {
+    display: block;
+    width: 24px;
+    height: 24px;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.38));
+}
+
+#extended-hover-tooltip {
+    position: fixed;
+    left: 0;
+    top: 0;
+    max-width: 280px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.92);
+    color: #f8fafc;
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: pre-line;
+    pointer-events: none;
+    z-index: 2147483646;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.24);
+    transition: opacity 0.1s ease;
+}
+#extended-hover-tooltip[hidden] {
+    display: none !important;
+}
+
+body.extended-cursor-active {
+    cursor: none !important;
+}
+body.extended-cursor-active .group.ext-hover > div[class*="group-hover:visible"],
+body.extended-cursor-active #extended-cursor-wrapper.ext-hover #extended-cursor-dropdown {
+    opacity: 1 !important;
+    visibility: visible !important;
+    pointer-events: auto;
+}
+body.extended-cursor-active .sidecar-hw-btn.ext-hover:not(:disabled) {
+    background: #f1f5f9;
+    color: #0f172a;
+}
+body.extended-cursor-active .sidecar-hw-pair-btn.ext-hover:not(:disabled) {
+    background: #f8fafc;
+    border-color: #bfdbfe;
+    color: #0f172a;
+}
+body.extended-cursor-active .sidecar-hw-primary-btn.ext-hover:not(:disabled) {
+    background: #1d4ed8;
+    color: #ffffff;
+}
+body.extended-cursor-active .sidecar-hw-exit-btn.ext-hover:not(:disabled) {
+    background: #fef2f2;
+    color: #dc2626;
+}
+body.extended-cursor-active .mm-card.ext-hover {
+    border-color: #93c5fd;
+    box-shadow: 0 3px 10px -2px rgba(37, 99, 235, 0.12);
+}
+body.extended-cursor-active .mm-tool-btn.ext-hover,
+body.extended-cursor-active .mm-dock-btn.ext-hover {
+    background: #ffffff;
+    color: #0f172a;
+}
+
+/* 跨屏鼠标（Pointer Lock）期间完整镜像顶部工具栏、侧边栏与悬浮控件的悬停视觉反馈 */
+body.extended-cursor-active #toggle-sidebar.ext-hover {
+    background-color: #f3f4f6;
+}
+body.extended-cursor-active #toggle-visibility-btn.ext-hover #visibility-icon {
+    transform: scale(1.05);
+}
+body.extended-cursor-active #deepseek-chat-btn.ext-hover {
+    background-color: #ffffff;
+    color: #2563eb;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+body.extended-cursor-active #toolbar-view-group > button.ext-hover,
+body.extended-cursor-active #fullscreen-btn.ext-hover {
+    background-color: #ffffff;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+body.extended-cursor-active .split-wings-control.ext-hover {
+    border-color: #e5e7eb;
+}
+body.extended-cursor-active #mindmap-btn.ext-hover,
+body.extended-cursor-active #sidecar-btn.ext-hover {
+    background-color: #ffffff;
+    color: #2563eb;
+}
+body.extended-cursor-active #extended-cursor-btn.ext-hover {
+    background-color: #ffffff;
+}
+body.extended-cursor-active #zoom-slider-wrapper.ext-hover {
+    opacity: 1;
+}
+body.extended-cursor-active #zoom-slider-wrapper.ext-hover #zoom-slider-thumb {
+    transform: translate(-50%, -50%) scale(1.25);
+    border-color: #60a5fa;
+}
+body.extended-cursor-active #tool-group .tool-btn.ext-hover {
+    background-color: #ffffff;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+body.extended-cursor-active #tool-group .tool-btn[data-tool="highlight"].ext-hover { color: #ca8a04; }
+body.extended-cursor-active #tool-group .tool-btn[data-tool="underline"].ext-hover { color: #dc2626; }
+body.extended-cursor-active #tool-group .tool-btn[data-tool="parenthesis"].ext-hover { color: #9333ea; }
+body.extended-cursor-active #tool-group .tool-btn[data-tool="brace"].ext-hover { color: #f97316; }
+body.extended-cursor-active #tool-group .tool-btn[data-tool="text"].ext-hover { color: #1f2937; }
+body.extended-cursor-active #tool-group .tool-btn[data-tool="arrow"].ext-hover { color: #2563eb; }
+body.extended-cursor-active #active-marker-btn.ext-hover { color: #ef4444; }
+body.extended-cursor-active .marker-select-btn.ext-hover { background-color: #fef2f2; }
+body.extended-cursor-active .marker-select-btn[data-type="asterisk"].ext-hover { background-color: #eff6ff; }
+body.extended-cursor-active #color-group .color-btn.ext-hover {
+    transform: scale(1.16);
+    box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.45);
+}
+body.extended-cursor-active #custom-color-wrapper.ext-hover {
+    box-shadow: 0 0 0 2px #d1d5db;
+}
+body.extended-cursor-active #open-btn.ext-hover {
+    background-color: #f9fafb;
+    color: #2563eb;
+}
+body.extended-cursor-active #open-new-btn.ext-hover,
+body.extended-cursor-active #open-companion-btn.ext-hover,
+body.extended-cursor-active #cloud-sync-btn.ext-hover {
+    background-color: #eff6ff;
+    color: #2563eb;
+}
+body.extended-cursor-active #close-app-btn.ext-hover {
+    background-color: #fef2f2;
+    color: #dc2626;
+}
+body.extended-cursor-active #save-dropdown-wrapper.ext-hover #save-icon {
+    transform: scale(1.1);
+}
+body.extended-cursor-active .quick-folder-btn.ext-hover,
+body.extended-cursor-active #space-save-toggle.ext-hover,
+body.extended-cursor-active #backquote-fullscreen-toggle.ext-hover {
+    background-color: #eff6ff;
+    border-color: #93c5fd;
+    color: #2563eb;
+}
+body.extended-cursor-active #dict-trigger-btn.ext-hover,
+body.extended-cursor-active #outline-trigger-btn.ext-hover,
+body.extended-cursor-active #time-trigger-btn.ext-hover {
+    background-color: #f9fafb;
+}
+body.extended-cursor-active #dict-trigger-btn.ext-hover svg,
+body.extended-cursor-active #outline-trigger-btn.ext-hover i,
+body.extended-cursor-active #time-trigger-btn.ext-hover svg {
+    color: #3b82f6;
+}
+body.extended-cursor-active #page-hud button.ext-hover,
+body.extended-cursor-active #sidebar button.ext-hover {
+    background-color: rgba(243, 244, 246, 0.9);
+    color: #2563eb;
+}
+body.extended-cursor-active #sidebar .sidebar-item.ext-hover {
+    border-color: #bfdbfe;
+    box-shadow: 0 2px 6px rgba(37, 99, 235, 0.08);
+}
+body.eye-protection-mode.extended-cursor-active #toolbar-view-group > button.ext-hover,
+body.eye-protection-mode.extended-cursor-active #fullscreen-btn.ext-hover,
+body.eye-protection-mode.extended-cursor-active #tool-group .tool-btn.ext-hover,
+body.eye-protection-mode.extended-cursor-active #mindmap-btn.ext-hover,
+body.eye-protection-mode.extended-cursor-active #sidecar-btn.ext-hover,
+body.eye-protection-mode.extended-cursor-active #extended-cursor-btn.ext-hover,
+body.eye-protection-mode.extended-cursor-active #deepseek-chat-btn.ext-hover {
+    background-color: var(--reader-bg-surface);
+}
+body.eye-protection-mode.extended-cursor-active #toggle-sidebar.ext-hover,
+body.eye-protection-mode.extended-cursor-active #open-btn.ext-hover,
+body.eye-protection-mode.extended-cursor-active #dict-trigger-btn.ext-hover,
+body.eye-protection-mode.extended-cursor-active #outline-trigger-btn.ext-hover,
+body.eye-protection-mode.extended-cursor-active #time-trigger-btn.ext-hover {
+    background-color: var(--reader-bg-surface-warm);
+}
+
+/* 折叠细条工具栏模式（body.toolbar-collapsed）下的跨屏鼠标 .ext-hover 完整适配 */
+body.toolbar-collapsed.extended-cursor-active #toggle-sidebar.ext-hover,
+body.toolbar-collapsed.extended-cursor-active #deepseek-chat-btn.ext-hover,
+body.toolbar-collapsed.extended-cursor-active .tool-btn.ext-hover,
+body.toolbar-collapsed.extended-cursor-active .color-btn.ext-hover,
+body.toolbar-collapsed.extended-cursor-active #custom-color-wrapper.ext-hover {
+    background-color: transparent !important;
+    box-shadow: none !important;
+    transform: none !important;
+}
+body.toolbar-collapsed.extended-cursor-active #toggle-sidebar.ext-hover::after {
+    width: 6px;
+    height: 6px;
+    background-color: #4b5563 !important;
+}
+body.toolbar-collapsed.extended-cursor-active #deepseek-chat-btn.ext-hover::after,
+body.toolbar-collapsed.extended-cursor-active .tool-btn.ext-hover::after,
+body.toolbar-collapsed.extended-cursor-active #marker-dropdown-wrapper.ext-hover #active-marker-btn::after,
+body.toolbar-collapsed.extended-cursor-active .color-btn.ext-hover::after,
+body.toolbar-collapsed.extended-cursor-active #custom-color-wrapper.ext-hover::after {
+    height: 4px;
+}
+body.toolbar-collapsed.extended-cursor-active #deepseek-chat-btn.ext-hover::after { background-color: #2563eb !important; }
+body.toolbar-collapsed.extended-cursor-active #deepseek-chat-btn.is-error.ext-hover::after { background-color: #b91c1c !important; }
+body.toolbar-collapsed.extended-cursor-active .tool-btn[data-tool="highlight"].ext-hover::after { background-color: #ca8a04 !important; }
+body.toolbar-collapsed.extended-cursor-active .tool-btn[data-tool="underline"].ext-hover::after { background-color: #dc2626 !important; }
+body.toolbar-collapsed.extended-cursor-active .tool-btn[data-tool="parenthesis"].ext-hover::after { background-color: #9333ea !important; }
+body.toolbar-collapsed.extended-cursor-active .tool-btn[data-tool="brace"].ext-hover::after { background-color: #f97316 !important; }
+body.toolbar-collapsed.extended-cursor-active .tool-btn[data-tool="text"].ext-hover::after { background-color: #1f2937 !important; }
+body.toolbar-collapsed.extended-cursor-active .tool-btn[data-tool="arrow"].ext-hover::after { background-color: #2563eb !important; }
+body.toolbar-collapsed.extended-cursor-active #active-marker-btn.ext-hover::after,
+body.toolbar-collapsed.extended-cursor-active #marker-dropdown-wrapper.ext-hover #active-marker-btn::after { background-color: #ef4444 !important; }
+body.toolbar-collapsed.extended-cursor-active .color-btn[data-color="#fde047"].ext-hover::after { background-color: #fde047 !important; }
+body.toolbar-collapsed.extended-cursor-active .color-btn[data-color="#f87171"].ext-hover::after { background-color: #f87171 !important; }
+body.toolbar-collapsed.extended-cursor-active .color-btn[data-color="#4ade80"].ext-hover::after { background-color: #4ade80 !important; }
+body.toolbar-collapsed.extended-cursor-active .color-btn[data-color="#60a5fa"].ext-hover::after { background-color: #60a5fa !important; }
+body.toolbar-collapsed.extended-cursor-active .color-btn[data-color="#000000"].ext-hover::after { background-color: #000000 !important; }
+body.toolbar-collapsed.extended-cursor-active #custom-color-wrapper.ext-hover::after { background-color: var(--custom-color, #fde047) !important; }
+body.toolbar-collapsed.extended-cursor-active #toggle-toolbar-btn.ext-hover {
+    background-color: #f3f4f6;
+    color: #2563eb;
+}
+body.eye-protection-mode.toolbar-collapsed.extended-cursor-active #toggle-toolbar-btn.ext-hover {
+    background-color: var(--reader-bg-surface-warm);
+    color: #2563eb;
+}
+
 
 
 

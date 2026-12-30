@@ -308,7 +308,7 @@ function pausePdfWorkForHandDrag() {
         }
     }
 }
-function resumePdfWorkAfterHandDrag() {
+function resumePdfWorkAfterHandDrag(options = {}) {
     if (!state.pdfDoc || isHandDragBusy()) return;
     if (!state.isZooming) els.pagesContainer.classList.remove('pdf-interacting');
     if (state.isZooming) {
@@ -321,7 +321,10 @@ function resumePdfWorkAfterHandDrag() {
     }
     pumpRepaints();
     refreshPdfRenderWindow(true);
-    schedulePdfDetail();
+    // 拖拽未松手前的短暂停顿不重建高清细节层，避免极慢拖拽时 detail 画布反复创建/销毁导致页面闪动
+    if (!options.midDrag && !state.handDrag?.isDragging) {
+        schedulePdfDetail();
+    }
 }
 window.pausePdfWorkForHandDrag = pausePdfWorkForHandDrag;
 window.resumePdfWorkAfterHandDrag = resumePdfWorkAfterHandDrag;
@@ -520,9 +523,9 @@ function cancelPdfDetail(pageNum) {
 }
 function schedulePdfDetail() {
     clearTimeout(detailTimer);
-    if (document.hidden || state.isZooming || isHandDragBusy()) return;
+    if (document.hidden || state.isZooming || isHandDragBusy() || state.handDrag?.isDragging) return;
     detailTimer = setTimeout(async () => {
-        if (!state.pdfDoc || document.hidden || state.isZooming || isHandDragBusy()) return;
+        if (!state.pdfDoc || document.hidden || state.isZooming || isHandDragBusy() || state.handDrag?.isDragging) return;
         const doc = state.pdfDoc;
         const token = state.loadToken;
         const targetScale = state.scale;

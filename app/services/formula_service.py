@@ -512,6 +512,29 @@ def phone(body, deepseek=None):
         )
     elif action == 'sidecar_reset':
         app.reset_sidecar()
+    elif action == 'mirror_sync':
+        req_purpose = body.get('purpose') if body.get('purpose') in ('formula', 'whiteboard') else None
+        if req_purpose:
+            entry['active_purpose'] = req_purpose
+        app.set_mirror_state(
+            active=bool(body.get('active', True)),
+            kind=str(body.get('kind') or 'mindmap'),
+            w=body.get('width', 600),
+            h=body.get('height', 900),
+            frame_image=body.get('frameImage'),
+            page=body.get('page', 0),
+            total_pages=body.get('totalPages', 0),
+            available=body.get('available') if isinstance(body.get('available'), list) else None,
+            purpose=req_purpose,
+        )
+    elif action == 'extended_state':
+        app.set_extended_state(
+            active=body.get('active') if 'active' in body else None,
+            view=body.get('view'),
+            available=body.get('available') if isinstance(body.get('available'), list) else None,
+        )
+    elif action == 'pc_cursor':
+        app.update_pc_cursor(body.get('cursor') if isinstance(body.get('cursor'), dict) else body)
     elif action != 'state':
         raise ValueError('未知的手机操作')
     result = {'ok': True, **app.snapshot(
@@ -568,7 +591,9 @@ def handle(handler, deepseek=None):
         elif route == '/api/formula/cancel':
             result = cancel_recognize(body)
         elif route == '/api/formula/phone':
-            handler._formula_state_poll = body.get('action') in ('state', 'context', 'sidecar_sync')
+            handler._formula_state_poll = body.get('action') in (
+                'state', 'context', 'sidecar_sync', 'mirror_sync', 'extended_state', 'pc_cursor'
+            )
             result = phone(body, deepseek)
         else:
             _drain_request(handler)

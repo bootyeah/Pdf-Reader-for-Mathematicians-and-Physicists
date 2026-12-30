@@ -46,6 +46,58 @@
     touch-action:none;cursor:crosshair}
   #eraserRing{position:absolute;left:0;top:0;z-index:1;pointer-events:none;
     border:1px solid #999;border-radius:50%}
+  #pcDragOverlay{position:absolute;inset:0;width:100%;height:100%;z-index:14;
+    pointer-events:none;overflow:visible;display:none}
+  #pcDragOverlay.is-visible{display:block}
+  #pcCursor{position:absolute;left:0;top:0;z-index:15;pointer-events:none;
+    will-change:transform;width:24px;height:24px;overflow:visible}
+  #pcCursor[hidden]{display:none !important}
+  #pcCursor svg{display:block;width:24px;height:24px;
+    transition:transform .06s ease;
+    filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
+  #pcCursor.is-down svg{transform:scale(.92)}
+  #pcCursor .pc-cursor-ring{position:absolute;left:0;top:0;width:20px;height:20px;
+    margin:-10px 0 0 -10px;border-radius:50%;border:2px solid rgba(59,130,246,.88);
+    background:rgba(59,130,246,.18);opacity:0;transform:scale(.5);
+    transition:opacity .08s ease,transform .1s ease;pointer-events:none}
+  #pcCursor.is-down .pc-cursor-ring{opacity:1;transform:scale(1)}
+  #pcCursor.is-right-down .pc-cursor-ring{border-color:rgba(245,158,11,.9);background:rgba(245,158,11,.18)}
+  .pc-click-ripple{position:absolute;left:0;top:0;width:26px;height:26px;
+    margin:-13px 0 0 -13px;border-radius:50%;border:2px solid rgba(59,130,246,.85);
+    background:rgba(59,130,246,.14);pointer-events:none;z-index:14;
+    animation:pcRipple .3s cubic-bezier(.16,1,.3,1) forwards}
+  .pc-click-ripple.right{border-color:rgba(245,158,11,.88);background:rgba(245,158,11,.16)}
+  @keyframes pcRipple{
+    0%{opacity:.92;transform:translate3d(var(--rx),var(--ry),0) scale(.35)}
+    100%{opacity:0;transform:translate3d(var(--rx),var(--ry),0) scale(1.65)}
+  }
+  #mirrorSwitch{display:flex;align-items:center;gap:2px;padding:2px;
+    border:1px solid var(--line);border-radius:10px;background:rgba(26,29,36,.92);flex:none;
+    max-width:56vw;overflow-x:auto;scrollbar-width:none}
+  #mirrorSwitch::-webkit-scrollbar{display:none}
+  #mirrorSwitch[hidden]{display:none !important}
+  #mirrorSwitch button{flex:none;min-height:30px;padding:4px 8px;border-radius:8px;
+    border:1px solid transparent;background:transparent;color:var(--dim);
+    font-size:12px;font-weight:600;line-height:1;white-space:nowrap}
+  #mirrorSwitch button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  @media (max-width:440px){
+    #mirrorSwitch button{min-height:28px;padding:4px 6px;font-size:11px}
+  }
+  #app.mirror-scene #colorPalette,
+  #app.mirror-scene footer,
+  #app.mirror-scene #palmGuardBtn,
+  #app.mirror-scene #fullscreenEraserBtn,
+  #app.mirror-scene #fullscreenUndoBtn,
+  #app.mirror-scene #fullscreenClearBtn,
+  #app.mirror-scene #fullscreenRecognizeBtn,
+  #app.mirror-scene #fullscreenSelectBtn,
+  #app.mirror-scene #fullscreenWidthBar,
+  #app.mirror-scene #selectionModes,
+  #app.mirror-scene #regionRecogBar,
+  #app.mirror-scene #palmRest,
+  #app.mirror-scene #hint,
+  #app.mirror-scene #pageNav{display:none !important}
+  #app.mirror-scene #board{cursor:default}
   #canvasView{position:absolute;left:10px;bottom:10px;z-index:7;display:flex;align-items:center;gap:8px;
     color:#64748b;font-size:12px;font-variant-numeric:tabular-nums}
   #resetViewBtn{flex:none;min-height:40px;padding:8px 10px;font-size:12px;
@@ -430,6 +482,7 @@
   <header>
     <button id="dot" type="button" tabindex="-1" aria-label="连接中…" title="连接中…"></button>
     <span id="title">airtex</span>
+    <div id="mirrorSwitch" role="group" aria-label="副屏区域" hidden></div>
     <span id="status">连接中…</span>
     <button id="palmGuardBtn" type="button" aria-label="辅助防误触" title="辅助防误触：减少大面积触碰和多指误写，无法完全区分普通电容笔与手指" aria-pressed="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z"/><path d="m8 12 3 3 5-6"/></svg><span>防误触</span>
@@ -452,6 +505,8 @@
   <div id="stage">
     <canvas id="board" aria-label="手写公式画板"></canvas>
     <div id="eraserRing" hidden aria-hidden="true"></div>
+    <svg id="pcDragOverlay" aria-hidden="true"></svg>
+    <div id="pcCursor" hidden aria-hidden="true"></div>
     <button id="fullscreenSelectBtn" class="fullscreen-tool" type="button" aria-label="框选并移动笔迹" title="框选并移动笔迹" aria-pressed="false">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-dasharray="3 3" d="M4 4h16v16H4Z"/><path d="m10 10 9 3-4 2-2 4Z"/></svg>
     </button>
@@ -620,15 +675,18 @@
   }
 
   function updateViewBtnLabel() {
+    var mirror = (typeof isMirrorScene === "function") && isMirrorScene();
     var label;
     if (writingFullscreen) {
-      label = isTablet ? "退出全屏" : "显示工具";
+      label = (isTablet || mirror) ? "退出全屏" : "显示工具";
     } else {
-      label = "全屏书写";
+      label = mirror ? "全屏显示" : "全屏书写";
     }
     $("viewBtn").textContent = label;
     $("viewBtn").setAttribute("aria-pressed", String(writingFullscreen));
-    $("viewBtn").title = writingFullscreen ? (isTablet ? "退出全屏书写模式" : "显示撤销、橡皮和识别按钮") : "收起工具，全屏书写";
+    $("viewBtn").title = writingFullscreen
+      ? ((isTablet || mirror) ? "退出全屏模式" : "显示撤销、橡皮和识别按钮")
+      : (mirror ? "隐藏顶栏，全屏查看副屏内容" : "收起工具，全屏书写");
   }
 
   function setWritingFullscreen(on) {
@@ -676,12 +734,29 @@
   var serverScene = "board", activePurpose = window.AIRTEX_PARAGRAPH ? "whiteboard" : "formula";
   var sidecarPage = 0, sidecarTotal = 0, sidecarBgRev = -1, sidecarBgImg = null, sidecarBgRetryTimer = 0;
   var sidecarWithPdf = false, sidecarViews = Object.create(null), savedBoardState = null;
+  var mirrorImg = null, mirrorRev = -1, mirrorKind = "", mirrorPage = 0, mirrorTotal = 0;
+  var mirrorAvailable = [], mirrorViews = Object.create(null), mirrorRetryTimer = 0;
+  var mirrorPan = null;
+  var pcCursor = { visible: false, target: "", x: 0, y: 0, cursor: "default", down: false, page: 0 };
+  var pcCursorLastShape = "", pcCursorEl = $("pcCursor");
 
   function isSidecar() { return serverScene === "sidecar" && sidecarPage > 0; }
+  function isMirrorScene() { return serverScene === "mindmap"; }
   function isParagraphMode() { return activePurpose === "whiteboard" || (isSidecar() && activePurpose !== "formula"); }
   // 草稿始终从 x=0 开始。并排时 PDF 占 [-doc.w, 0]，只改变视野，不重写笔迹。
   function boardWidth() { return isSidecar() && sidecarWithPdf ? 2 * doc.w : doc.w; }
   function sidecarViewKey() { return sidecarPage + (sidecarWithPdf ? ":pdf" : ""); }
+  function mirrorViewKey() { return serverScene + ":" + doc.w + "x" + doc.h; }
+  function releaseBitmapSafely(img) {
+    if (img && typeof img.close === "function") {
+      try { img.close(); } catch (_) {}
+    }
+  }
+  function isDrawableImg(img) {
+    if (!img) return false;
+    if (typeof ImageBitmap !== "undefined" && img instanceof ImageBitmap) return img.width > 0 && img.height > 0;
+    return !!(img.complete && img.naturalWidth > 0);
+  }
   function restoreSidecarView() {
     view = sidecarViews[sidecarViewKey()] || { x: 0, y: 0, scale: 0 };
     if (!view.scale) fitSidecarView();
@@ -694,6 +769,194 @@
     if (!(view.scale > 0)) view.scale = Math.min(cssW / boardWidth(), cssH / doc.h);
     view.x = ((sidecarWithPdf ? 0 : doc.w) - cssW / view.scale) / 2;
     view.y = (doc.h - cssH / view.scale) / 2;
+  }
+  function fitMirrorView() {
+    view.fitMirror = true;
+    if (!cssW || !cssH || !doc.w || !doc.h) return;
+    var pad = Math.min(10, Math.min(cssW, cssH) * 0.02);
+    view.scale = Math.min((cssW - pad * 2) / doc.w, (cssH - pad * 2) / doc.h);
+    if (!(view.scale > 0)) view.scale = Math.min(cssW / doc.w, cssH / doc.h);
+    view.x = (doc.w - cssW / view.scale) / 2;
+    view.y = (doc.h - cssH / view.scale) / 2;
+  }
+  function restoreMirrorView() {
+    view = mirrorViews[mirrorViewKey()] || { x: 0, y: 0, scale: 0 };
+    if (!view.scale) fitMirrorView();
+  }
+
+  var PC_CURSOR_SHAPES = {
+    "default": { hx: 3, hy: 2, svg: '<svg viewBox="0 0 24 24"><path d="M4 2.5 L4 19.5 L8.6 15.1 L11.7 21.5 L14.1 20.3 L11 14 L17.3 14 Z" fill="#111827" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/></svg>' },
+    "pointer": { hx: 8, hy: 2, svg: '<svg viewBox="0 0 24 24"><path d="M8.5 2.5 C9.6 2.5 10.3 3.2 10.3 4.3 V10.2 C10.8 9.8 11.4 9.6 12 9.8 C12.7 10 13.1 10.4 13.3 10.9 C13.9 10.5 14.7 10.5 15.3 10.9 C15.8 11.2 16.1 11.7 16.2 12.2 C16.9 11.9 17.8 12.2 18.2 12.9 C18.5 13.5 18.5 14.3 18.4 15.5 C18.2 17.9 17.1 20.4 15.5 21.5 H9.4 C8.2 21.5 7.2 20.8 6.6 19.7 L4.1 15.1 C3.6 14.2 3.9 13.1 4.7 12.6 C5.4 12.2 6.3 12.4 6.8 13.1 L7.2 13.7 V4.3 C7.2 3.2 7.7 2.5 8.5 2.5 Z" fill="#ffffff" stroke="#111827" stroke-width="1.6" stroke-linejoin="round"/></svg>' },
+    "text": { hx: 11, hy: 12, svg: '<svg viewBox="0 0 24 24"><path d="M8 4 H16 M12 4 V20 M8 20 H16" fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round"/><path d="M8 4 H16 M12 4 V20 M8 20 H16" fill="none" stroke="#111827" stroke-width="1.7" stroke-linecap="round"/></svg>' },
+    "crosshair": { hx: 12, hy: 12, svg: '<svg viewBox="0 0 24 24"><path d="M12 3 V21 M3 12 H21" fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round"/><path d="M12 3 V21 M3 12 H21" fill="none" stroke="#111827" stroke-width="1.6" stroke-linecap="round"/></svg>' },
+    "grab": { hx: 11, hy: 11, svg: '<svg viewBox="0 0 24 24"><path d="M7 11 V5.5 a1.2 1.2 0 0 1 2.4 0 V10 V4.5 a1.2 1.2 0 0 1 2.4 0 V10 V5.2 a1.2 1.2 0 0 1 2.4 0 V10.5 V7.2 a1.2 1.2 0 0 1 2.4 0 V14.5 C16.6 18.2 14.4 20.5 11.2 20.5 C8.4 20.5 6.4 18.9 5.3 16.4 L3.8 13.1 a1.3 1.3 0 0 1 2.2 -1.3 L7 13.2 Z" fill="#ffffff" stroke="#111827" stroke-width="1.6" stroke-linejoin="round"/></svg>' },
+    "grabbing": { hx: 11, hy: 11, svg: '<svg viewBox="0 0 24 24"><path d="M6.5 11.2 V8.6 a1.2 1.2 0 0 1 2.4 0 V10.5 V7.8 a1.2 1.2 0 0 1 2.4 0 V10.5 V8.2 a1.2 1.2 0 0 1 2.4 0 V10.8 V9.2 a1.2 1.2 0 0 1 2.4 0 V14.6 C16.1 18 14.1 20 11 20 C8.4 20 6.5 18.6 5.6 16.2 L4.6 13.6 a1.2 1.2 0 0 1 1.9 -1.4 Z" fill="#ffffff" stroke="#111827" stroke-width="1.6" stroke-linejoin="round"/></svg>' },
+    "move": { hx: 12, hy: 12, svg: '<svg viewBox="0 0 24 24"><path d="M12 2 L15 5.5 H13 V10.5 H18.5 V8.5 L22 12 L18.5 15.5 V13.5 H13 V18.5 H15 L12 22 L9 18.5 H11 V13.5 H5.5 V15.5 L2 12 L5.5 8.5 V10.5 H11 V5.5 H9 Z" fill="#111827" stroke="#ffffff" stroke-width="1.3" stroke-linejoin="round"/></svg>' },
+    "col-resize": { hx: 12, hy: 12, svg: '<svg viewBox="0 0 24 24"><path d="M12 4 V20 M8 8 L3.5 12 L8 16 M16 8 L20.5 12 L16 16" fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 4 V20 M8 8 L3.5 12 L8 16 M16 8 L20.5 12 L16 16" fill="none" stroke="#111827" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>' },
+    "nwse-resize": { hx: 12, hy: 12, svg: '<svg viewBox="0 0 24 24"><path d="M5 5 L19 19 M5 11 V5 H11 M19 13 V19 H13" fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 5 L19 19 M5 11 V5 H11 M19 13 V19 H13" fill="none" stroke="#111827" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>' }
+  };
+  function normalizeCursorShape(name) {
+    if (!name || name === "auto") return "default";
+    if (name === "ew-resize" || name === "e-resize" || name === "w-resize") return "col-resize";
+    if (name === "se-resize" || name === "nw-resize") return "nwse-resize";
+    if (PC_CURSOR_SHAPES[name]) return name;
+    return "default";
+  }
+  var pcDragOverlayEl = $("pcDragOverlay");
+  var pcCursorPrevDown = false;
+  var pcClickRippleCount = 0;
+  var pendingBinaryMirrorRev = -1;
+  var pendingBinarySidecarRev = -1;
+
+  function spawnPcClickRipple(sx, sy, button) {
+    var stageEl = $("stage");
+    if (!stageEl) return;
+    pcClickRippleCount++;
+    var r = document.createElement("span");
+    r.className = "pc-click-ripple" + (button === 2 ? " right" : "");
+    r.style.setProperty("--rx", sx.toFixed(1) + "px");
+    r.style.setProperty("--ry", sy.toFixed(1) + "px");
+    stageEl.appendChild(r);
+    setTimeout(function () { if (r.parentNode) r.parentNode.removeChild(r); }, 340);
+  }
+
+  function renderPcDragOverlay(cx, cy) {
+    if (!pcDragOverlayEl) return;
+    var d = pcCursor.drag;
+    if (!d || !pcCursor.visible || !(scale > 0)) {
+      if (pcDragOverlayEl.classList.contains("is-visible")) {
+        pcDragOverlayEl.classList.remove("is-visible");
+        pcDragOverlayEl.innerHTML = "";
+      }
+      return;
+    }
+    var sx = (offX + d.sx * scale) / dpr;
+    var sy = (offY + d.sy * scale) / dpr;
+    var html = "";
+    if (d.kind === "arrow") {
+      var col = d.color || "#2563eb";
+      var dx = cx - sx, dy = cy - sy;
+      var len = Math.hypot(dx, dy);
+      var ux = len > 0.5 ? dx / len : 1, uy = len > 0.5 ? dy / len : 0;
+      var head = Math.min(14, Math.max(8, len * 0.22));
+      var a1x = cx - head * ux - head * 0.48 * uy, a1y = cy - head * uy + head * 0.48 * ux;
+      var a2x = cx - head * ux + head * 0.48 * uy, a2y = cy - head * uy - head * 0.48 * ux;
+      html = '<line x1="' + sx.toFixed(1) + '" y1="' + sy.toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + cy.toFixed(1) + '" stroke="rgba(15,23,42,0.34)" stroke-width="5" stroke-linecap="round"/>'
+        + '<line x1="' + sx.toFixed(1) + '" y1="' + sy.toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + cy.toFixed(1) + '" stroke="' + col + '" stroke-width="2.8" stroke-linecap="round"/>'
+        + '<polygon points="' + cx.toFixed(1) + ',' + cy.toFixed(1) + ' ' + a1x.toFixed(1) + ',' + a1y.toFixed(1) + ' ' + a2x.toFixed(1) + ',' + a2y.toFixed(1) + '" fill="' + col + '" stroke="rgba(15,23,42,0.45)" stroke-width="1.1"/>';
+    } else if (d.kind === "box" && Array.isArray(d.box) && d.box.length === 4) {
+      var bx = (offX + d.box[0] * scale) / dpr;
+      var by = (offY + d.box[1] * scale) / dpr;
+      var bw = Math.max(10, (d.box[2] * scale) / dpr);
+      var bh = Math.max(10, (d.box[3] * scale) / dpr);
+      html = '<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="3.5" fill="#2563eb" opacity="0.55"/>'
+        + '<rect x="' + bx.toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="6" fill="rgba(59,130,246,0.12)" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="5 3"/>';
+    } else if (d.kind === "select") {
+      var rx = Math.min(sx, cx), ry = Math.min(sy, cy);
+      var rw = Math.max(4, Math.abs(cx - sx)), rh = Math.max(12, Math.abs(cy - sy));
+      html = '<rect x="' + rx.toFixed(1) + '" y="' + ry.toFixed(1) + '" width="' + rw.toFixed(1) + '" height="' + rh.toFixed(1) + '" rx="3" fill="rgba(59,130,246,0.18)" stroke="rgba(37,99,235,0.65)" stroke-width="1.2"/>';
+    } else {
+      html = '<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="4" fill="rgba(59,130,246,0.22)" stroke="rgba(37,99,235,0.75)" stroke-width="1.5"/>'
+        + '<line x1="' + sx.toFixed(1) + '" y1="' + sy.toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + cy.toFixed(1) + '" stroke="rgba(37,99,235,0.55)" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round"/>';
+    }
+    pcDragOverlayEl.innerHTML = html;
+    if (!pcDragOverlayEl.classList.contains("is-visible")) pcDragOverlayEl.classList.add("is-visible");
+  }
+
+  function updatePcCursorEl() {
+    if (!pcCursorEl) return;
+    var match = false;
+    if (pcCursor.visible && scale > 0) {
+      if (isSidecar() && pcCursor.target === "sidecar" && (!pcCursor.page || pcCursor.page === sidecarPage)) match = true;
+      else if (serverScene === "mindmap" && pcCursor.target === "mindmap") match = true;
+    }
+    if (!match) {
+      if (!pcCursorEl.hidden) pcCursorEl.hidden = true;
+      if (pcDragOverlayEl && pcDragOverlayEl.classList.contains("is-visible")) {
+        pcDragOverlayEl.classList.remove("is-visible");
+        pcDragOverlayEl.innerHTML = "";
+      }
+      pcCursorPrevDown = false;
+      return;
+    }
+    var shapeKey = normalizeCursorShape(pcCursor.cursor);
+    var shape = PC_CURSOR_SHAPES[shapeKey] || PC_CURSOR_SHAPES["default"];
+    if (pcCursorLastShape !== shapeKey) {
+      pcCursorLastShape = shapeKey;
+      pcCursorEl.innerHTML = '<span class="pc-cursor-ring" style="left:' + shape.hx + 'px;top:' + shape.hy + 'px"></span>' + shape.svg;
+    }
+    var sx = (offX + pcCursor.x * scale) / dpr;
+    var sy = (offY + pcCursor.y * scale) / dpr;
+    pcCursorEl.style.transform = "translate3d(" + (sx - shape.hx).toFixed(2) + "px," + (sy - shape.hy).toFixed(2) + "px,0)";
+    var isDown = !!pcCursor.down;
+    if (isDown && !pcCursorPrevDown) {
+      spawnPcClickRipple(sx, sy, pcCursor.button || 0);
+    }
+    pcCursorPrevDown = isDown;
+    pcCursorEl.classList.toggle("is-down", isDown);
+    pcCursorEl.classList.toggle("is-right-down", isDown && pcCursor.button === 2);
+    if (pcCursorEl.hidden) pcCursorEl.hidden = false;
+    renderPcDragOverlay(sx, sy);
+  }
+  function applyPcCursorMsg(msg) {
+    if (!msg || typeof msg !== "object") return;
+    pcCursor.visible = !!msg.visible;
+    pcCursor.target = String(msg.target || "");
+    pcCursor.x = Number(msg.x) || 0;
+    pcCursor.y = Number(msg.y) || 0;
+    pcCursor.cursor = String(msg.cursor || "default");
+    pcCursor.down = !!msg.down;
+    pcCursor.button = Number(msg.button) || 0;
+    pcCursor.drag = (msg.drag && typeof msg.drag === "object") ? msg.drag : null;
+    pcCursor.page = Number(msg.page) || 0;
+    updatePcCursorEl();
+  }
+  function updateMirrorSwitchUI() {
+    var box = $("mirrorSwitch");
+    if (!box) return;
+    var list = Array.isArray(mirrorAvailable) ? mirrorAvailable.filter(function (v) {
+      return v === "mindmap" || v === "sidecar" || v === "board" || v === "formula";
+    }) : [];
+    var show = list.length > 1;
+    box.hidden = !show;
+    if (!show) return;
+    var labels = { mindmap: "导图", sidecar: "草稿", formula: "公式", board: "白板" };
+    var effectiveActive = serverScene;
+    if (serverScene === "board") {
+      effectiveActive = (activePurpose === "formula" && list.indexOf("formula") >= 0) ? "formula" : "board";
+    }
+    var key = list.join(",") + "|" + effectiveActive;
+    if (box.dataset.key === key) return;
+    box.dataset.key = key;
+    box.innerHTML = "";
+    list.forEach(function (v) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = labels[v] || v;
+      btn.dataset.view = v;
+      var active = (effectiveActive === v);
+      btn.className = active ? "on" : "";
+      btn.setAttribute("aria-pressed", String(active));
+      btn.onclick = function () {
+        if (effectiveActive === v) return;
+        if (!send({ type: "mirror_view", view: v })) {
+          api("/api/mirror_view", { view: v }, function () {});
+        }
+      };
+      box.appendChild(btn);
+    });
+  }
+  function updateSceneChrome() {
+    var mirror = isMirrorScene();
+    $("app").classList.toggle("mirror-scene", mirror);
+    if ($("title")) {
+      if (serverScene === "mindmap") $("title").textContent = "思维导图";
+      else if (serverScene === "sidecar") $("title").textContent = sidecarPage > 0 ? ("草稿 · P" + sidecarPage) : "无界草稿";
+      else $("title").textContent = activePurpose === "formula" ? "公式手写" : (window.AIRTEX_NAME || "airtex");
+    }
+    updateMirrorSwitchUI();
+    updateViewBtnLabel();
+    updatePcCursorEl();
   }
 
   function newPage() {
@@ -745,7 +1008,7 @@
   }
   var saveLocalTimer = 0;
   function saveLocalPageDebounced(delayMs) {
-    if (isSidecar()) { saveLocalPage(); return; }
+    if (isSidecar() || isMirrorScene()) { saveLocalPage(); return; }
     if (saveLocalTimer) clearTimeout(saveLocalTimer);
     saveLocalTimer = setTimeout(function () {
       saveLocalTimer = 0;
@@ -754,6 +1017,11 @@
   }
   function saveLocalPage() {
     if (saveLocalTimer) { clearTimeout(saveLocalTimer); saveLocalTimer = 0; }
+    if (isMirrorScene()) {
+      if (view.fitMirror) delete mirrorViews[mirrorViewKey()];
+      else if (view.scale > 0) mirrorViews[mirrorViewKey()] = { x: view.x, y: view.y, scale: view.scale };
+      return;
+    }
     if (isSidecar()) {
       // 并排全览随屏幕尺寸重新适配，只缓存手动缩放或平移过的视图。
       if (view.fitPair) delete sidecarViews[sidecarViewKey()];
@@ -1144,6 +1412,7 @@
     scale = view.scale * dpr;
     offX = -view.x * scale; offY = -view.y * scale;
     $("zoomLevel").textContent = Math.round(view.scale / Math.min(cssW / boardWidth(), cssH / doc.h) * 100) + "%";
+    updatePcCursorEl();
   }
 
   function fitCanvas() {
@@ -1159,7 +1428,8 @@
     canvas.height = Math.round(cssH * dpr);
     canvas.style.width = cssW + "px";
     canvas.style.height = cssH + "px";
-    if (view.fitPair) fitSidecarView();
+    if (isMirrorScene() && view.fitMirror) fitMirrorView();
+    else if (view.fitPair) fitSidecarView();
     else {
       fitDocToCanvas();
       if (center) { view.x = center[0] - cssW / view.scale / 2; view.y = center[1] - cssH / view.scale / 2; }
@@ -1303,13 +1573,25 @@
   function paintBoardBackgroundOn(c) {
     c.save();
     c.setTransform(1, 0, 0, 1, 0, 0);
-    if (isSidecar()) {
+    if (isMirrorScene()) {
+      c.fillStyle = "#e5e7eb";
+      c.fillRect(0, 0, canvas.width, canvas.height);
+      var mx = offX, my = offY, mw = doc.w * scale, mh = doc.h * scale;
+      c.fillStyle = "#ffffff";
+      c.fillRect(mx, my, mw, mh);
+      if (isDrawableImg(mirrorImg)) {
+        c.drawImage(mirrorImg, mx, my, mw, mh);
+      }
+      c.strokeStyle = "rgba(148, 163, 184, 0.5)";
+      c.lineWidth = Math.max(1, dpr);
+      c.strokeRect(mx, my, mw, mh);
+    } else if (isSidecar()) {
       c.fillStyle = "#e5e7eb";
       c.fillRect(0, 0, canvas.width, canvas.height);
       var px = offX - (sidecarWithPdf ? doc.w * scale : 0), py = offY, pw = boardWidth() * scale, ph = doc.h * scale;
       c.fillStyle = "#fdfcf9";
       c.fillRect(px, py, pw, ph);
-      if (sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0) {
+      if (isDrawableImg(sidecarBgImg)) {
         c.drawImage(sidecarBgImg, px, py, pw, ph);
       }
       c.strokeStyle = "rgba(148, 163, 184, 0.55)";
@@ -1380,11 +1662,20 @@
       regionPreviewAt = 0;
     }
 
+    // 思维导图镜像场景严格纯展示，不绘制任何本地手写笔迹
+    if (isMirrorScene()) {
+      paintBoardBackgroundOn(ctx);
+      return;
+    }
+
     var strokes = doc.strokes;
     var count = strokes.length;
     var isMovingSelection = !!(selectionDrag && selectionDrag.kind === "move" && selection && selection.indices && selection.indices.length);
-    var bgReady = (sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0) ? sidecarBgRev : -1;
-    var geomKey = canvas.width + "x" + canvas.height + "|" + offX.toFixed(2) + "," + offY.toFixed(2) + "," + scale.toFixed(5) + "|" + (isSidecar() ? (sidecarWithPdf ? "sp" : "s") : "b") + "|" + doc.w + "x" + doc.h + "|" + bgReady;
+    var bgReady = isMirrorScene()
+      ? (isDrawableImg(mirrorImg) ? mirrorRev : -1)
+      : (isDrawableImg(sidecarBgImg) ? sidecarBgRev : -1);
+    var sceneKey = isMirrorScene() ? ("m:" + serverScene) : (isSidecar() ? (sidecarWithPdf ? "sp" : "s") : "b");
+    var geomKey = canvas.width + "x" + canvas.height + "|" + offX.toFixed(2) + "," + offY.toFixed(2) + "," + scale.toFixed(5) + "|" + sceneKey + "|" + doc.w + "x" + doc.h + "|" + bgReady;
 
     if (staticCtx && !previewHit && isMovingSelection && canvas.width > 0 && canvas.height > 0) {
       // 拖动套索/矩形选区期间：只把未选中的笔迹缓存一次到 staticCanvas，每帧仅重绘被拖动的笔迹，保证 60fps 丝滑无闪烁。
@@ -1533,7 +1824,7 @@
     }
     drawSelection();
     drawRegionRecog();
-    var hideHint = !!(count || locked() || isSidecar());
+    var hideHint = !!(count || locked() || isSidecar() || isMirrorScene());
     if ($("hint").className !== (hideHint ? "hide" : "")) $("hint").className = hideHint ? "hide" : "";
     if (!inputDown || count === 0) updateButtons();
   }
@@ -1979,6 +2270,11 @@
   updateRegionRecogUI();
   $("resetViewBtn").onclick = function () {
     onUp({ type: "touchcancel", cancelable: false });
+    if (isMirrorScene()) {
+      fitMirrorView();
+      relayout(); redraw(); saveLocalPage();
+      return;
+    }
     if (isSidecar()) {
       fitSidecarView();
       relayout(); redraw(); saveLocalPage();
@@ -2270,6 +2566,7 @@
     if (!a || !b || isPalmContact(a) || isPalmContact(b)) return;
     var r = canvas.getBoundingClientRect();
     if (sidecarWithPdf) view.fitPair = false;
+    if (isMirrorScene()) view.fitMirror = false;
     view.scale = Math.max(Math.min(.025, navigation.scale), Math.min(8, navigation.scale * Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY) / navigation.distance));
     view.x = navigation.anchor[0] - ((a.clientX + b.clientX) / 2 - r.left) / view.scale;
     view.y = navigation.anchor[1] - ((a.clientY + b.clientY) / 2 - r.top) / view.scale;
@@ -2278,6 +2575,21 @@
 
   function onDown(e) {
     if (activePenPointerId !== null) { if (e && e.cancelable) e.preventDefault(); return; }
+    if (isMirrorScene()) {
+      if (e.type === "touchstart") {
+        touchActive = true;
+        if (e.cancelable) e.preventDefault();
+        if (startNavigation(e)) { mirrorPan = null; return; }
+        if (e.touches && e.touches.length === 1) {
+          var mt = e.touches[0];
+          mirrorPan = { id: mt.identifier, x: mt.clientX, y: mt.clientY, vx: view.x, vy: view.y };
+        }
+      } else if (!touchActive && e.button === 0) {
+        mirrorPan = { id: null, x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+        if (e.cancelable) e.preventDefault();
+      }
+      return;
+    }
     if (locked() || (!isSidecar() && pagesEnabled && !pagesReady)) return;
     if (pageTouchBlocked) { if (e.cancelable) e.preventDefault(); return; }
     var t0 = evtPoint(e);
@@ -2371,6 +2683,33 @@
 
   function onMove(e) {
     if (activePenPointerId !== null) { if (e && e.cancelable) e.preventDefault(); return; }
+    if (isMirrorScene()) {
+      if (e.type === "touchmove") {
+        touchActive = true;
+        if (e.cancelable) e.preventDefault();
+        if (navigating) {
+          if (navigation) { moveNavigation(e); return; }
+          if (startNavigation(e)) { mirrorPan = null; moveNavigation(e); return; }
+          return;
+        }
+        if (startNavigation(e)) { mirrorPan = null; moveNavigation(e); return; }
+        if (mirrorPan && e.touches) {
+          var mt = findTouch(e.touches, mirrorPan.id) || e.touches[0];
+          if (mt && view.scale > 0) {
+            view.fitMirror = false;
+            view.x = mirrorPan.vx - (mt.clientX - mirrorPan.x) / view.scale;
+            view.y = mirrorPan.vy - (mt.clientY - mirrorPan.y) / view.scale;
+            relayout(); scheduleRedraw();
+          }
+        }
+      } else if (!touchActive && mirrorPan && view.scale > 0) {
+        view.fitMirror = false;
+        view.x = mirrorPan.vx - (e.clientX - mirrorPan.x) / view.scale;
+        view.y = mirrorPan.vy - (e.clientY - mirrorPan.y) / view.scale;
+        relayout(); scheduleRedraw();
+      }
+      return;
+    }
     if (locked() || (!isSidecar() && pagesEnabled && !pagesReady)) return;
     if (pageTouchBlocked) { if (e.cancelable) e.preventDefault(); return; }
     if (e.type === "touchmove") {
@@ -2436,6 +2775,22 @@
   function onUp(e) {
     if (activePenPointerId !== null && e && e.type && e.type.indexOf("pointer") !== 0) {
       if (e.cancelable) e.preventDefault();
+      return;
+    }
+    if (isMirrorScene()) {
+      if (mirrorPan) {
+        mirrorPan = null;
+        saveLocalPage();
+      }
+      if (e && (e.type === "touchend" || e.type === "touchcancel")) {
+        touchActive = !!(e.touches && e.touches.length > 0);
+        if (navigating) {
+          if (!e.touches || !navigation || !findTouch(e.touches, navigation.ids[0]) || !findTouch(e.touches, navigation.ids[1])) {
+            navigation = null; saveLocalPage();
+          }
+          if (!touchActive) navigating = false;
+        }
+      }
       return;
     }
     if (pageTouchBlocked) return;
@@ -2522,7 +2877,16 @@
     drawLiveStrokeStep(drawing);
   }
   canvas.addEventListener("pointerdown", function (e) {
-    if (e.pointerType !== "pen" || touchActive || activeTouchId !== null || activePenPointerId !== null) return;
+    if (e.pointerType !== "pen") return;
+    if (isMirrorScene()) {
+      // 思维导图页面禁用手写：Apple Pencil / 手写笔仅支持平移浏览视野
+      activePenPointerId = e.pointerId;
+      mirrorPan = { id: e.pointerId, isPen: true, x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      e.preventDefault();
+      return;
+    }
+    if (touchActive || activeTouchId !== null || activePenPointerId !== null) return;
     if (locked() || (!isSidecar() && pagesEnabled && !pagesReady) || pageTouchBlocked || busy) return;
     refreshCanvasRect();
     if (isPointInPalmRest(e.clientX, e.clientY)) return;
@@ -2544,7 +2908,18 @@
     e.preventDefault();
   });
   canvas.addEventListener("pointermove", function (e) {
-    if (e.pointerType !== "pen" || e.pointerId !== activePenPointerId || !inputDown) return;
+    if (e.pointerType !== "pen" || e.pointerId !== activePenPointerId) return;
+    if (isMirrorScene()) {
+      if (mirrorPan && mirrorPan.isPen && view.scale > 0) {
+        view.fitMirror = false;
+        view.x = mirrorPan.vx - (e.clientX - mirrorPan.x) / view.scale;
+        view.y = mirrorPan.vy - (e.clientY - mirrorPan.y) / view.scale;
+        relayout(); scheduleRedraw();
+      }
+      e.preventDefault();
+      return;
+    }
+    if (!inputDown) return;
     if (isPointInPalmRest(e.clientX, e.clientY)) {
       eraserRing.hidden = true;
       e.preventDefault();
@@ -2570,6 +2945,10 @@
     activePenPointerId = null;
     activeTouchIsStylus = false;
     try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (isMirrorScene()) {
+      if (mirrorPan && mirrorPan.isPen) { mirrorPan = null; saveLocalPage(); }
+      return;
+    }
     if (e.type === "pointercancel") {
       cancelPreview();
     } else {
@@ -2581,13 +2960,14 @@
   canvas.addEventListener("lostpointercapture", endPenPointer);
 
   function onWheel(e) {
-    if (locked() || (!isSidecar() && pagesEnabled && !pagesReady)) return;
+    if (locked() || (!isSidecar() && !isMirrorScene() && pagesEnabled && !pagesReady)) return;
     if (e.cancelable) e.preventDefault();
     var r = canvas.getBoundingClientRect();
     var mouseX = e.clientX - r.left;
     var mouseY = e.clientY - r.top;
     var anchor = toDoc(e.clientX, e.clientY);
     if (sidecarWithPdf) view.fitPair = false;
+    if (isMirrorScene()) view.fitMirror = false;
     if (e.ctrlKey) {
       // iPad 妙控键盘触控板双指捏合缩放或 Ctrl+滚轮缩放
       var zoomFactor = Math.exp(-e.deltaY * 0.01);
@@ -2651,7 +3031,7 @@
     if (wsBlocked && Date.now() - lastWsRetryAt < 60000) return;
     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = 0; }
     lastWsRetryAt = Date.now();
-    try { ws = new WebSocket(wsUrl()); } catch (err) { ws = null; wsFailCount++; if (wsFailCount >= 2) wsBlocked = true; return; }
+    try { ws = new WebSocket(wsUrl()); ws.binaryType = "arraybuffer"; } catch (err) { ws = null; wsFailCount++; if (wsFailCount >= 2) wsBlocked = true; return; }
     ws.onopen = function () {
       wsReady = true;
       wsFailCount = 0;
@@ -2668,6 +3048,10 @@
     };
     ws.onmessage = function (ev) {
       lastWsMessage = Date.now();
+      if (ev.data instanceof ArrayBuffer) {
+        handleBinaryMirrorFrame(ev.data);
+        return;
+      }
       var msg = null;
       try { msg = JSON.parse(ev.data); } catch (err) { return; }
       handleMessage(msg);
@@ -2698,13 +3082,116 @@
     return false;
   }
 
+  var binaryFrameSeq = 0;
+  function decodeBlobToImage(blob, cb) {
+    if (typeof createImageBitmap === "function") {
+      createImageBitmap(blob).then(function (bmp) { cb(bmp); }, function () {
+        var url = URL.createObjectURL(blob);
+        var im = new Image();
+        im.onload = function () { URL.revokeObjectURL(url); cb(im); };
+        im.onerror = function () { URL.revokeObjectURL(url); };
+        im.src = url;
+      });
+      return;
+    }
+    var url = URL.createObjectURL(blob);
+    var im = new Image();
+    im.onload = function () { URL.revokeObjectURL(url); cb(im); };
+    im.onerror = function () { URL.revokeObjectURL(url); };
+    im.src = url;
+  }
+
+  function handleBinaryMirrorFrame(buf) {
+    if (!buf || buf.byteLength <= 16) return;
+    var view8 = new Uint8Array(buf);
+    if (view8[0] !== 65 || view8[1] !== 88 || view8[2] !== 77 || view8[3] !== 70) return; // "AXMF"
+    var kindCode = view8[4];
+    var flags = view8[5];
+    var dv = new DataView(buf);
+    var rev = dv.getUint32(6, false);
+    var w = dv.getUint16(10, false);
+    var h = dv.getUint16(12, false);
+    var page = dv.getUint16(14, false);
+    var ctype = (flags & 2) ? "image/png" : "image/webp";
+    if (kindCode === 1 && rev > pendingBinaryMirrorRev) pendingBinaryMirrorRev = rev;
+    else if (kindCode === 2 && rev > pendingBinarySidecarRev) pendingBinarySidecarRev = rev;
+    var blob = new Blob([view8.subarray(16)], { type: ctype });
+    var token = ++binaryFrameSeq;
+    decodeBlobToImage(blob, function (img) {
+      if (token < binaryFrameSeq) { releaseBitmapSafely(img); return; }
+      if (kindCode === 1) {
+        if (serverScene !== "mindmap") { releaseBitmapSafely(img); return; }
+        var prev = mirrorImg;
+        mirrorImg = img;
+        mirrorRev = rev;
+        if (w >= 80 && h >= 80 && (doc.w !== w || doc.h !== h)) {
+          doc.w = w; doc.h = h;
+          if (view.fitMirror) fitMirrorView();
+          relayout();
+        }
+        invalidateStaticCache();
+        scheduleRedraw();
+        releaseBitmapSafely(prev);
+        updateSceneChrome();
+      } else if (kindCode === 2) {
+        if (!isSidecar() || (page > 0 && sidecarPage > 0 && page !== sidecarPage)) {
+          releaseBitmapSafely(img); return;
+        }
+        var prevBg = sidecarBgImg;
+        sidecarBgImg = img;
+        sidecarBgRev = rev;
+        invalidateStaticCache();
+        scheduleRedraw();
+        releaseBitmapSafely(prevBg);
+      } else {
+        releaseBitmapSafely(img);
+      }
+    });
+  }
+
+  function loadMirrorFrame(src, targetRev, attempt, baseSrc) {
+    if (!src || mirrorRev !== targetRev) return;
+    if (mirrorRetryTimer) { clearTimeout(mirrorRetryTimer); mirrorRetryTimer = 0; }
+    var rawSrc = baseSrc || src;
+    var im = new Image();
+    im.onload = function () {
+      if (mirrorRev === targetRev) {
+        var prev = mirrorImg;
+        mirrorImg = im;
+        invalidateStaticCache();
+        scheduleRedraw();
+        releaseBitmapSafely(prev);
+      }
+    };
+    im.onerror = function () {
+      if (mirrorRev !== targetRev) return;
+      if (attempt < 3 && rawSrc.indexOf("data:") !== 0) {
+        mirrorRetryTimer = setTimeout(function () {
+          mirrorRetryTimer = 0;
+          if (mirrorRev !== targetRev) return;
+          var sep = rawSrc.indexOf("?") < 0 ? "?" : "&";
+          loadMirrorFrame(rawSrc + sep + "_r=" + (attempt + 1), targetRev, attempt + 1, rawSrc);
+        }, 900 * (attempt + 1));
+      } else {
+        mirrorRev = -1;
+      }
+    };
+    im.src = src;
+  }
+
   function loadSidecarBg(src, targetBgRev, attempt, baseSrc) {
     if (!src || sidecarBgRev !== targetBgRev) return;
     if (sidecarBgRetryTimer) { clearTimeout(sidecarBgRetryTimer); sidecarBgRetryTimer = 0; }
     var rawSrc = baseSrc || src;
     var bg = new Image();
     bg.onload = function () {
-      if (sidecarBgRev === targetBgRev) { sidecarBgImg = bg; redraw(); }
+      if (sidecarBgRev === targetBgRev) {
+        var prev = sidecarBgImg;
+        sidecarBgImg = bg;
+        invalidateStaticCache();
+        redraw();
+        releaseBitmapSafely(prev);
+      }
     };
     bg.onerror = function () {
       if (sidecarBgRev !== targetBgRev) return;
@@ -2727,16 +3214,21 @@
       activePurpose = msg.activePurpose;
       if (!busy) setBusy(false);
     }
+    if (Array.isArray(msg.mirrorAvailable)) {
+      mirrorAvailable = msg.mirrorAvailable.slice();
+    }
+    if (msg.pcCursor && typeof msg.pcCursor === "object") {
+      applyPcCursorMsg(msg.pcCursor);
+    }
     var bgSrc = "";
     if (typeof msg.sidecarBgUrl === "string" && msg.sidecarBgUrl) {
       bgSrc = msg.sidecarBgUrl + (TOKEN ? (msg.sidecarBgUrl.indexOf("?") < 0 ? "?t=" : "&t=") + encodeURIComponent(TOKEN) : "");
     } else if (typeof msg.sidecarBg === "string" && msg.sidecarBg) {
       bgSrc = msg.sidecarBg;
     }
-    if (bgSrc && msg.sidecarBgRev !== sidecarBgRev) {
+    if (bgSrc && msg.sidecarBgRev !== sidecarBgRev && msg.sidecarBgRev > pendingBinarySidecarRev) {
       var targetBgRev = msg.sidecarBgRev;
       sidecarBgRev = targetBgRev;
-      if (msg.sidecarPage !== sidecarPage || !!msg.sidecarWithPdf !== sidecarWithPdf) sidecarBgImg = null;
       loadSidecarBg(bgSrc, targetBgRev, 0, bgSrc);
     } else if (!bgSrc && msg.scene === "sidecar" && (
       (typeof msg.sidecarBgRev === "number" && msg.sidecarBgRev !== sidecarBgRev) ||
@@ -2744,20 +3236,80 @@
     )) {
       if (typeof msg.sidecarBgRev === "number") sidecarBgRev = msg.sidecarBgRev;
       if (sidecarBgRetryTimer) { clearTimeout(sidecarBgRetryTimer); sidecarBgRetryTimer = 0; }
-      if (sidecarBgImg) { sidecarBgImg = null; redraw(); }
+      if (sidecarBgImg) { releaseBitmapSafely(sidecarBgImg); sidecarBgImg = null; redraw(); }
     }
-    if (msg.scene === undefined) return false;
-    var nextScene = (msg.scene === "sidecar" && msg.sidecarPage > 0) ? "sidecar" : "board";
+    var mSrc = "";
+    if (typeof msg.mirrorUrl === "string" && msg.mirrorUrl) {
+      mSrc = msg.mirrorUrl + (TOKEN ? (msg.mirrorUrl.indexOf("?") < 0 ? "?t=" : "&t=") + encodeURIComponent(TOKEN) : "");
+    }
+    if (mSrc && typeof msg.mirrorRev === "number" && msg.mirrorRev !== mirrorRev && msg.mirrorRev > pendingBinaryMirrorRev) {
+      var targetMRev = msg.mirrorRev;
+      mirrorRev = targetMRev;
+      loadMirrorFrame(mSrc, targetMRev, 0, mSrc);
+    }
+    if (msg.scene === undefined) { updateSceneChrome(); return false; }
+    var nextScene = (msg.scene === "sidecar" && msg.sidecarPage > 0)
+      ? "sidecar"
+      : (msg.scene === "mindmap" ? "mindmap" : "board");
+    if (nextScene === "mindmap") {
+      var msz = Array.isArray(msg.mirrorSize) && msg.mirrorSize.length === 2 ? msg.mirrorSize : [600, 900];
+      if (serverScene !== nextScene) {
+        if (inputDown || drawing) onUp({ type: "touchcancel", cancelable: false });
+        if (dirty) enqueueCurrentSnapshot();
+        saveLocalPage();
+        if (serverScene === "board") {
+          savedBoardState = {
+            doc: doc, undo: undo, redo: redo,
+            view: { x: view.x, y: view.y, scale: view.scale }
+          };
+        }
+        serverScene = nextScene;
+        mirrorKind = nextScene;
+        mirrorPage = Number(msg.mirrorPage) || 0;
+        mirrorTotal = Number(msg.mirrorTotal) || 0;
+        if (!mSrc) {
+          releaseBitmapSafely(mirrorImg);
+          mirrorImg = null;
+        } else if (typeof msg.mirrorRev === "number" && mirrorRev !== msg.mirrorRev && msg.mirrorRev > pendingBinaryMirrorRev) {
+          mirrorRev = msg.mirrorRev;
+          loadMirrorFrame(mSrc, mirrorRev, 0, mSrc);
+        }
+        doc = { w: msz[0], h: msz[1], infinite: true, strokes: [] };
+        undo = []; redo = []; dirty = false;
+        selection = null; selectionDrag = null; navigation = null; navigating = false; mirrorPan = null;
+        activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null;
+        regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
+        pendingRecognition = ""; lastLatex = ""; $("err").className = "";
+        invalidateStaticCache();
+        restoreMirrorView();
+        updateSceneChrome();
+        relayout(); redraw(); updatePages();
+        return true;
+      }
+      mirrorPage = Number(msg.mirrorPage) || mirrorPage;
+      mirrorTotal = Number(msg.mirrorTotal) || mirrorTotal;
+      if (doc.w !== msz[0] || doc.h !== msz[1]) {
+        saveLocalPage();
+        doc.w = msz[0]; doc.h = msz[1];
+        if (view.fitMirror) fitMirrorView();
+        else restoreMirrorView();
+        relayout(); scheduleRedraw();
+      }
+      updateSceneChrome();
+      return false;
+    }
     if (nextScene === "sidecar") {
       if (serverScene !== "sidecar" || msg.sidecarPage !== sidecarPage) {
         if (inputDown || drawing) onUp({ type: "touchcancel", cancelable: false });
         if (dirty) enqueueCurrentSnapshot();
         saveLocalPage();
-        if (serverScene !== "sidecar") {
+        if (serverScene === "board") {
           savedBoardState = {
             doc: doc, undo: undo, redo: redo,
             view: { x: view.x, y: view.y, scale: view.scale }
           };
+        }
+        if (serverScene !== "sidecar") {
           $("app").classList.add("whiteboard-pages");
         }
         serverScene = "sidecar";
@@ -2782,7 +3334,7 @@
           strokes: srcDoc && Array.isArray(srcDoc.strokes) ? srcDoc.strokes.slice() : []
         };
         undo = penHistory(); redo = []; dirty = false;
-        selection = null; selectionDrag = null; navigation = null; navigating = false;
+        selection = null; selectionDrag = null; navigation = null; navigating = false; mirrorPan = null;
         activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null;
         regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
         pageTouchBlocked = touchActive;
@@ -2791,6 +3343,7 @@
         invalidateStaticCache();
         restoreSidecarView();
         if (!busy) setBusy(false);
+        updateSceneChrome();
         relayout(); redraw(); updatePages();
         return true;
       }
@@ -2805,17 +3358,20 @@
         restoreSidecarView();
         relayout(); redraw();
       }
+      updateSceneChrome();
       updatePages();
       return false;
     }
-    if (serverScene === "sidecar") {
+    if (serverScene === "sidecar" || isMirrorScene()) {
       if (inputDown || drawing) onUp({ type: "touchcancel", cancelable: false });
       if (dirty) enqueueCurrentSnapshot();
       saveLocalPage();
       serverScene = "board";
       sidecarPage = 0;
-      sidecarWithPdf = false; sidecarBgImg = null; sidecarBgRev = -1;
+      sidecarWithPdf = false; releaseBitmapSafely(sidecarBgImg); sidecarBgImg = null; sidecarBgRev = -1;
+      mirrorKind = ""; releaseBitmapSafely(mirrorImg); mirrorImg = null; mirrorRev = -1; mirrorPan = null;
       if (sidecarBgRetryTimer) { clearTimeout(sidecarBgRetryTimer); sidecarBgRetryTimer = 0; }
+      if (mirrorRetryTimer) { clearTimeout(mirrorRetryTimer); mirrorRetryTimer = 0; }
       if (!pagesEnabled) $("app").classList.remove("whiteboard-pages");
       if (savedBoardState) {
         doc = savedBoardState.doc;
@@ -2838,9 +3394,11 @@
       if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
       invalidateStaticCache();
       if (!busy) setBusy(false);
+      updateSceneChrome();
       fitDocToCanvas(); relayout(); redraw(); updatePages();
       return true;
     }
+    updateSceneChrome();
     return false;
   }
 
@@ -2848,6 +3406,7 @@
   // 服务端文档。其它情况一律保留手机本地笔迹 —— 这是修掉
   // 「写一笔下一秒被清空」的关键。
   function maybeAdoptServerDoc(msg) {
+    if (isMirrorScene()) return false;
     var adopted = false;
     var paged = pagesEnabled || isSidecar();
     if (paged && msg.pageId && msg.pageId !== currentPageId()) return false;
@@ -2918,6 +3477,10 @@
   function handleMessage(msg) {
     if (msg.protocol && PROTOCOL && msg.protocol !== PROTOCOL) {
       toast("网页版本过旧，请刷新页面");
+    }
+    if (msg.type === "pc_cursor") {
+      applyPcCursorMsg(msg);
+      return;
     }
     if (msg.type !== "state") {
       if (msg.type === "pong") setStatus("已连接", true);
@@ -3025,6 +3588,12 @@
   function compactDoc() {
     // 同步与识别使用相同的坐标精度，避免长草稿携带冗长浮点尾数。
     // 尚未收笔的擦除/移动只是预览，旧同步请求不能提前上传临时改动。
+    // 思维导图镜像场景严格纯展示，不绘制任何本地手写笔迹
+    if (isMirrorScene()) {
+      paintBoardBackgroundOn(ctx);
+      return;
+    }
+
     var strokes = doc.strokes;
     if (inputDown && eraser && eraseUndo.length) {
       strokes = strokes.slice();
@@ -3202,8 +3771,9 @@
     var useWait = !immediate && !(ws && wsReady) && httpOnline && serverSeq >= 0;
     var url = "/api/state?rev=" + serverRev + "&bgMode=url" +
       (isSidecar() && sidecarBgImg ? "&bgRev=" + sidecarBgRev : "") +
+      (isMirrorScene() && mirrorImg ? "&mirrorRev=" + mirrorRev : "") +
       (useWait ? "&seq=" + serverSeq + "&wait=12" : "");
-    var prevSeq = serverSeq, prevRev = serverRev, prevBg = sidecarBgRev, startedAt = Date.now();
+    var prevSeq = serverSeq, prevRev = serverRev, prevBg = sidecarBgRev, prevMirror = mirrorRev, startedAt = Date.now();
     var curXhr = api(url, null, function (status, data) {
       if (curXhr !== pollXhr) return;
       pollXhr = null;
@@ -3212,7 +3782,7 @@
         httpOnline = true;
         httpPollFailures = 0;
         handleMessage(Object.assign({ type: "state" }, data));
-        var changed = (serverSeq !== prevSeq || serverRev !== prevRev || sidecarBgRev !== prevBg);
+        var changed = (serverSeq !== prevSeq || serverRev !== prevRev || sidecarBgRev !== prevBg || mirrorRev !== prevMirror);
         if (useWait && !(ws && wsReady) && !document.hidden && (changed || Date.now() - startedAt >= 250)) {
           longPollTimer = setTimeout(function () { longPollTimer = 0; poll(false); }, 120);
         }
@@ -3664,9 +4234,22 @@
     get page() { return isSidecar() ? sidecarPage : (pagesEnabled ? pageIndex + 1 : 1); },
     get pages() { return isSidecar() ? Math.max(sidecarPage, sidecarTotal || 1) : (pagesEnabled ? pages.length : 1); },
     get scene() { return serverScene; },
+    get purpose() { return activePurpose; },
     get sidecarPage() { return sidecarPage; },
     get sidecarWithPdf() { return sidecarWithPdf; },
-    get sidecarBgLoaded() { return !!(sidecarBgImg && sidecarBgImg.complete && sidecarBgImg.naturalWidth > 0); },
+    get sidecarBgLoaded() { return isDrawableImg(sidecarBgImg); },
+    get mirrorLoaded() { return isDrawableImg(mirrorImg); },
+    get mirrorRev() { return mirrorRev; },
+    get mirrorAvailable() { return mirrorAvailable.slice(); },
+    get pcCursor() {
+      return Object.assign({}, pcCursor, {
+        elHidden: !!(pcCursorEl && pcCursorEl.hidden),
+        rippleCount: pcClickRippleCount,
+        dragOverlayVisible: !!(pcDragOverlayEl && pcDragOverlayEl.classList.contains("is-visible")
+          && getComputedStyle(pcDragOverlayEl).display !== "none"
+          && pcDragOverlayEl.childNodes.length > 0)
+      });
+    },
     get isStylus() { return activeTouchIsStylus; },
     get isIPad() { return isIPad; },
     get palmRest() {
@@ -3769,7 +4352,7 @@
         }
         httpOnline = true;
         setStatus(locked() ? "电脑鼠标手写中" : "已连接", true);
-        if (pagesEnabled && !isSidecar()) { dirty = true; queueSync(); }
+        if (pagesEnabled && !isSidecar() && !isMirrorScene()) { dirty = true; queueSync(); }
         if (!(ws && wsReady) && !polling) poll(false);
       } else if (status === 403) {
         httpOnline = false;

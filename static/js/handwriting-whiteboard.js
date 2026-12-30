@@ -172,6 +172,7 @@
         phone.schedule();
         setPureMode(false);
         if (state.currentTool === 'whiteboard') { state.currentTool = 'cursor'; updateToolButtons(); }
+        window.ExtendedScreen?.notifyBoardClosed?.('whiteboard');
     }
     function toggleCollapsed() {
         if (!panel || panel.hidden) return;
@@ -211,8 +212,14 @@
             scBtn.setAttribute('aria-label', (collapsed ? '展开白板' : '折叠白板') + ' (V)');
         }
         clamp(); window.FloatingWindowLayers?.resetViewportBase(panel); draw(); save();
-        if (collapsed) phone.schedule();
-        else phone.start();
+        if (collapsed) {
+            phone.schedule();
+            window.ExtendedScreen?.notifyBoardClosed?.('whiteboard');
+        } else {
+            window.SidecarHandwriting?.pauseToBoard?.();
+            window.ExtendedScreen?.yieldToBoard?.('whiteboard');
+            phone.start();
+        }
     }
     // 白板显示时按 V 折叠/展开；输入文字、组合快捷键和长按不受影响。
     document.addEventListener('keydown', e => {
@@ -342,14 +349,15 @@
                 status(message, 'error');
             },
             change: (data, info) => {
-                if (data.scene !== 'sidecar' && data.pageId !== undefined && data.pageId !== phonePageId) {
+                const isBoardScene = !data.scene || data.scene === 'board';
+                if (isBoardScene && data.pageId !== undefined && data.pageId !== phonePageId) {
                     phonePageId = data.pageId;
                     clearResult(); status();
                 }
                 if (data.online) connected = true;
                 if (data.online && !wasOnline) { wasOnline = true; pairing(false); }
                 else if (!data.online) { wasOnline = false; }
-                if (data.scene !== 'sidecar' && data.doc && data.doc !== board) { board = data.doc; scheduleDraw(); }
+                if (isBoardScene && data.doc && data.doc !== board) { board = data.doc; scheduleDraw(); }
                 if (panel.hidden) {
                     // 白板隐藏时不执行无关 DOM 重排，展开时由 phone.start() 立即同步完整 UI
                     const myResultHidden = data.myResult !== undefined
@@ -669,6 +677,7 @@
     window.HandwritingWhiteboard = {
         show() {
             window.SidecarHandwriting?.pauseToBoard?.();
+            window.ExtendedScreen?.yieldToBoard?.('whiteboard');
             ensure(); panel.hidden = false; window.FloatingWindowLayers?.bringToFront(panel);
             if (phone?.state?.online) { connected = true; wasOnline = true; pairing(false); }
             if (window.FloatingWindowLayers?.hasViewportBase(panel)) {
@@ -684,6 +693,7 @@
             window.ReaderModelLabels?.refresh();
         },
         hide,
+        isOpen: () => Boolean(panel && !panel.hidden && !collapsed),
         redraw() { if (panel && !panel.hidden && !collapsed) scheduleDraw(); },
         setPureMode(enabled) { ensure(); setPureMode(enabled); },
         isPureMode() { return !!pureMode; }

@@ -71,8 +71,12 @@ function isCrossPageArrow(anno, pageNum) {
         point.y < 0 || point.y > 1 || (point.pageAnchor && (point.pageAnchor.pageNum !== pageNum || point.pageAnchor.gapRatio > 0)));
 }
 function pdfPageLeft(pageNum, scale = state.scale) {
-    return Math.max(0, (pdfWindowWidth - state.pageDimensions[pageNum - 1].width * scale) / 2);
+    const leftWing = typeof window.MindMap?.getAttachedOffset === 'function' ? window.MindMap.getAttachedOffset() : 0;
+    const dim = state.pageDimensions[pageNum - 1];
+    const width = dim ? dim.width * scale : 0;
+    return Math.max(leftWing, (pdfWindowWidth - width) / 2);
 }
+window.pdfPageLeft = pdfPageLeft;
 function anchorArrowAnnotation(anno, pageNum) {
     if (!isArrowAnnotation(anno)) return;
     const dim = state.pageDimensions[pageNum - 1];
@@ -198,7 +202,7 @@ function refreshDetachedArrows(knownMetrics = null) {
         }
         const { layer } = entry;
         setPdfStyle(layer, 'top', top + 'px');
-        setPdfStyle(layer, 'left', Math.max(0, (pdfWindowWidth - w) / 2) + 'px');
+        setPdfStyle(layer, 'left', pdfPageLeft(pageNum) + 'px');
         const signature = `${w.toFixed(2)}|${h.toFixed(2)}|${state.scale}|` + visible.map(({ anno, start, end }) =>
             `${anno.id}:${anno.type}:${anno.color || ''}:${anno.note || ''}:${anno.bubbleOffset?.x ?? 0},${anno.bubbleOffset?.y ?? 0}:${start.x.toFixed(1)},${start.y.toFixed(1)},${end.x.toFixed(1)},${end.y.toFixed(1)}:${anno.thickness || ''}:${anno.localX || ''}:${anno.lineOffset || ''}:${anno.angle ?? ''}`
         ).join(';');
@@ -265,7 +269,7 @@ function layoutPdfPage(pageNum, wrapper) {
     const dim = state.pageDimensions[pageNum - 1];
     const width = dim.width * state.scale, height = dim.height * state.scale;
     setPdfStyle(wrapper, 'top', pdfPageTop(pageNum) + 'px');
-    setPdfStyle(wrapper, 'left', Math.max(0, (pdfWindowWidth - width) / 2) + 'px');
+    setPdfStyle(wrapper, 'left', pdfPageLeft(pageNum) + 'px');
     setPdfStyle(wrapper, 'width', width + 'px');
     setPdfStyle(wrapper, 'height', height + 'px');
     const canvas = wrapper._pdfCanvas?.isConnected ? wrapper._pdfCanvas : (wrapper._pdfCanvas = wrapper.querySelector('canvas.block'));
@@ -296,18 +300,20 @@ function layoutPdfWindow(skipDetachedArrows = false, knownWindowWidth = null) {
     setPdfStyle(els.pagesContainer, 'height', pdfPageTop(state.pageDimensions.length + 1) + 80 + 'px');
     for (const [pageNum, wrapper] of pageWrappers) layoutPdfPage(pageNum, wrapper);
     if (!skipDetachedArrows) refreshDetachedArrows();
+    window.MindMap?.syncAttachedRailLayout?.();
 }
+window.layoutPdfWindow = layoutPdfWindow;
 function recenterPdfWindow(nextWidth) {
     if (!state.pdfDoc) return;
     pdfWindowWidth = nextWidth;
     for (const [pageNum, wrapper] of pageWrappers) {
         const dim = state.pageDimensions[pageNum - 1];
         if (!dim) continue;
-        const width = dim.width * state.scale;
-        setPdfStyle(wrapper, 'left', Math.max(0, (pdfWindowWidth - width) / 2) + 'px');
+        setPdfStyle(wrapper, 'left', pdfPageLeft(pageNum) + 'px');
         if (crossPageArrows.has(pageNum)) scaleAnnotationLayer(pageNum);
     }
     if (detachedArrowLayers.size > 0 || crossPageArrows.size > 0) refreshDetachedArrows();
+    window.MindMap?.syncAttachedRailLayout?.();
 }
 function ensurePdfPage(pageNum) {
     pageNum = Number(pageNum);

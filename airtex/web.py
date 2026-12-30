@@ -215,6 +215,23 @@ class AppCore:
         self.sidecar_page_req_seq = 0
         self.sidecar_select_mode = False
         self.sidecar_select_page = 0
+        self.extended_active = False
+        self.extended_view = "auto"        # auto | mindmap | sidecar | pdf
+        self.mirror_kind = ""              # "" | mindmap | pdf
+        self.mirror_size = [600, 900]
+        self.mirror_page = 0
+        self.mirror_total = 0
+        self.mirror_available = []         # 可切换副屏区域列表，如 ["mindmap", "pdf", "sidecar"]
+        self.mirror_bytes = b""
+        self.mirror_ctype = ""
+        self.mirror_hash = ""
+        self.mirror_rev = 0
+        self.mirror_view_request = ""
+        self.mirror_view_req_seq = 0
+        self.pc_cursor = {
+            "visible": False, "target": "", "x": 0.0, "y": 0.0,
+            "cursor": "default", "down": False, "page": 0, "seq": 0,
+        }
         self.recognized_batches = {}       # recog_id -> {"page_id": str, "scope": str, "strokes": list}
         self._partial_removals = {}        # (page_id, from_cleared_seq) -> (to_cleared_seq, Counter)
         self.active_purpose = "whiteboard" if cfg.get("output_kind") == "paragraph" else "formula"
@@ -308,6 +325,17 @@ class AppCore:
                 "sidecarSelectPage": (
                     self.sidecar_select_page if (self.sidecar_select_mode and self.scene == "sidecar") else 0
                 ),
+                "extendedActive": bool(self.extended_active),
+                "extendedView": self.extended_view,
+                "mirrorKind": self.mirror_kind,
+                "mirrorSize": list(self.mirror_size),
+                "mirrorPage": self.mirror_page,
+                "mirrorTotal": self.mirror_total,
+                "mirrorAvailable": list(self.mirror_available),
+                "mirrorRev": self.mirror_rev,
+                "mirrorViewRequest": self.mirror_view_request,
+                "mirrorViewReqSeq": self.mirror_view_req_seq,
+                "pcCursor": dict(self.pc_cursor),
             }
             omit_own_doc = (
                 bool(client_id)
@@ -321,6 +349,8 @@ class AppCore:
             has_bg_url = bool(self.scene == "sidecar" and self.sidecar_bg_bytes)
             if has_bg_url:
                 data["sidecarBgUrl"] = f"/api/sidecar_bg?rev={self.sidecar_bg_rev}"
+            if self.scene in ("mindmap", "pdf") and self.mirror_bytes:
+                data["mirrorUrl"] = f"/api/mirror_frame?rev={self.mirror_rev}"
             if (inline_bg or not has_bg_url) and self.scene == "sidecar" and (since_bg_rev is None or since_bg_rev != self.sidecar_bg_rev):
                 if self.sidecar_bg:
                     data["sidecarBg"] = self.sidecar_bg
@@ -351,7 +381,7 @@ class AppCore:
             return True
         return any(ex != client_id for s, ex in self._seq_log if s > since_seq)
 
-    def wait_for_change(self, since_seq=None, since_rev=None, since_bg_rev=None, timeout=12.0, client_id=""):
+    def wait_for_change(self, since_seq=None, since_rev=None, since_bg_rev=None, since_mirror_rev=None, timeout=12.0, client_id=""):
         """HTTP 长轮询等待状态变更（无 WebSocket 通道时实现近实时 PC->手机推送）。"""
         timeout = max(0.0, min(15.0, float(timeout or 0.0)))
         if timeout <= 0.0:
@@ -371,6 +401,8 @@ class AppCore:
                     if not own_write:
                         return
                 if since_bg_rev is not None and self.scene == "sidecar" and self.sidecar_bg_rev != since_bg_rev:
+                    return
+                if since_mirror_rev is not None and self.scene in ("mindmap", "pdf") and self.mirror_rev != since_mirror_rev:
                     return
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
@@ -409,11 +441,19 @@ class AppCore:
         with self.ws_lock:
             item = self.ws_clients.pop(wid, None)
             self._ws_send_locks.pop(wid, None)
+        was_pc = bool(item and item[1] == "__pc_monitor__")
         if item:
             try:
                 item[0].close()
             except Exception:
                 pass
+        if was_pc:
+            with self.lock:
+                has_other_pc = False
+            with self.ws_lock:
+                has_other_pc = any(cid == "__pc_monitor__" for _s, cid in self.ws_clients.values())
+            if not has_other_pc and self.pc_cursor.get("visible"):
+                self.update_pc_cursor({"visible": False})
         dropped = []
         with self.lock:
             for key, entry in list(self._live_strokes.items()):
@@ -487,7 +527,7 @@ class AppCore:
         now_wall = time.time()
         now_mono = time.monotonic()
         with self.lock:
-            if self.mode == core.MODE_PC:
+            if self.mode == core.MODE_PC or self.scene == "mindmap":
                 return False
             if now_wall - self._last_live_touch >= 1.0:
                 self._last_live_touch = now_wall
@@ -730,6 +770,269 @@ class AppCore:
                 continue
             self.send_frame(wid, frame)
 
+    def broadcast_binary(self, raw_bytes, exclude_wid=None, exclude_client=None):
+        """向移动客户端直发二进制帧（用于实时副屏镜像）；忙碌连接跳过该帧避免积压延迟。"""
+        frame = ws_encode(raw_bytes, OP_BINARY)
+        with self.ws_lock:
+            clients = [
+                (wid, cid, sock, self._ws_send_locks.get(wid))
+                for wid, (sock, cid) in self.ws_clients.items()
+            ]
+        for wid, cid, sock, send_lock in clients:
+            if wid == exclude_wid:
+                continue
+            if exclude_client and cid and cid == exclude_client:
+                continue
+            if send_lock is not None:
+                if not send_lock.acquire(blocking=False):
+                    continue
+                try:
+                    _, writable, _ = select.select([], [sock], [], 0.35)
+                    if writable:
+                        sock.sendall(frame)
+                except Exception:
+                    self.unregister_ws(wid)
+                finally:
+                    send_lock.release()
+            else:
+                self.send_frame(wid, frame)
+
+    def update_pc_cursor(self, msg, exclude_wid=None):
+        """同步电脑跨屏鼠标状态至移动副屏（毫秒级 WS 直推 + 状态快照兜底）。"""
+        if not isinstance(msg, dict):
+            return False
+        visible = bool(msg.get("visible"))
+        target = str(msg.get("target") or "")[:24]
+        cursor_name = str(msg.get("cursor") or "default")[:32]
+        down = bool(msg.get("down"))
+        try:
+            x = round(float(msg.get("x", 0.0)), 2)
+            y = round(float(msg.get("y", 0.0)), 2)
+        except (TypeError, ValueError):
+            x, y = 0.0, 0.0
+        try:
+            page = max(0, min(100000, int(msg.get("page", 0) or 0)))
+        except (TypeError, ValueError):
+            page = 0
+        try:
+            button = int(msg.get("button", 0) or 0)
+            if button not in (0, 1, 2):
+                button = 0
+        except (TypeError, ValueError):
+            button = 0
+        raw_drag = msg.get("drag")
+        drag = None
+        if isinstance(raw_drag, dict) and raw_drag.get("kind") in ("arrow", "box", "select", "pan", "generic"):
+            try:
+                drag = {
+                    "kind": str(raw_drag.get("kind")),
+                    "sx": round(float(raw_drag.get("sx", x)), 2),
+                    "sy": round(float(raw_drag.get("sy", y)), 2),
+                }
+                if isinstance(raw_drag.get("color"), str) and raw_drag["color"]:
+                    drag["color"] = _sanitize_hex_color(raw_drag["color"])
+                raw_box = raw_drag.get("box")
+                if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+                    drag["box"] = [round(float(v), 2) for v in raw_box]
+            except (TypeError, ValueError):
+                drag = None
+        with self.lock:
+            self.pc_cursor = {
+                "visible": visible,
+                "target": target,
+                "x": x,
+                "y": y,
+                "cursor": cursor_name,
+                "down": down,
+                "button": button,
+                "drag": drag,
+                "page": page,
+                "seq": int(self.pc_cursor.get("seq", 0)) + 1,
+            }
+            payload = dict({"type": "pc_cursor"}, **self.pc_cursor)
+        self.broadcast(payload, exclude_wid=exclude_wid, exclude_client="__pc_monitor__")
+        return True
+
+    def set_extended_state(self, active=None, view=None, available=None):
+        changed = False
+        valid_views = ("mindmap", "sidecar", "board", "formula")
+        with self.lock:
+            if active is not None:
+                val = bool(active)
+                if val != self.extended_active:
+                    self.extended_active = val
+                    changed = True
+                if not val and self.pc_cursor.get("visible"):
+                    self.pc_cursor = dict(self.pc_cursor, visible=False, down=False, drag=None,
+                                          seq=int(self.pc_cursor.get("seq", 0)) + 1)
+                    changed = True
+            if isinstance(view, str) and view in ("auto", *valid_views):
+                if view != self.extended_view:
+                    self.extended_view = view
+                    changed = True
+            if isinstance(available, list):
+                cleaned = [str(v) for v in available if v in valid_views][:4]
+                if cleaned != self.mirror_available:
+                    self.mirror_available = cleaned
+                    changed = True
+        if changed:
+            self._notify()
+            self.push_state({"extendedChanged": True})
+            if active is False:
+                self.broadcast(dict({"type": "pc_cursor"}, **self.pc_cursor), exclude_client="__pc_monitor__")
+        return changed
+
+    def set_mirror_state(self, active, kind="mindmap", w=600, h=900, frame_image=None,
+                         page=0, total_pages=0, available=None, purpose=None):
+        """切换或更新副屏实时镜像场景（mindmap / 切回自由白板或公式），完整保留白板与草稿笔迹。"""
+        valid_views = ("mindmap", "sidecar", "board", "formula")
+        if not active:
+            changed = False
+            with self.lock:
+                prev_scene = self.scene
+                if prev_scene in ("mindmap", "sidecar"):
+                    if prev_scene == "sidecar" and self.sidecar_page > 0:
+                        self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
+                    self.scene = "board"
+                    self.mirror_kind = ""
+                    self.sidecar_select_mode = False
+                    self.sidecar_select_page = 0
+                    self.doc = _clone_doc_shallow(self.board_doc)
+                    self.page_id = self.board_page_id
+                    self.page_generation += 1
+                    self.rev += 1
+                    self.last_writer_client = ""
+                    self.last_writer_rev = -1
+                    changed = True
+                if purpose in ("formula", "whiteboard") and purpose != self.active_purpose:
+                    self.active_purpose = purpose
+                    changed = True
+                if self.mirror_view_request in ("board", "formula"):
+                    self.mirror_view_request = ""
+                if isinstance(available, list):
+                    cleaned = [str(v) for v in available if v in valid_views][:4]
+                    if cleaned != self.mirror_available:
+                        self.mirror_available = cleaned
+                        changed = True
+            if changed:
+                self._notify()
+                self.push_state({"mirrorChanged": True})
+            return changed
+
+        eff_kind = "mindmap"
+        try:
+            w = max(120, min(4096, int(round(float(w or 600)))))
+            h = max(120, min(4096, int(round(float(h or 900)))))
+        except (TypeError, ValueError):
+            w, h = 600, 900
+        try:
+            page = max(0, min(100000, int(page or 0)))
+            total_pages = max(page, min(100000, int(total_pages or page)))
+        except (TypeError, ValueError):
+            page, total_pages = 0, 0
+
+        with self.lock:
+            prev_scene = self.scene
+            if prev_scene == "board":
+                self.board_doc = _clone_doc_shallow(self.doc)
+                self.board_page_id = self.page_id
+            elif prev_scene == "sidecar" and self.sidecar_page > 0:
+                self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
+            scene_changed = (prev_scene != eff_kind)
+            self.scene = eff_kind
+            self.mirror_kind = eff_kind
+            self.mirror_size = [w, h]
+            self.mirror_page = page
+            self.mirror_total = total_pages
+            if isinstance(available, list):
+                self.mirror_available = [str(v) for v in available if v in valid_views][:4]
+            if self.mirror_view_request == eff_kind:
+                self.mirror_view_request = ""
+            frame_changed = False
+            if isinstance(frame_image, str) and frame_image:
+                raw_bytes, ctype = _decode_data_url(frame_image)
+                if raw_bytes:
+                    fhash = hashlib.sha1(raw_bytes).hexdigest()
+                    if fhash != self.mirror_hash or scene_changed:
+                        self.mirror_bytes = raw_bytes
+                        self.mirror_ctype = ctype
+                        self.mirror_hash = fhash
+                        self.mirror_rev += 1
+                        frame_changed = True
+            elif scene_changed:
+                self.mirror_bytes = b""
+                self.mirror_ctype = ""
+                self.mirror_hash = ""
+                self.mirror_rev += 1
+                frame_changed = True
+            if scene_changed:
+                self.sidecar_select_mode = False
+                self.sidecar_select_page = 0
+                self.page_generation += 1
+                self.rev += 1
+                self.last_writer_client = ""
+                self.last_writer_rev = -1
+        if scene_changed or frame_changed:
+            self._notify()
+            self.push_state({"mirrorChanged": True})
+        return True
+
+    def push_binary_mirror_frame(self, raw_payload, exclude_wid=None):
+        """接收 PC 本地 WS 二进制镜像帧（16 字节 AXMF 头 + WebP/PNG 字节），严格按当前场景校验后零拷贝转发给移动副屏。"""
+        if not isinstance(raw_payload, (bytes, bytearray)) or len(raw_payload) <= 16:
+            return False
+        if len(raw_payload) > 8 * 1024 * 1024:
+            return False
+        if raw_payload[:4] != b"AXMF":
+            return False
+        kind_code = raw_payload[4]
+        flags = raw_payload[5]
+        _seq, w, h, page = struct.unpack("!IHHH", raw_payload[6:16])
+        img_bytes = bytes(raw_payload[16:])
+        if not img_bytes:
+            return False
+        ctype = "image/png" if (flags & 2) else "image/webp"
+        with self.lock:
+            if kind_code == 1:  # 1=mindmap
+                if self.scene != "mindmap":
+                    return False
+                if w >= 80 and h >= 80:
+                    self.mirror_size = [w, h]
+                self.mirror_kind = "mindmap"
+                self.mirror_bytes = img_bytes
+                self.mirror_ctype = ctype
+                self.mirror_hash = ""
+                self.mirror_rev += 1
+                rev_out = self.mirror_rev
+            elif kind_code == 2:  # 2=sidecar live bg
+                if self.scene != "sidecar":
+                    return False
+                if page > 0 and self.sidecar_page > 0 and page != self.sidecar_page:
+                    return False
+                self.sidecar_bg_bytes = img_bytes
+                self.sidecar_bg_ctype = ctype
+                self.sidecar_bg_hash = ""
+                self.sidecar_bg = ""
+                self.sidecar_bg_rev += 1
+                rev_out = self.sidecar_bg_rev
+            else:
+                return False
+            self._state_cond.notify_all()
+        # 回写权威 rev 进头部的 seq 字段并零拷贝转发给移动端
+        forwarded = bytes(raw_payload[:6]) + struct.pack("!IHHH", rev_out & 0xFFFFFFFF, w, h, page) + img_bytes
+        self.broadcast_binary(forwarded, exclude_wid=exclude_wid, exclude_client="__pc_monitor__")
+        return True
+
+    def request_mirror_view(self, view_name):
+        if view_name not in ("mindmap", "sidecar", "board", "formula"):
+            return False
+        with self.lock:
+            self.mirror_view_request = view_name
+            self.mirror_view_req_seq += 1
+        self._notify()
+        self.push_state({"mirrorViewRequested": view_name})
+        return True
+
     def push_state(self, extra=None, exclude_wid=None, exclude_client=None, include_bg=False):
         with self.lock:
             self.seq += 1
@@ -857,15 +1160,17 @@ class AppCore:
 
         should_cancel = False
         with self.lock:
-            was_board = (self.scene != "sidecar")
-            if was_board:
+            prev_scene = self.scene
+            was_other = (prev_scene != "sidecar")
+            if prev_scene == "board":
                 self.board_doc = _clone_doc_shallow(self.doc)
                 self.board_page_id = self.page_id
+            if was_other:
                 self.scene = "sidecar"
             elif self.sidecar_page > 0:
                 self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
 
-            page_changed = was_board or (page != self.sidecar_page)
+            page_changed = was_other or (page != self.sidecar_page)
             if page_changed and self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
                 should_cancel = True
             self.sidecar_page = page
@@ -926,7 +1231,7 @@ class AppCore:
 
         if should_cancel:
             self.cancel_recognize()
-        if page_changed or bg_changed or was_board:
+        if page_changed or bg_changed or was_other:
             self._notify()
             self.push_state({"sidecarChanged": True}, include_bg=bg_changed or page_changed)
 
@@ -1135,7 +1440,7 @@ class AppCore:
                 append_strokes=None, base_rev=None):
         """客户端写入文档（支持全量 doc 或增量 append_strokes）。"""
         with self.lock:
-            if self.mode == core.MODE_PC:
+            if self.mode == core.MODE_PC or self.scene == "mindmap":
                 return self.rev, False
         is_sidecar_pid = isinstance(page_id, str) and page_id.startswith("sidecar:")
         if not is_sidecar_pid and not self.cfg.get("pages_enabled") and self.cfg.get("output_kind") != "paragraph":
@@ -1171,7 +1476,7 @@ class AppCore:
         late_other_page = False
         merged_partial = False
         with self.lock:
-            if self.mode == core.MODE_PC:
+            if self.mode == core.MODE_PC or self.scene == "mindmap":
                 return self.rev, False
             if cleared_seq is not None and cleared_seq != self.cleared_seq:
                 eff_pid = page_id if page_id is not None else (
@@ -1914,6 +2219,19 @@ class Handler(BaseHTTPRequestHandler):
             req_rev = (query.get("rev") or [""])[0]
             extra = {"Cache-Control": "private, max-age=300"} if req_rev == str(bg_rev) else None
             return self._send(200, bg_bytes, bg_ctype or "application/octet-stream", extra=extra)
+        if path == "/api/mirror_frame":
+            if query.get("role", [""])[0] != "pc":
+                self.app.touch(device=core.guess_device_name(self._ua()),
+                               ip=self._client_ip())
+            with self.app.lock:
+                m_bytes = self.app.mirror_bytes
+                m_ctype = self.app.mirror_ctype
+                m_rev = self.app.mirror_rev
+            if not m_bytes:
+                return self._send(404, b"", "text/plain; charset=utf-8")
+            req_rev = (query.get("rev") or [""])[0]
+            extra = {"Cache-Control": "private, max-age=300"} if req_rev == str(m_rev) else None
+            return self._send(200, m_bytes, m_ctype or "application/octet-stream", extra=extra)
         if path == "/api/state":
             since = query.get("rev", [None])[0]
             try:
@@ -1930,6 +2248,11 @@ class Handler(BaseHTTPRequestHandler):
                 bg_rev = int(bg_rev) if bg_rev is not None else None
             except ValueError:
                 bg_rev = None
+            mirror_rev = query.get("mirrorRev", [None])[0]
+            try:
+                mirror_rev = int(mirror_rev) if mirror_rev is not None else None
+            except ValueError:
+                mirror_rev = None
             wait_s = query.get("wait", [None])[0]
             try:
                 wait_s = max(0.0, min(15.0, float(wait_s))) if wait_s is not None else 0.0
@@ -1944,7 +2267,7 @@ class Handler(BaseHTTPRequestHandler):
                 if wait_s > 0.0 and (since_seq is not None or since is not None):
                     self.app.wait_for_change(
                         since_seq=since_seq, since_rev=since, since_bg_rev=bg_rev,
-                        timeout=wait_s, client_id=req_cid,
+                        since_mirror_rev=mirror_rev, timeout=wait_s, client_id=req_cid,
                     )
                     self.app.touch(device=core.guess_device_name(self._ua()),
                                    ip=self._client_ip())
@@ -2070,6 +2393,9 @@ class Handler(BaseHTTPRequestHandler):
             accepted = self.app.set_sidecar_select_mode(bool(body.get("active")), page=body.get("page"))
             return self._json(200, {"ok": True, "accepted": accepted,
                                     "sidecarSelectMode": self.app.sidecar_select_mode})
+        if path == "/api/mirror_view":
+            accepted = self.app.request_mirror_view(body.get("view"))
+            return self._json(200, {"ok": True, "accepted": accepted})
         return self._json(404, {"error": "未知路径"})
 
     # ---------- 静态页面 ----------
@@ -2188,6 +2514,10 @@ class Handler(BaseHTTPRequestHandler):
                     frag_chunks = [payload]
                     frag_bytes = len(payload)
                     continue
+                if opcode == OP_BINARY:
+                    if is_pc_monitor:
+                        app.push_binary_mirror_frame(payload, exclude_wid=wid)
+                    continue
                 if opcode != OP_TEXT:
                     continue
                 try:
@@ -2250,6 +2580,14 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         elif kind == "sidecar_select_mode":
             app.set_sidecar_select_mode(bool(msg.get("active")), page=msg.get("page"))
+        elif kind == "pc_cursor":
+            if client_id == "__pc_monitor__":
+                app.update_pc_cursor(msg, exclude_wid=wid)
+        elif kind == "mirror_view":
+            if client_id != "__pc_monitor__":
+                app.touch(device=core.guess_device_name(self._ua()),
+                          ip=self._client_ip())
+                app.request_mirror_view(msg.get("view"))
         elif kind == "hello":
             # 手机页连上后自报身份；回一份最新状态给它
             if client_id != "__pc_monitor__":

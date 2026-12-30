@@ -1,3 +1,13 @@
+        // 跨屏鼠标（Pointer Lock）最高优先级事件闸门：在全部业务模块加载前抢占 window 捕获链首位，
+        // 锁定期间独占消费浏览器原始冻结坐标事件，彻底杜绝 extras/mindmap/annotate 收到错位原生事件导致拖屏闪动或松手回跳。
+        window.__extendedCursorGate = null;
+        for (const _extEvt of ['mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'pointerdown', 'pointermove', 'pointerup', 'wheel']) {
+            window.addEventListener(_extEvt, e => {
+                const gate = window.__extendedCursorGate;
+                if (gate) gate(e);
+            }, { capture: true, passive: false });
+        }
+
         const readerAssetVersion = (document.currentScript && document.currentScript.src)
             ? new URL(document.currentScript.src).searchParams.get('_readerAsset')
             : null;

@@ -524,6 +524,29 @@
                 }
             }
         }
+        isWsOpen() {
+            return !!(this.ws && this.ws.readyState === WebSocket.OPEN);
+        }
+        sendWsJson(payload) {
+            if (!this.isWsOpen()) return false;
+            try {
+                if (this.ws.bufferedAmount > 65536) return false;
+                this.ws.send(JSON.stringify(payload));
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
+        sendWsBinary(buffer) {
+            if (!this.isWsOpen()) return false;
+            try {
+                if (this.ws.bufferedAmount > 524288) return false;
+                this.ws.send(buffer);
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
         async action(action, extra = {}) {
             if (!this.id) return this.error('请先扫码连接手机');
             const generation = this.generation;
@@ -628,6 +651,9 @@
             get switching() { return s().switching; },
             getLiveStrokes(filter) { return s().getLiveStrokes(filter); },
             clearLocalLiveStrokes(filter) { return s().clearLocalLiveStrokes(filter); },
+            isWsOpen() { return s().isWsOpen(); },
+            sendWsJson(payload) { return s().sendWsJson(payload); },
+            sendWsBinary(buffer) { return s().sendWsBinary(buffer); },
             async start(replace = false) {
                 lastActiveConsumerId = id;
                 const inst = s();

@@ -147,6 +147,7 @@
         if (mode === 'handwriting') requestAnimationFrame(() => draw($('pad'), doc));
         if (mode === 'phone') {
             window.SidecarHandwriting?.pauseToBoard?.();
+            window.ExtendedScreen?.yieldToBoard?.('formula');
             phoneResult = '';
             phoneWasOnline = !!phone.state?.online;
             if (phoneWasOnline) { phoneHasConnected = true; showPairing(false); }
@@ -160,6 +161,7 @@
         cropOverlay.remove(); cropOverlay = null; modal.style.visibility = '';
     }
     function collapse() {
+        const wasPhone = expanded && activeMode === 'phone';
         epoch++; cancelRequest(); cancelCrop();
         stroke = null; eraser = false; updatePen();
         expanded = false; activeMode = ''; panel.hidden = true; clearResult(); status();
@@ -168,13 +170,18 @@
         $('collapse').hidden = true;
         bar.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', 'false'));
         if (savedSize) { Object.assign(modal.style, savedSize); savedSize = null; keepOnScreen(); }
+        if (wasPhone) window.ExtendedScreen?.notifyBoardClosed?.('formula');
     }
     function reset() {
         collapse(); target = ''; doc = { w: 900, h: 360, strokes: [] };
         imageData = ''; $('image').removeAttribute('src'); $('image').hidden = true;
         $('image-hint').hidden = false; $('image-file').value = '';
     }
-    window.FormulaInput = { reset };
+    window.FormulaInput = {
+        reset,
+        isPhoneActive: () => editing() && expanded && activeMode === 'phone',
+        openPhone: () => { if (editing()) open('phone'); }
+    };
     const syncFormulaBar = () => {
         bar.hidden = !editing();
         if (!editing() && expanded) reset();
@@ -402,7 +409,7 @@
         },
         error: message => { if (editing() && activeMode === 'phone') status(message, true); },
         change: (data, pairing) => {
-            const isBoardDoc = data.scene !== 'sidecar' && !!data.doc;
+            const isBoardDoc = (!data.scene || data.scene === 'board') && !!data.doc;
             const changed = isBoardDoc && phoneDoc !== data.doc;
             if (isBoardDoc) phoneDoc = data.doc;
             if (data.online) phoneHasConnected = true;
