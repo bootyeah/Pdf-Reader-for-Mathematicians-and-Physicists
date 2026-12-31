@@ -198,6 +198,8 @@ class AppCore:
         self.scene = "board"               # board=自由白板/公式；sidecar=阅读器无界草稿本映射
         self.board_doc = {"w": 1000, "h": 700, "strokes": []}
         self.board_page_id = ""
+        self.board_rev = 0
+        self.board_pages = {}              # page_id -> doc（多设备自由白板翻页缓存）
         self.sidecar_page = 0
         self.sidecar_total = 0
         self.sidecar_size = [1000, 1414]
@@ -213,21 +215,25 @@ class AppCore:
         self.sidecar_doc_seqs = {}         # page_num(int) -> seq
         self.sidecar_page_request = 0
         self.sidecar_page_req_seq = 0
+        self.sidecar_page_req_client = ""
         self.sidecar_select_mode = False
         self.sidecar_select_page = 0
         self.extended_active = False
-        self.extended_view = "auto"        # auto | mindmap | sidecar | pdf
-        self.mirror_kind = ""              # "" | mindmap | pdf
+        self.extended_view = "auto"        # auto | mindmap | sidecar | board | formula
+        self.extended_target_client = ""   # 跨屏鼠标唯一绑定的目标设备 client_id
+        self.extended_target_device_id = ""
+        self.mirror_kind = ""              # "" | mindmap
         self.mirror_size = [600, 900]
         self.mirror_page = 0
         self.mirror_total = 0
-        self.mirror_available = []         # 可切换副屏区域列表，如 ["mindmap", "pdf", "sidecar"]
+        self.mirror_available = []         # 可切换副屏区域列表，如 ["mindmap", "sidecar", "board"]
         self.mirror_bytes = b""
         self.mirror_ctype = ""
         self.mirror_hash = ""
         self.mirror_rev = 0
         self.mirror_view_request = ""
         self.mirror_view_req_seq = 0
+        self.mirror_view_req_client = ""
         self.pc_cursor = {
             "visible": False, "target": "", "x": 0.0, "y": 0.0,
             "cursor": "default", "down": False, "page": 0, "seq": 0,
@@ -237,6 +243,7 @@ class AppCore:
         self.active_purpose = "whiteboard" if cfg.get("output_kind") == "paragraph" else "formula"
         self.active_target = self.active_purpose
         self.recognizing_target = ""
+        self.recognizing_scene = ""
         self.error_target = ""
         self.result_seq = 0
         self.pc_doc = {"w": 1000, "h": 700, "strokes": []}   # 鼠标手写画板
@@ -249,12 +256,18 @@ class AppCore:
         self.device = ""                   # 手机 UA 猜出的名字
         self.client_ip = ""
         self.online_ts = 0.0               # 最近一次收到手机请求的时间
+        self.clients = {}                  # client_id -> 多设备注册表（独立场景、设备名与在线态）
+        self._ws_cid_counts = Counter()    # client_id -> 当前活跃 WS 数量（在 self.lock 下维护，避免嵌套锁）
+        self._client_join_seq = 0
         self.result = None                 # 最近一次识别结果 dict（含 mode）
         self.recognizing = False
         self.error = ""
         self.error_mode = core.MODE_PHONE  # 上面这条 error 是哪种模式产生的
         self.auto_recognize_at = 0.0       # 自动识别预定时间
         self.cleared_seq = 0               # 服务端主动清空手机画布的次数
+        self.op_seq = 0                    # 多设备协同原子操作全局递增序号
+        self._deleted_ids = {}             # canvas_key -> deque(maxlen=512) 墓碑集合，防乱序旧重试复活已删笔迹
+        self._op_log = deque(maxlen=256)   # 最近已提交的原子操作日志
         self.client_updates = {}           # 丢弃超时请求迟到的旧写入，仍允许撤销/擦除
         self._live_strokes = {}            # (client_id, stroke_id) -> 实时未落盘笔迹状态
         self._recent_closed_live = {}      # (client_id, stroke_id) -> expire_mono，防止乱序 HTTP start/pts 复活已收笔
@@ -272,62 +285,254 @@ class AppCore:
         self._state_cond = threading.Condition(self.lock)
         self._stopped = False
 
+    # ---------- 多设备注册表与按设备视图辅助 ----------
+
+    @staticmethod
+    def _clean_device_name(name, fallback="手机"):
+        raw = str(name or "").strip()
+        if not raw:
+            return fallback
+        if len(raw) > 32:
+            raw = raw[:32].strip()
+        return raw or fallback
+
+    def _is_client_online_locked(self, entry, now=None, timeout=20.0):
+        if not entry or entry.get("explicitOffline"):
+            return False
+        cid = entry.get("id", "")
+        if cid and self._ws_cid_counts.get(cid, 0) > 0:
+            return True
+        now = time.time() if now is None else now
+        return (now - float(entry.get("lastSeen", 0.0))) < timeout
+
+    def _online_clients_locked(self, timeout=20.0):
+        now = time.time()
+        for cid, entry in list(self.clients.items()):
+            if self._ws_cid_counts.get(cid, 0) <= 0 and (now - float(entry.get("lastSeen", 0.0))) > 600.0:
+                if cid != self.extended_target_client:
+                    self.clients.pop(cid, None)
+        online = [
+            entry for entry in self.clients.values()
+            if self._is_client_online_locked(entry, now=now, timeout=timeout)
+        ]
+        online.sort(key=lambda e: (e.get("joinedSeq", 0), e.get("id", "")))
+        return online
+
+    def _refresh_client_labels_locked(self, online=None):
+        online = self._online_clients_locked() if online is None else online
+        counts = Counter(e.get("name") or "设备" for e in online)
+        seen = Counter()
+        changed = False
+        for entry in online:
+            base = entry.get("name") or "设备"
+            if counts[base] > 1:
+                seen[base] += 1
+                label = f"{base} {seen[base]}"
+            else:
+                label = base
+            if entry.get("label") != label:
+                entry["label"] = label
+                changed = True
+        return changed
+
+    def _client_scene_locked(self, client_id=""):
+        if client_id and client_id in self.clients:
+            sc = self.clients[client_id].get("scene")
+            if sc in ("mindmap", "sidecar", "board"):
+                return sc
+        return self.scene
+
+    def _client_purpose_locked(self, client_id=""):
+        if client_id and client_id in self.clients:
+            p = self.clients[client_id].get("purpose")
+            if p in ("formula", "whiteboard"):
+                return p
+        return self.active_purpose
+
+    def _client_sidecar_page_locked(self, client_id=""):
+        if client_id and client_id in self.clients:
+            p = int(self.clients[client_id].get("sidecarPage") or 0)
+            if p > 0:
+                return p
+        return self.sidecar_page
+
+    def _client_with_pdf_locked(self, client_id=""):
+        if client_id and client_id in self.clients:
+            wp = self.clients[client_id].get("sidecarWithPdf")
+            if wp is not None:
+                return bool(wp)
+        return bool(self.sidecar_with_pdf)
+
+    def _any_client_on_scene_locked(self, scene_name, online=None):
+        online = self._online_clients_locked() if online is None else online
+        if not online:
+            return self.scene == scene_name
+        return any(self._client_scene_locked(c["id"]) == scene_name for c in online)
+
+    def _effective_extended_target_locked(self, online=None):
+        online = self._online_clients_locked() if online is None else online
+        if not online:
+            return ""
+        online_map = {c["id"]: c for c in online}
+        if self.extended_target_client and self.extended_target_client in online_map:
+            return self.extended_target_client
+        if self.extended_target_device_id:
+            for c in online:
+                if c.get("deviceId") == self.extended_target_device_id:
+                    self.extended_target_client = c["id"]
+                    return c["id"]
+        # 跨屏鼠标开启期间若原目标意外断连，绝不静默跳到另一台手写设备
+        if self.extended_active and self.extended_target_client:
+            return ""
+        # 优先选择正在看导图的设备，否则选择最早在线设备；保留已有 extended_target_device_id 以便原目标刷新后自动续绑
+        mm = next((c for c in online if self._client_scene_locked(c["id"]) == "mindmap"), None)
+        chosen = mm or online[0]
+        self.extended_target_client = chosen["id"]
+        if not self.extended_target_device_id:
+            self.extended_target_device_id = chosen.get("deviceId") or chosen["id"]
+        return chosen["id"]
+
+    def _devices_payload_locked(self, online=None):
+        online = self._online_clients_locked() if online is None else online
+        self._refresh_client_labels_locked(online)
+        ext_target = self._effective_extended_target_locked(online)
+        out = []
+        for c in online:
+            cid = c["id"]
+            sc = self._client_scene_locked(cid)
+            out.append({
+                "id": cid,
+                "deviceId": c.get("deviceId") or cid,
+                "name": c.get("name") or "设备",
+                "label": c.get("label") or c.get("name") or "设备",
+                "formFactor": c.get("formFactor") or "phone",
+                "ip": c.get("ip") or "",
+                "scene": sc,
+                "purpose": self._client_purpose_locked(cid),
+                "sidecarPage": self._client_sidecar_page_locked(cid) if sc == "sidecar" else 0,
+                "isExtendedTarget": bool(ext_target and cid == ext_target),
+                "online": True,
+            })
+        return out, ext_target
+
+    def _doc_for_scene_locked(self, scene_name, sidecar_page=0):
+        if scene_name == "sidecar":
+            p = sidecar_page if sidecar_page > 0 else self.sidecar_page
+            if p > 0 and p in self.sidecar_docs:
+                return self.sidecar_docs[p], f"sidecar:{p}"
+            if self.scene == "sidecar" and p == self.sidecar_page:
+                return self.doc, (f"sidecar:{p}" if p > 0 else "")
+            return {"w": self.sidecar_size[0], "h": self.sidecar_size[1], "infinite": True, "strokes": []}, (f"sidecar:{p}" if p > 0 else "")
+        if scene_name == "board":
+            if self.scene == "board":
+                return self.doc, self.page_id
+            return self.board_doc, self.board_page_id
+        return None, ""
+
+    def _sync_primary_doc_locked(self):
+        if self.scene == "sidecar" and self.sidecar_page > 0 and self.sidecar_page in self.sidecar_docs:
+            self.doc = _clone_doc_shallow(self.sidecar_docs[self.sidecar_page])
+            self.page_id = f"sidecar:{self.sidecar_page}"
+        elif self.scene == "board":
+            self.doc = _clone_doc_shallow(self.board_doc)
+            self.page_id = self.board_page_id
+
     # ---------- 状态快照 ----------
 
-    def snapshot(self, since_rev=None, since_seq=None, since_bg_rev=None, since_sidecar_seq=None, inline_bg=True, client_id=""):
+    def snapshot(self, since_rev=None, since_seq=None, since_bg_rev=None, since_sidecar_seq=None,
+                 inline_bg=True, client_id="", for_pc=False):
         """状态快照。
 
         since_rev / since_seq 为 None 时一定带上完整文档（客户端首次询问）；
         传了版本号且没变化时省略 doc，省流量。
-
-        注意：``doc`` 永远是**手机画布**；鼠标画板只报版本号/笔数/尺寸
-        （手机端拿不到鼠标笔迹，这正是两种模式互相独立的一部分）。
+        多设备模式下：
+        * PC 端（for_pc=True）收到完整设备列表、跨屏目标及全部活跃画布元数据；
+        * 移动端（client_id 非空）收到属于该设备自身 scene/purpose/pcCursor 的定向视图快照。
         """
         with self.lock:
+            online = self._online_clients_locked()
+            devices, ext_target = self._devices_payload_locked(online)
+            is_pc_view = bool(for_pc or client_id == "__pc_monitor__")
+            is_mobile_client = bool(client_id) and not is_pc_view
+            eff_scene = self._client_scene_locked(client_id) if is_mobile_client else self.scene
+            eff_purpose = self._client_purpose_locked(client_id) if is_mobile_client else self.active_purpose
+            eff_sc_page = self._client_sidecar_page_locked(client_id) if is_mobile_client else self.sidecar_page
+            eff_with_pdf = (eff_scene == "sidecar" and self._client_with_pdf_locked(client_id)) if is_mobile_client else (self.scene == "sidecar" and self.sidecar_with_pdf)
+            is_ext_client = bool(is_mobile_client and (not ext_target or client_id == ext_target))
+
+            if is_mobile_client:
+                target_doc, target_pid = self._doc_for_scene_locked(eff_scene, eff_sc_page)
+                cursor_payload = dict(self.pc_cursor) if is_ext_client else {
+                    "visible": False, "target": "", "x": 0.0, "y": 0.0,
+                    "cursor": "default", "down": False, "page": 0, "seq": 0,
+                }
+                recog_match = bool(self.recognizing and (not self.recognizing_scene or self.recognizing_scene == eff_scene))
+                if eff_scene == "mindmap":
+                    recog_match = False
+                eff_recognizing = recog_match
+                eff_recognizing_target = self.recognizing_target if recog_match else ""
+                eff_error = "" if eff_scene == "mindmap" else self.error
+                eff_error_target = self.error_target if eff_error else ""
+                eff_result = None if eff_scene == "mindmap" else self.result
+                doc_size = [target_doc["w"], target_doc["h"]] if isinstance(target_doc, dict) else list(self.mirror_size)
+                doc_strokes_n = len(target_doc["strokes"]) if isinstance(target_doc, dict) else 0
+            else:
+                target_doc = self.doc
+                target_pid = self.page_id
+                cursor_payload = dict(self.pc_cursor)
+                eff_recognizing = self.recognizing
+                eff_recognizing_target = self.recognizing_target if self.recognizing else ""
+                eff_error = self.error
+                eff_error_target = self.error_target if self.error else ""
+                eff_result = self.result
+                doc_size = [self.doc["w"], self.doc["h"]]
+                doc_strokes_n = len(self.doc["strokes"])
+
             data = {
                 "protocol": PROTOCOL_VERSION,
                 "session": self.session,
                 "mode": self.mode,
-                "scene": self.scene,
-                "activePurpose": self.active_purpose,
+                "scene": eff_scene,
+                "activePurpose": eff_purpose,
                 "activeTarget": self.active_target,
                 "rev": self.rev,
                 "seq": self.seq,
-                "size": [self.doc["w"], self.doc["h"]],
-                "strokes": len(self.doc["strokes"]),
+                "opSeq": self.op_seq,
+                "size": doc_size,
+                "strokes": doc_strokes_n,
                 "pcRev": self.pc_rev,
                 "pcStrokes": len(self.pc_doc["strokes"]),
                 "pcSize": [self.pc_doc["w"], self.pc_doc["h"]],
                 "device": self.device,
                 "clientIp": self.client_ip,
                 "online": self.is_online(),
-                "recognizing": self.recognizing,
-                "recognizingTarget": self.recognizing_target if self.recognizing else "",
-                "result": self.result,
-                "error": self.error,
+                "recognizing": eff_recognizing,
+                "recognizingTarget": eff_recognizing_target,
+                "result": eff_result,
+                "error": eff_error,
                 "errorMode": self.error_mode,
-                "errorTarget": self.error_target if self.error else "",
+                "errorTarget": eff_error_target,
                 "clearedSeq": self.cleared_seq,
-                "pageId": self.page_id,
+                "pageId": target_pid,
                 "autoRecognize": bool(self.cfg.get("auto_recognize")),
-                "sidecarPage": self.sidecar_page,
+                "sidecarPage": eff_sc_page,
                 "sidecarTotal": self.sidecar_total,
                 "sidecarSize": list(self.sidecar_size),
-                "sidecarWithPdf": self.scene == "sidecar" and self.sidecar_with_pdf,
+                "sidecarWithPdf": eff_with_pdf,
                 "sidecarBgRev": self.sidecar_bg_rev,
                 "sidecarDocSeq": self.sidecar_doc_seq,
                 "sidecarDocPage": self.sidecar_doc_page,
                 "sidecarPageRequest": self.sidecar_page_request,
                 "sidecarPageReqSeq": self.sidecar_page_req_seq,
                 "sidecarSelectMode": bool(
-                    self.sidecar_select_mode and self.scene == "sidecar" and self.sidecar_select_page == self.sidecar_page
+                    self.sidecar_select_mode and eff_scene == "sidecar" and self.sidecar_select_page == eff_sc_page
                 ),
                 "sidecarSelectPage": (
-                    self.sidecar_select_page if (self.sidecar_select_mode and self.scene == "sidecar") else 0
+                    self.sidecar_select_page if (self.sidecar_select_mode and eff_scene == "sidecar") else 0
                 ),
                 "extendedActive": bool(self.extended_active),
                 "extendedView": self.extended_view,
-                "mirrorKind": self.mirror_kind,
+                "mirrorKind": ("mindmap" if eff_scene == "mindmap" else (self.mirror_kind if is_pc_view else "")),
                 "mirrorSize": list(self.mirror_size),
                 "mirrorPage": self.mirror_page,
                 "mirrorTotal": self.mirror_total,
@@ -335,23 +540,43 @@ class AppCore:
                 "mirrorRev": self.mirror_rev,
                 "mirrorViewRequest": self.mirror_view_request,
                 "mirrorViewReqSeq": self.mirror_view_req_seq,
-                "pcCursor": dict(self.pc_cursor),
+                "pcCursor": cursor_payload,
             }
+            if is_mobile_client:
+                c_entry = self.clients.get(client_id)
+                data["isExtendedTarget"] = is_ext_client
+                data["peerCount"] = len(online)
+                data["deviceLabel"] = (c_entry.get("label") or c_entry.get("name") or "") if c_entry else ""
+            else:
+                ext_scene = self._client_scene_locked(ext_target) if ext_target else self.scene
+                data["devices"] = devices
+                data["onlineCount"] = len(online)
+                data["extendedTarget"] = ext_target
+                data["extendedScene"] = ext_scene
+                data["anyOnMindmap"] = self._any_client_on_scene_locked("mindmap", online)
+                data["anyOnSidecar"] = self._any_client_on_scene_locked("sidecar", online)
+                data["anyOnBoard"] = self._any_client_on_scene_locked("board", online)
+                data["mirrorViewRequestClient"] = self.mirror_view_req_client
+                data["boardRev"] = self.board_rev
+                data["boardPageId"] = self.board_page_id
+                if self.scene != "board" and (since_rev is None or since_rev != self.rev):
+                    data["boardDoc"] = self.board_doc
+
             omit_own_doc = (
-                bool(client_id)
+                bool(is_mobile_client)
                 and since_rev is not None
                 and since_rev >= 0
                 and self.last_writer_client == client_id
                 and self.last_writer_rev == self.rev
             )
-            if (since_rev is None or since_rev != self.rev) and not omit_own_doc:
-                data["doc"] = self.doc
-            has_bg_url = bool(self.scene == "sidecar" and self.sidecar_bg_bytes)
+            if isinstance(target_doc, dict) and (since_rev is None or since_rev != self.rev) and not omit_own_doc:
+                data["doc"] = target_doc
+            has_bg_url = bool(eff_scene == "sidecar" and self.sidecar_bg_bytes)
             if has_bg_url:
                 data["sidecarBgUrl"] = f"/api/sidecar_bg?rev={self.sidecar_bg_rev}"
-            if self.scene in ("mindmap", "pdf") and self.mirror_bytes:
+            if eff_scene in ("mindmap", "pdf") and self.mirror_bytes:
                 data["mirrorUrl"] = f"/api/mirror_frame?rev={self.mirror_rev}"
-            if (inline_bg or not has_bg_url) and self.scene == "sidecar" and (since_bg_rev is None or since_bg_rev != self.sidecar_bg_rev):
+            if (inline_bg or not has_bg_url) and eff_scene == "sidecar" and (since_bg_rev is None or since_bg_rev != self.sidecar_bg_rev):
                 if self.sidecar_bg:
                     data["sidecarBg"] = self.sidecar_bg
                 elif self.sidecar_bg_bytes and self.sidecar_bg_ctype:
@@ -365,7 +590,10 @@ class AppCore:
             return data
 
     def is_online(self, timeout=20.0):
-        return (time.time() - self.online_ts) < timeout
+        with self.lock:
+            if (time.time() - self.online_ts) < timeout:
+                return True
+            return len(self._online_clients_locked(timeout=timeout)) > 0
 
     def stop_waiters(self):
         with self.lock:
@@ -400,9 +628,10 @@ class AppCore:
                     )
                     if not own_write:
                         return
-                if since_bg_rev is not None and self.scene == "sidecar" and self.sidecar_bg_rev != since_bg_rev:
+                eff_sc = self._client_scene_locked(client_id) if client_id else self.scene
+                if since_bg_rev is not None and eff_sc == "sidecar" and self.sidecar_bg_rev != since_bg_rev:
                     return
-                if since_mirror_rev is not None and self.scene in ("mindmap", "pdf") and self.mirror_rev != since_mirror_rev:
+                if since_mirror_rev is not None and eff_sc in ("mindmap", "pdf") and self.mirror_rev != since_mirror_rev:
                     return
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
@@ -430,26 +659,35 @@ class AppCore:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, sndtimeo)
         except OSError:
             pass
+        cid = client_id or ""
         with self.ws_lock:
             self._ws_id += 1
             wid = self._ws_id
-            self.ws_clients[wid] = (sock, client_id or "")
+            self.ws_clients[wid] = (sock, cid)
             self._ws_send_locks[wid] = threading.Lock()
+        if cid:
+            with self.lock:
+                self._ws_cid_counts[cid] += 1
         return wid
 
     def unregister_ws(self, wid):
         with self.ws_lock:
             item = self.ws_clients.pop(wid, None)
             self._ws_send_locks.pop(wid, None)
-        was_pc = bool(item and item[1] == "__pc_monitor__")
+        old_cid = item[1] if item else ""
+        was_pc = bool(old_cid == "__pc_monitor__")
         if item:
             try:
                 item[0].close()
             except Exception:
                 pass
-        if was_pc:
+        if old_cid:
             with self.lock:
-                has_other_pc = False
+                if self._ws_cid_counts.get(old_cid, 0) <= 1:
+                    self._ws_cid_counts.pop(old_cid, None)
+                else:
+                    self._ws_cid_counts[old_cid] -= 1
+        if was_pc:
             with self.ws_lock:
                 has_other_pc = any(cid == "__pc_monitor__" for _s, cid in self.ws_clients.values())
             if not has_other_pc and self.pc_cursor.get("visible"):
@@ -496,12 +734,28 @@ class AppCore:
             oldest = min(self._live_strokes, key=lambda k: self._live_strokes[k].get("updatedAt", 0.0))
             self._live_strokes.pop(oldest, None)
 
-    def live_strokes_snapshot(self):
+    def live_strokes_snapshot(self, client_id="", for_pc=False):
         with self.lock:
             self._prune_live_strokes_locked()
-            return [
-                {
+            is_mobile = bool(client_id) and not for_pc and client_id != "__pc_monitor__"
+            c_scene = self._client_scene_locked(client_id) if is_mobile else ""
+            c_sc_page = self._client_sidecar_page_locked(client_id) if is_mobile else 0
+            out = []
+            for e in self._live_strokes.values():
+                if not e.get("p"):
+                    continue
+                if is_mobile:
+                    if e.get("client") == client_id:
+                        continue
+                    if c_scene == "mindmap":
+                        continue
+                    if e.get("scene") != c_scene:
+                        continue
+                    if c_scene == "sidecar" and c_sc_page > 0 and e.get("sidecarPage") != c_sc_page:
+                        continue
+                out.append({
                     "id": e["id"],
+                    "strokeId": e.get("strokeId") or "",
                     "client": e["client"],
                     "pageId": e["pageId"],
                     "scene": e["scene"],
@@ -514,20 +768,20 @@ class AppCore:
                     "updateId": e.get("updateId"),
                     "committed": bool(e.get("committed")),
                     "commitUpdateId": e.get("commitUpdateId"),
-                }
-                for e in self._live_strokes.values()
-                if e.get("p")
-            ]
+                })
+            return out
 
     def handle_live(self, msg, wid=None, client_id="", device="", ip=""):
-        """处理手机端书写过程中的实时笔迹增量帧，零落盘开销直推 PC 端预览。"""
+        """处理手机端书写过程中的实时笔迹增量帧，零落盘开销直推 PC 端与同画布移动设备预览。"""
         op = msg.get("op")
         if op not in ("start", "pts", "commit", "cancel", "clear_page"):
             return False
         now_wall = time.time()
         now_mono = time.monotonic()
         with self.lock:
-            if self.mode == core.MODE_PC or self.scene == "mindmap":
+            cid = str(client_id or msg.get("client") or (f"ws:{wid}" if wid is not None else ""))
+            client_scene = self._client_scene_locked(cid) if cid in self.clients else self.scene
+            if self.mode == core.MODE_PC or client_scene == "mindmap":
                 return False
             if now_wall - self._last_live_touch >= 1.0:
                 self._last_live_touch = now_wall
@@ -536,7 +790,9 @@ class AppCore:
                     self.device = device
                 if ip:
                     self.client_ip = ip
-            cid = str(client_id or msg.get("client") or (f"ws:{wid}" if wid is not None else ""))
+                if cid in self.clients:
+                    self.clients[cid]["lastSeen"] = now_wall
+                    self.clients[cid]["explicitOffline"] = False
             raw_pid = msg.get("pageId")
             page_id = raw_pid if isinstance(raw_pid, str) and len(raw_pid) <= 100 else ""
             if page_id.startswith("sidecar:"):
@@ -547,15 +803,18 @@ class AppCore:
                     sidecar_page = 0
             else:
                 raw_scene = msg.get("scene")
-                scene = raw_scene if raw_scene in ("board", "sidecar") else self.scene
+                scene = raw_scene if raw_scene in ("board", "sidecar") else client_scene
                 try:
                     sidecar_page = int(msg.get("sidecarPage") or 0)
                 except (TypeError, ValueError):
                     sidecar_page = 0
                 if scene == "sidecar" and sidecar_page <= 0:
-                    sidecar_page = self.sidecar_page
+                    sidecar_page = self._client_sidecar_page_locked(cid)
                 if scene == "sidecar" and sidecar_page > 0 and not page_id:
                     page_id = f"sidecar:{sidecar_page}"
+
+            raw_stroke_id = msg.get("strokeId")
+            stroke_id = str(raw_stroke_id)[:64] if isinstance(raw_stroke_id, str) and raw_stroke_id else ""
 
             if op == "clear_page":
                 for key, entry in list(self._live_strokes.items()):
@@ -619,7 +878,7 @@ class AppCore:
                     else:
                         dw, dh = int(self.doc.get("w", 1000)), int(self.doc.get("h", 700))
                     self._live_strokes[key] = {
-                        "id": sid, "client": cid, "wid": wid,
+                        "id": sid, "strokeId": stroke_id, "client": cid, "wid": wid,
                         "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
                         "docSize": [dw, dh], "k": kind, "c": color, "w": width,
                         "p": pts, "updateId": live_uid, "committed": False, "commitUpdateId": None,
@@ -627,7 +886,7 @@ class AppCore:
                     }
                     self._prune_live_strokes_locked(now_mono)
                     relay = {
-                        "type": "live", "op": "start", "id": sid, "client": cid,
+                        "type": "live", "op": "start", "id": sid, "strokeId": stroke_id, "client": cid,
                         "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
                         "docSize": [dw, dh], "k": kind, "c": color, "w": width, "p": pts,
                         "updateId": live_uid,
@@ -676,9 +935,12 @@ class AppCore:
                                     entry["p"].extend(pts)
                             entry["committed"] = True
                             entry["commitUpdateId"] = update_id
+                            if stroke_id and not entry.get("strokeId"):
+                                entry["strokeId"] = stroke_id
                             entry["updatedAt"] = now_mono
                             relay = {
-                                "type": "live", "op": "commit", "id": sid, "client": cid,
+                                "type": "live", "op": "commit", "id": sid,
+                                "strokeId": entry.get("strokeId") or stroke_id, "client": cid,
                                 "pageId": entry["pageId"], "scene": entry["scene"],
                                 "sidecarPage": entry["sidecarPage"], "updateId": update_id,
                                 "p": pts,
@@ -699,7 +961,7 @@ class AppCore:
                             else:
                                 dw, dh = int(self.doc.get("w", 1000)), int(self.doc.get("h", 700))
                             self._live_strokes[key] = {
-                                "id": sid, "client": cid, "wid": wid,
+                                "id": sid, "strokeId": stroke_id, "client": cid, "wid": wid,
                                 "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
                                 "docSize": [dw, dh], "k": kind, "c": color, "w": width,
                                 "p": pts, "updateId": update_id, "committed": True, "commitUpdateId": update_id,
@@ -707,21 +969,56 @@ class AppCore:
                             }
                             self._prune_live_strokes_locked(now_mono)
                             relay = {
-                                "type": "live", "op": "commit", "id": sid, "client": cid,
+                                "type": "live", "op": "commit", "id": sid, "strokeId": stroke_id, "client": cid,
                                 "pageId": page_id, "scene": scene, "sidecarPage": sidecar_page,
                                 "docSize": [dw, dh], "k": kind, "c": color, "w": width,
                                 "updateId": update_id, "p": pts,
                             }
                         else:
                             return False
-        self.broadcast(relay, exclude_wid=wid, exclude_client=cid)
+        # 实时笔迹仅推给 PC 监视器与正在观看同一画布的其他移动设备（避免打扰导图副屏）
+        r_scene = relay.get("scene")
+        r_sc_page = int(relay.get("sidecarPage") or 0)
+        self.broadcast_filtered(
+            relay,
+            lambda target_cid: (
+                target_cid == "__pc_monitor__"
+                or self._client_matches_canvas(target_cid, r_scene, r_sc_page)
+            ),
+            exclude_wid=wid,
+            exclude_client=cid,
+        )
         return True
 
+    def _client_matches_canvas(self, client_id, scene, sidecar_page=0):
+        with self.lock:
+            c_scene = self._client_scene_locked(client_id)
+            if c_scene == "mindmap":
+                return False
+            if scene and c_scene != scene:
+                return False
+            if scene == "sidecar" and sidecar_page > 0:
+                c_page = self._client_sidecar_page_locked(client_id)
+                if c_page > 0 and c_page != sidecar_page:
+                    return False
+            return True
+
     def set_ws_client(self, wid, client_id):
+        old_cid = ""
+        new_cid = client_id or ""
         with self.ws_lock:
             if wid in self.ws_clients:
-                sock, _old = self.ws_clients[wid]
-                self.ws_clients[wid] = (sock, client_id)
+                sock, old_cid = self.ws_clients[wid]
+                self.ws_clients[wid] = (sock, new_cid)
+        if old_cid != new_cid:
+            with self.lock:
+                if old_cid:
+                    if self._ws_cid_counts.get(old_cid, 0) <= 1:
+                        self._ws_cid_counts.pop(old_cid, None)
+                    else:
+                        self._ws_cid_counts[old_cid] -= 1
+                if new_cid:
+                    self._ws_cid_counts[new_cid] += 1
 
     def send_frame(self, wid, frame):
         """线程安全地向指定 WebSocket 发送已编码帧（带写就绪超时，避免失联客户端卡死广播）。"""
@@ -759,6 +1056,10 @@ class AppCore:
         exclude_client：不要把消息推给这个客户端（避免客户端收到自己的
         旧帧而覆盖本地内容）。exclude_wid 用于排除当前这条连接。
         """
+        self.broadcast_filtered(payload, None, exclude_wid=exclude_wid, exclude_client=exclude_client)
+
+    def broadcast_filtered(self, payload, predicate, exclude_wid=None, exclude_client=None):
+        """按客户端过滤条件推送 JSON 消息。"""
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         frame = ws_encode(data.encode("utf-8"), OP_TEXT)
         with self.ws_lock:
@@ -768,9 +1069,25 @@ class AppCore:
                 continue
             if exclude_client and cid and cid == exclude_client:
                 continue
+            if predicate is not None and not predicate(cid):
+                continue
             self.send_frame(wid, frame)
 
-    def broadcast_binary(self, raw_bytes, exclude_wid=None, exclude_client=None):
+    def send_to_client(self, client_id, payload, exclude_wid=None):
+        """向指定 client_id 对应的全部活跃 WebSocket 连接发送消息。"""
+        if not client_id:
+            return False
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        frame = ws_encode(data.encode("utf-8"), OP_TEXT)
+        with self.ws_lock:
+            targets = [wid for wid, (_sock, cid) in self.ws_clients.items() if cid == client_id and wid != exclude_wid]
+        ok = False
+        for wid in targets:
+            if self.send_frame(wid, frame):
+                ok = True
+        return ok
+
+    def broadcast_binary(self, raw_bytes, exclude_wid=None, exclude_client=None, predicate=None):
         """向移动客户端直发二进制帧（用于实时副屏镜像）；忙碌连接跳过该帧避免积压延迟。"""
         frame = ws_encode(raw_bytes, OP_BINARY)
         with self.ws_lock:
@@ -782,6 +1099,8 @@ class AppCore:
             if wid == exclude_wid:
                 continue
             if exclude_client and cid and cid == exclude_client:
+                continue
+            if predicate is not None and not predicate(cid):
                 continue
             if send_lock is not None:
                 if not send_lock.acquire(blocking=False):
@@ -798,7 +1117,7 @@ class AppCore:
                 self.send_frame(wid, frame)
 
     def update_pc_cursor(self, msg, exclude_wid=None):
-        """同步电脑跨屏鼠标状态至移动副屏（毫秒级 WS 直推 + 状态快照兜底）。"""
+        """同步电脑跨屏鼠标状态至唯一绑定的目标移动副屏（毫秒级 WS 单播直推 + 状态快照兜底）。"""
         if not isinstance(msg, dict):
             return False
         visible = bool(msg.get("visible"))
@@ -850,13 +1169,99 @@ class AppCore:
                 "seq": int(self.pc_cursor.get("seq", 0)) + 1,
             }
             payload = dict({"type": "pc_cursor"}, **self.pc_cursor)
-        self.broadcast(payload, exclude_wid=exclude_wid, exclude_client="__pc_monitor__")
+            has_named_clients = bool(self.clients)
+            target_cid = self._effective_extended_target_locked() if has_named_clients else ""
+        if has_named_clients:
+            if target_cid:
+                self.send_to_client(target_cid, payload, exclude_wid=exclude_wid)
+            elif not visible:
+                # 关闭光标时兜底隐藏，确保不会残留光标
+                self.broadcast(payload, exclude_wid=exclude_wid, exclude_client="__pc_monitor__")
+        else:
+            self.broadcast(payload, exclude_wid=exclude_wid, exclude_client="__pc_monitor__")
         return True
 
-    def set_extended_state(self, active=None, view=None, available=None):
+    def set_extended_target(self, client_id):
+        """指定唯一接收跨屏鼠标的移动设备；旧目标设备上的虚拟光标立即隐藏。"""
+        cid = str(client_id or "").strip()
+        if not cid or cid == "__pc_monitor__":
+            return False
+        prev_target = ""
+        with self.lock:
+            entry = self.clients.get(cid)
+            if not entry:
+                return False
+            prev_target = self.extended_target_client
+            if prev_target == cid and self.extended_target_device_id == (entry.get("deviceId") or cid):
+                return True
+            self.extended_target_client = cid
+            self.extended_target_device_id = entry.get("deviceId") or cid
+            hide_cursor = {
+                "type": "pc_cursor", "visible": False, "target": "",
+                "x": 0.0, "y": 0.0, "cursor": "default", "down": False,
+                "button": 0, "drag": None, "page": 0,
+                "seq": int(self.pc_cursor.get("seq", 0)) + 1,
+            }
+        if prev_target and prev_target != cid:
+            self.send_to_client(prev_target, hide_cursor)
+        self._notify()
+        self.push_state({"extendedChanged": True, "devicesChanged": True})
+        return True
+
+    def identify_client(self, client_id):
+        """向指定移动设备发送短暂高亮识别信号，便于在多台同型号设备间快速辨认。"""
+        cid = str(client_id or "").strip()
+        if not cid:
+            return False
+        with self.lock:
+            entry = self.clients.get(cid)
+            if not entry:
+                return False
+            ext_target = self._effective_extended_target_locked()
+            payload = {
+                "type": "identify",
+                "client": cid,
+                "label": entry.get("label") or entry.get("name") or "设备",
+                "isExtendedTarget": bool(ext_target and cid == ext_target),
+            }
+        return self.send_to_client(cid, payload)
+
+    def set_client_scene(self, client_id, view_name):
+        """仅切换单台移动设备的显示场景，不干扰其他设备。"""
+        cid = str(client_id or "").strip()
+        if view_name not in ("mindmap", "sidecar", "board", "formula"):
+            return False
+        with self.lock:
+            entry = self.clients.get(cid)
+            if not entry:
+                return False
+            target_scene = "board" if view_name in ("board", "formula") else view_name
+            entry["scene"] = target_scene
+            if view_name in ("formula", "board"):
+                entry["purpose"] = "formula" if view_name == "formula" else "whiteboard"
+            online = self._online_clients_locked()
+            if len(online) <= 1:
+                self.scene = target_scene
+                if view_name in ("formula", "board"):
+                    self.active_purpose = "formula" if view_name == "formula" else "whiteboard"
+                self._sync_primary_doc_locked()
+                self.rev += 1
+        self._notify()
+        self.push_state({"mirrorChanged": True, "devicesChanged": True})
+        return True
+
+    def set_extended_state(self, active=None, view=None, available=None, target_client=None):
         changed = False
         valid_views = ("mindmap", "sidecar", "board", "formula")
+        prev_target = ""
+        hide_cursor_payload = None
         with self.lock:
+            if isinstance(target_client, str) and target_client and target_client in self.clients:
+                if target_client != self.extended_target_client:
+                    prev_target = self.extended_target_client
+                    self.extended_target_client = target_client
+                    self.extended_target_device_id = self.clients[target_client].get("deviceId") or target_client
+                    changed = True
             if active is not None:
                 val = bool(active)
                 if val != self.extended_active:
@@ -875,40 +1280,99 @@ class AppCore:
                 if cleaned != self.mirror_available:
                     self.mirror_available = cleaned
                     changed = True
+            if active is False:
+                hide_cursor_payload = dict({"type": "pc_cursor"}, **self.pc_cursor)
+        if prev_target:
+            self.send_to_client(prev_target, {
+                "type": "pc_cursor", "visible": False, "target": "",
+                "x": 0.0, "y": 0.0, "cursor": "default", "down": False,
+                "button": 0, "drag": None, "page": 0, "seq": int(self.pc_cursor.get("seq", 0)) + 1,
+            })
         if changed:
             self._notify()
             self.push_state({"extendedChanged": True})
-            if active is False:
-                self.broadcast(dict({"type": "pc_cursor"}, **self.pc_cursor), exclude_client="__pc_monitor__")
+            if hide_cursor_payload is not None:
+                self.broadcast(hide_cursor_payload, exclude_client="__pc_monitor__")
         return changed
 
     def set_mirror_state(self, active, kind="mindmap", w=600, h=900, frame_image=None,
-                         page=0, total_pages=0, available=None, purpose=None):
-        """切换或更新副屏实时镜像场景（mindmap / 切回自由白板或公式），完整保留白板与草稿笔迹。"""
+                         page=0, total_pages=0, available=None, purpose=None,
+                         target_client="", target_scope=""):
+        """切换或更新副屏实时镜像场景（mindmap / 切回自由白板或公式），支持单设备兼容与多设备定向路由。"""
         valid_views = ("mindmap", "sidecar", "board", "formula")
+        tc = str(target_client or "").strip()
+        scope = str(target_scope or "").strip()
         if not active:
             changed = False
             with self.lock:
-                prev_scene = self.scene
-                if prev_scene in ("mindmap", "sidecar"):
-                    if prev_scene == "sidecar" and self.sidecar_page > 0:
-                        self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
-                    self.scene = "board"
-                    self.mirror_kind = ""
-                    self.sidecar_select_mode = False
-                    self.sidecar_select_page = 0
-                    self.doc = _clone_doc_shallow(self.board_doc)
-                    self.page_id = self.board_page_id
-                    self.page_generation += 1
-                    self.rev += 1
-                    self.last_writer_client = ""
-                    self.last_writer_rev = -1
-                    changed = True
-                if purpose in ("formula", "whiteboard") and purpose != self.active_purpose:
-                    self.active_purpose = purpose
-                    changed = True
+                online = self._online_clients_locked()
+                ext_target = self._effective_extended_target_locked(online)
+                multi_non_ext = (scope == "non_extended" and len(online) >= 2 and bool(ext_target))
+                single_target = bool(tc and tc in self.clients and len(online) >= 2)
+
+                if single_target:
+                    c_entry = self.clients[tc]
+                    if c_entry.get("scene") != "board":
+                        c_entry["scene"] = "board"
+                        changed = True
+                    if purpose in ("formula", "whiteboard") and c_entry.get("purpose") != purpose:
+                        c_entry["purpose"] = purpose
+                        changed = True
+                    if purpose in ("formula", "whiteboard") and purpose != self.active_purpose:
+                        self.active_purpose = purpose
+                        changed = True
+                elif multi_non_ext:
+                    # 多设备下打开公式/白板：保持跨屏目标设备画面不动，只把其余手写设备切到白板/公式
+                    for c in online:
+                        if c["id"] == ext_target:
+                            continue
+                        if c.get("scene") != "board":
+                            c["scene"] = "board"
+                            changed = True
+                        if purpose in ("formula", "whiteboard") and c.get("purpose") != purpose:
+                            c["purpose"] = purpose
+                            changed = True
+                    if purpose in ("formula", "whiteboard") and purpose != self.active_purpose:
+                        self.active_purpose = purpose
+                        changed = True
+                elif scope == "extended" and len(online) >= 2 and ext_target and ext_target in self.clients:
+                    c_entry = self.clients[ext_target]
+                    if c_entry.get("scene") != "board":
+                        c_entry["scene"] = "board"
+                        changed = True
+                    if purpose in ("formula", "whiteboard") and c_entry.get("purpose") != purpose:
+                        c_entry["purpose"] = purpose
+                        changed = True
+                else:
+                    prev_scene = self.scene
+                    if prev_scene in ("mindmap", "sidecar"):
+                        if prev_scene == "sidecar" and self.sidecar_page > 0:
+                            self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
+                        self.scene = "board"
+                        self.mirror_kind = ""
+                        self.sidecar_select_mode = False
+                        self.sidecar_select_page = 0
+                        self.doc = _clone_doc_shallow(self.board_doc)
+                        self.page_id = self.board_page_id
+                        self.page_generation += 1
+                        self.rev += 1
+                        self.last_writer_client = ""
+                        self.last_writer_rev = -1
+                        changed = True
+                    for c in online:
+                        if c.get("scene") != "board":
+                            c["scene"] = "board"
+                            changed = True
+                        if purpose in ("formula", "whiteboard") and c.get("purpose") != purpose:
+                            c["purpose"] = purpose
+                            changed = True
+                    if purpose in ("formula", "whiteboard") and purpose != self.active_purpose:
+                        self.active_purpose = purpose
+                        changed = True
+
                 if self.mirror_view_request in ("board", "formula"):
                     self.mirror_view_request = ""
+                    self.mirror_view_req_client = ""
                 if isinstance(available, list):
                     cleaned = [str(v) for v in available if v in valid_views][:4]
                     if cleaned != self.mirror_available:
@@ -932,15 +1396,41 @@ class AppCore:
             page, total_pages = 0, 0
 
         with self.lock:
-            prev_scene = self.scene
-            if prev_scene == "board":
-                self.board_doc = _clone_doc_shallow(self.doc)
-                self.board_page_id = self.page_id
-            elif prev_scene == "sidecar" and self.sidecar_page > 0:
-                self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
-            scene_changed = (prev_scene != eff_kind)
-            self.scene = eff_kind
-            self.mirror_kind = eff_kind
+            online = self._online_clients_locked()
+            ext_target = self._effective_extended_target_locked(online)
+            multi_targeted = len(online) >= 2 and scope != "all"
+            chosen_cid = tc if (tc and tc in self.clients) else ext_target
+
+            scene_changed = False
+            if multi_targeted and chosen_cid and chosen_cid in self.clients:
+                # 多设备下仅将目标设备（默认为跨屏副屏设备）切入导图，绝不打断另一台手写设备！
+                c_entry = self.clients[chosen_cid]
+                if c_entry.get("scene") != eff_kind:
+                    c_entry["scene"] = eff_kind
+                    scene_changed = True
+                self.mirror_kind = eff_kind
+            else:
+                prev_scene = self.scene
+                if prev_scene == "board":
+                    self.board_doc = _clone_doc_shallow(self.doc)
+                    self.board_page_id = self.page_id
+                elif prev_scene == "sidecar" and self.sidecar_page > 0:
+                    self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
+                scene_changed = (prev_scene != eff_kind)
+                self.scene = eff_kind
+                self.mirror_kind = eff_kind
+                for c in online:
+                    if c.get("scene") != eff_kind:
+                        c["scene"] = eff_kind
+                        scene_changed = True
+                if scene_changed:
+                    self.sidecar_select_mode = False
+                    self.sidecar_select_page = 0
+                    self.page_generation += 1
+                    self.rev += 1
+                    self.last_writer_client = ""
+                    self.last_writer_rev = -1
+
             self.mirror_size = [w, h]
             self.mirror_page = page
             self.mirror_total = total_pages
@@ -948,6 +1438,7 @@ class AppCore:
                 self.mirror_available = [str(v) for v in available if v in valid_views][:4]
             if self.mirror_view_request == eff_kind:
                 self.mirror_view_request = ""
+                self.mirror_view_req_client = ""
             frame_changed = False
             if isinstance(frame_image, str) and frame_image:
                 raw_bytes, ctype = _decode_data_url(frame_image)
@@ -965,20 +1456,13 @@ class AppCore:
                 self.mirror_hash = ""
                 self.mirror_rev += 1
                 frame_changed = True
-            if scene_changed:
-                self.sidecar_select_mode = False
-                self.sidecar_select_page = 0
-                self.page_generation += 1
-                self.rev += 1
-                self.last_writer_client = ""
-                self.last_writer_rev = -1
         if scene_changed or frame_changed:
             self._notify()
             self.push_state({"mirrorChanged": True})
         return True
 
     def push_binary_mirror_frame(self, raw_payload, exclude_wid=None):
-        """接收 PC 本地 WS 二进制镜像帧（16 字节 AXMF 头 + WebP/PNG 字节），严格按当前场景校验后零拷贝转发给移动副屏。"""
+        """接收 PC 本地 WS 二进制镜像帧（16 字节 AXMF 头 + WebP/PNG 字节），按设备当前场景定向转发给对应移动副屏。"""
         if not isinstance(raw_payload, (bytes, bytearray)) or len(raw_payload) <= 16:
             return False
         if len(raw_payload) > 8 * 1024 * 1024:
@@ -992,10 +1476,12 @@ class AppCore:
         if not img_bytes:
             return False
         ctype = "image/png" if (flags & 2) else "image/webp"
+        target_scene = ""
         with self.lock:
             if kind_code == 1:  # 1=mindmap
-                if self.scene != "mindmap":
+                if self.scene != "mindmap" and not self._any_client_on_scene_locked("mindmap"):
                     return False
+                target_scene = "mindmap"
                 if w >= 80 and h >= 80:
                     self.mirror_size = [w, h]
                 self.mirror_kind = "mindmap"
@@ -1005,10 +1491,11 @@ class AppCore:
                 self.mirror_rev += 1
                 rev_out = self.mirror_rev
             elif kind_code == 2:  # 2=sidecar live bg
-                if self.scene != "sidecar":
+                if self.scene != "sidecar" and not self._any_client_on_scene_locked("sidecar"):
                     return False
                 if page > 0 and self.sidecar_page > 0 and page != self.sidecar_page:
                     return False
+                target_scene = "sidecar"
                 self.sidecar_bg_bytes = img_bytes
                 self.sidecar_bg_ctype = ctype
                 self.sidecar_bg_hash = ""
@@ -1018,35 +1505,65 @@ class AppCore:
             else:
                 return False
             self._state_cond.notify_all()
-        # 回写权威 rev 进头部的 seq 字段并零拷贝转发给移动端
+        # 回写权威 rev 进头部的 seq 字段并按设备当前 scene 定向转发给移动端
         forwarded = bytes(raw_payload[:6]) + struct.pack("!IHHH", rev_out & 0xFFFFFFFF, w, h, page) + img_bytes
-        self.broadcast_binary(forwarded, exclude_wid=exclude_wid, exclude_client="__pc_monitor__")
+        def _wants_frame(cid):
+            with self.lock:
+                if not cid:
+                    return self.scene == target_scene
+                return self._client_scene_locked(cid) == target_scene
+        self.broadcast_binary(forwarded, exclude_wid=exclude_wid, exclude_client="__pc_monitor__", predicate=_wants_frame)
         return True
 
-    def request_mirror_view(self, view_name):
+    def request_mirror_view(self, view_name, client_id=""):
         if view_name not in ("mindmap", "sidecar", "board", "formula"):
             return False
+        cid = str(client_id or "").strip()
         with self.lock:
             self.mirror_view_request = view_name
+            self.mirror_view_req_client = cid
             self.mirror_view_req_seq += 1
         self._notify()
-        self.push_state({"mirrorViewRequested": view_name})
+        self.push_state({"mirrorViewRequested": view_name, "mirrorViewRequestClient": cid})
         return True
 
-    def push_state(self, extra=None, exclude_wid=None, exclude_client=None, include_bg=False):
+    def push_state(self, extra=None, exclude_wid=None, exclude_client=None, include_bg=False, target_clients=None):
         with self.lock:
             self.seq += 1
             self._seq_log.append((self.seq, str(exclude_client or "")))
             bg_rev = None if include_bg else self.sidecar_bg_rev
             self._state_cond.notify_all()
-        payload = {"type": "state"}
-        payload.update(self.snapshot(since_bg_rev=bg_rev, inline_bg=False))
-        if extra:
-            payload.update(extra)
-        if exclude_wid is not None or exclude_client:
-            payload["excluded"] = True
-        self.broadcast(payload, exclude_wid=exclude_wid,
-                       exclude_client=exclude_client)
+        with self.ws_lock:
+            clients = [(wid, cid) for wid, (_sock, cid) in self.ws_clients.items()]
+        extra_dict = dict(extra) if extra else {}
+        pc_only_keys = ("sidecarDocs", "boardDoc")
+        for wid, cid in clients:
+            if wid == exclude_wid:
+                continue
+            if exclude_client and cid and cid == exclude_client:
+                continue
+            is_pc = (cid == "__pc_monitor__")
+            if target_clients is not None and not is_pc and cid not in target_clients:
+                continue
+            snap = self.snapshot(
+                since_bg_rev=(self.sidecar_bg_rev if is_pc else bg_rev),
+                inline_bg=False,
+                client_id=cid,
+                for_pc=is_pc,
+            )
+            payload = {"type": "state"}
+            payload.update(snap)
+            if extra_dict:
+                if is_pc:
+                    payload.update(extra_dict)
+                else:
+                    for k, v in extra_dict.items():
+                        if k not in pc_only_keys:
+                            payload[k] = v
+            if exclude_wid is not None or exclude_client:
+                payload["excluded"] = True
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            self.send_frame(wid, ws_encode(data.encode("utf-8"), OP_TEXT))
 
     # ---------- 输入模式：手机手写 / 电脑鼠标手写 ----------
     #
@@ -1095,6 +1612,142 @@ class AppCore:
             if ip:
                 self.client_ip = ip
 
+    def touch_client(self, client_id="", device="", device_id="", form_factor="", ip="", explicit=False):
+        """登记/续期移动设备，并按需触发 PC 端设备列表与跨屏目标刷新。"""
+        now = time.time()
+        cid = str(client_id or "").strip()[:64]
+        if not cid or cid == "__pc_monitor__":
+            self.touch(device=device, ip=ip)
+            return False
+        notify_needed = False
+        with self.lock:
+            self.online_ts = now
+            if device:
+                self.device = device
+            if ip:
+                self.client_ip = ip
+            prev_online_ids = {c["id"] for c in self._online_clients_locked()}
+            dev_id = str(device_id or "").strip()[:64]
+            ff = form_factor if form_factor in ("tablet", "phone", "desktop") else ""
+            entry = self.clients.get(cid)
+            inherited_scene = None
+            inherited_purpose = None
+            inherited_sc_page = 0
+            if entry is None and dev_id:
+                # 若同一物理设备刷新页面换了新 client_id，清理已离线的旧条目并继承其场景
+                for old_cid, old_entry in list(self.clients.items()):
+                    if old_cid != cid and old_entry.get("deviceId") == dev_id and not self._is_client_online_locked(old_entry, now=now):
+                        inherited_scene = old_entry.get("scene")
+                        inherited_purpose = old_entry.get("purpose")
+                        inherited_sc_page = int(old_entry.get("sidecarPage") or 0)
+                        self.clients.pop(old_cid, None)
+                        if self.extended_target_client == old_cid:
+                            self.extended_target_client = cid
+                        notify_needed = True
+            if entry is None:
+                self._client_join_seq += 1
+                init_scene = inherited_scene
+                init_purpose = inherited_purpose
+                if init_scene is None:
+                    if prev_online_ids:
+                        # 已有设备在线时新连入第 2+ 台设备：若在场设备都在导图，新设备默认落到可手写场景
+                        existing_scenes = [self._client_scene_locked(oid) for oid in prev_online_ids]
+                        if existing_scenes and all(s == "mindmap" for s in existing_scenes):
+                            init_scene = "sidecar" if self.sidecar_page > 0 else "board"
+                        elif "sidecar" in existing_scenes and self.sidecar_page > 0:
+                            init_scene = "sidecar"
+                        elif "board" in existing_scenes:
+                            init_scene = "board"
+                        else:
+                            init_scene = self.scene if self.scene != "mindmap" else ("sidecar" if self.sidecar_page > 0 else "board")
+                    else:
+                        init_scene = self.scene
+                clean_name = self._clean_device_name(device, fallback="手机")
+                entry = {
+                    "id": cid,
+                    "deviceId": dev_id or cid,
+                    "name": clean_name,
+                    "label": clean_name,
+                    "formFactor": ff or ("tablet" if "iPad" in clean_name or "平板" in clean_name else "phone"),
+                    "ip": ip or "",
+                    "lastSeen": now,
+                    "joinedSeq": self._client_join_seq,
+                    "scene": init_scene,
+                    "purpose": init_purpose,
+                    "sidecarPage": inherited_sc_page,
+                    "sidecarWithPdf": None,
+                    "explicitOffline": False,
+                }
+                self.clients[cid] = entry
+                notify_needed = True
+            else:
+                was_online = self._is_client_online_locked(entry, now=now)
+                entry["lastSeen"] = now
+                entry["explicitOffline"] = False
+                if ip:
+                    entry["ip"] = ip
+                if dev_id and entry.get("deviceId") != dev_id:
+                    entry["deviceId"] = dev_id
+                if ff:
+                    entry["formFactor"] = ff
+                if explicit and device:
+                    new_name = self._clean_device_name(device, fallback=entry.get("name") or "手机")
+                    if new_name != entry.get("name"):
+                        entry["name"] = new_name
+                        notify_needed = True
+                if not was_online:
+                    notify_needed = True
+            if self.extended_target_device_id and entry.get("deviceId") == self.extended_target_device_id:
+                if self.extended_target_client != cid:
+                    self.extended_target_client = cid
+                    notify_needed = True
+            online_now = self._online_clients_locked()
+            if self._refresh_client_labels_locked(online_now):
+                notify_needed = True
+            prev_ext = self.extended_target_client
+            new_ext = self._effective_extended_target_locked(online_now)
+            if new_ext != prev_ext:
+                notify_needed = True
+            if {c["id"] for c in online_now} != prev_online_ids:
+                notify_needed = True
+        if notify_needed:
+            self._notify()
+            self.push_state({"devicesChanged": True})
+        return notify_needed
+
+    def disconnect_client(self, client_id=""):
+        """移动设备主动关闭页面（/api/bye）时立即标离线并刷新跨屏绑定。"""
+        cid = str(client_id or "").strip()
+        if not cid or cid == "__pc_monitor__":
+            return False
+        hide_cursor = None
+        changed = False
+        with self.lock:
+            entry = self.clients.get(cid)
+            if not entry:
+                return False
+            entry["explicitOffline"] = True
+            entry["lastSeen"] = 0.0
+            changed = True
+            if cid == self.extended_target_client:
+                if self.extended_active:
+                    self.extended_active = False
+                    self.pc_cursor = dict(self.pc_cursor, visible=False, down=False, drag=None,
+                                          seq=int(self.pc_cursor.get("seq", 0)) + 1)
+                    hide_cursor = dict({"type": "pc_cursor"}, **self.pc_cursor)
+                self.extended_target_client = ""
+            online_now = self._online_clients_locked()
+            if not online_now:
+                self.online_ts = 0.0
+            self._refresh_client_labels_locked(online_now)
+            self._effective_extended_target_locked(online_now)
+        if changed:
+            self._notify()
+            if hide_cursor is not None:
+                self.broadcast(hide_cursor, exclude_client="__pc_monitor__")
+            self.push_state({"devicesChanged": True})
+        return changed
+
     def set_active_context(self, purpose=None, target=None):
         changed = False
         with self.lock:
@@ -1117,27 +1770,45 @@ class AppCore:
             self.sidecar_docs.pop(victim, None)
             self.sidecar_doc_seqs.pop(victim, None)
 
-    def set_sidecar_state(self, active, page=1, total_pages=1, w=1000, h=1414, bg_image=None, initial_doc=None, with_pdf=False):
+    def set_sidecar_state(self, active, page=1, total_pages=1, w=1000, h=1414, bg_image=None,
+                          initial_doc=None, with_pdf=False, target_client="", target_scope=""):
+        tc = str(target_client or "").strip()
+        scope = str(target_scope or "").strip()
         if not active:
             should_cancel = False
+            changed = False
             with self.lock:
-                if self.scene != "sidecar":
-                    return
-                if self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
-                    should_cancel = True
-                if self.sidecar_page > 0:
-                    self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
-                self.scene = "board"
-                self.doc = deepcopy(self.board_doc)
-                self.page_id = self.board_page_id
-                self.page_generation += 1
-                self.rev += 1
-                self.last_writer_client = ""
-                self.last_writer_rev = -1
-                self.result = None
-                self.error = ""
-                self.sidecar_select_mode = False
-                self.sidecar_select_page = 0
+                online = self._online_clients_locked()
+                if tc and tc in self.clients and len(online) >= 2:
+                    if self.clients[tc].get("scene") == "sidecar":
+                        self.clients[tc]["scene"] = "board"
+                        changed = True
+                else:
+                    if self.scene == "sidecar":
+                        if self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
+                            should_cancel = True
+                        if self.sidecar_page > 0:
+                            self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
+                        self.scene = "board"
+                        self.doc = deepcopy(self.board_doc)
+                        self.page_id = self.board_page_id
+                        self.page_generation += 1
+                        self.rev += 1
+                        self.last_writer_client = ""
+                        self.last_writer_rev = -1
+                        self.result = None
+                        self.error = ""
+                        self.sidecar_select_mode = False
+                        self.sidecar_select_page = 0
+                        changed = True
+                    for c in online:
+                        if c.get("scene") == "sidecar":
+                            c["scene"] = "board"
+                            changed = True
+                    if changed and self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
+                        should_cancel = True
+            if not changed:
+                return
             if should_cancel:
                 self.cancel_recognize()
             self._notify()
@@ -1160,18 +1831,68 @@ class AppCore:
 
         should_cancel = False
         with self.lock:
+            online = self._online_clients_locked()
+            ext_target = self._effective_extended_target_locked(online)
+            multi_mode = len(online) >= 2
             prev_scene = self.scene
+            prev_page = self.sidecar_page
             was_other = (prev_scene != "sidecar")
             if prev_scene == "board":
                 self.board_doc = _clone_doc_shallow(self.doc)
                 self.board_page_id = self.page_id
-            if was_other:
-                self.scene = "sidecar"
-            elif self.sidecar_page > 0:
-                self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
+            elif prev_scene == "sidecar" and prev_page > 0:
+                self._store_sidecar_doc_locked(prev_page, self.doc)
 
-            page_changed = was_other or (page != self.sidecar_page)
-            if page_changed and self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
+            # 决定哪些移动设备切入草稿本：多设备下若跨屏目标设备停留在导图，默认保留它不动；
+            # scope == "sidecar_only" 表示仅刷新当前已在草稿本上的设备底图/页码，绝不劫持在白板/导图上的设备。
+            client_switched = False
+            if scope == "sidecar_only":
+                if not self._any_client_on_scene_locked("sidecar", online):
+                    return
+            elif multi_mode:
+                if tc and tc in self.clients:
+                    if self.clients[tc].get("scene") != "sidecar":
+                        self.clients[tc]["scene"] = "sidecar"
+                        client_switched = True
+                elif scope == "extended" and ext_target and ext_target in self.clients:
+                    if self.clients[ext_target].get("scene") != "sidecar":
+                        self.clients[ext_target]["scene"] = "sidecar"
+                        client_switched = True
+                elif scope == "non_extended":
+                    for c in online:
+                        if c["id"] == ext_target:
+                            continue
+                        if c.get("scene") != "sidecar":
+                            c["scene"] = "sidecar"
+                            client_switched = True
+                elif scope == "all":
+                    for c in online:
+                        if c.get("scene") != "sidecar":
+                            c["scene"] = "sidecar"
+                            client_switched = True
+                else:
+                    # 默认：保留正用于导图查看的跨屏目标设备，其余设备全部切入草稿本
+                    for c in online:
+                        if c["id"] == ext_target and self._client_scene_locked(c["id"]) == "mindmap":
+                            continue
+                        if c.get("scene") != "sidecar":
+                            c["scene"] = "sidecar"
+                            client_switched = True
+            else:
+                if was_other:
+                    self.scene = "sidecar"
+                for c in online:
+                    if c.get("scene") != "sidecar":
+                        c["scene"] = "sidecar"
+                        client_switched = True
+
+            # 若没有设备在看导图，或全局当前是 board，也同步全局默认场景为 sidecar（sidecar_only 刷新不改全局场景）
+            if scope != "sidecar_only" and (not multi_mode or not self._any_client_on_scene_locked("mindmap", online)):
+                if self.scene != "sidecar":
+                    self.scene = "sidecar"
+
+            page_changed = (page != prev_page) or (not multi_mode and was_other) or client_switched
+            if page != prev_page and self.recognizing and getattr(self, "recognizing_target", "") == "sidecar":
                 should_cancel = True
             self.sidecar_page = page
             self.sidecar_total = total_pages
@@ -1179,32 +1900,34 @@ class AppCore:
             if self.sidecar_page_request == page:
                 self.sidecar_page_request = 0
 
-            if page_changed:
-                existing = self.sidecar_docs.get(page)
-                if existing is None and isinstance(initial_doc, dict):
-                    existing = core.sanitize_doc(dict(initial_doc, w=w, h=h, infinite=True))
-                if existing is None:
-                    existing = {"w": w, "h": h, "infinite": True, "strokes": []}
-                else:
-                    existing = dict(_clone_doc_shallow(existing), w=w, h=h, infinite=True)
-                self._store_sidecar_doc_locked(page, existing)
-                self.doc = _clone_doc_shallow(existing)
-                self.page_id = f"sidecar:{page}"
+            existing = self.sidecar_docs.get(page)
+            if existing is None and isinstance(initial_doc, dict):
+                existing = core.sanitize_doc(dict(initial_doc, w=w, h=h, infinite=True))
+            if existing is None:
+                existing = {"w": w, "h": h, "infinite": True, "strokes": []}
+            else:
+                existing = dict(_clone_doc_shallow(existing), w=w, h=h, infinite=True)
+            self._store_sidecar_doc_locked(page, existing)
+
+            if page != prev_page or (not multi_mode and was_other):
+                if self.scene == "sidecar":
+                    self.doc = _clone_doc_shallow(existing)
+                    self.page_id = f"sidecar:{page}"
                 self.page_generation += 1
                 self.rev += 1
                 self.last_writer_client = ""
                 self.last_writer_rev = -1
-                self.result = None
-                self.error = ""
-                self.sidecar_select_mode = False
-                self.sidecar_select_page = 0
-            else:
+                if page != prev_page:
+                    self.result = None
+                    self.error = ""
+                    self.sidecar_select_mode = False
+                    self.sidecar_select_page = 0
+            elif self.scene == "sidecar":
                 self.doc["w"] = w
                 self.doc["h"] = h
                 self.doc["infinite"] = True
-                if page in self.sidecar_docs:
-                    self.sidecar_docs[page]["w"] = w
-                    self.sidecar_docs[page]["h"] = h
+                self.sidecar_docs[page]["w"] = w
+                self.sidecar_docs[page]["h"] = h
 
             # PDF 在草稿左侧，切换背景不改变文档尺寸、笔迹或页版本；翻页若新页未提供底图，需清空旧页底图避免串页残留。
             if isinstance(bg_image, str):
@@ -1217,7 +1940,7 @@ class AppCore:
                     # 解码成功后释放冗余的 Base64 原串以减半内存占用；仅在无法解码时保留原串兜底。
                     self.sidecar_bg = "" if self.sidecar_bg_bytes else bg_image
                     self.sidecar_bg_rev += 1
-            elif page_changed or with_pdf != self.sidecar_with_pdf:
+            elif page != prev_page or with_pdf != self.sidecar_with_pdf:
                 bg_changed = bool(self.sidecar_bg or self.sidecar_bg_bytes or with_pdf != self.sidecar_with_pdf)
                 if bg_changed:
                     self.sidecar_with_pdf = with_pdf
@@ -1229,11 +1952,16 @@ class AppCore:
             else:
                 bg_changed = False
 
+            push_targets = (
+                {c["id"] for c in online if self._client_scene_locked(c["id"]) == "sidecar"}
+                if scope == "sidecar_only" else None
+            )
+
         if should_cancel:
             self.cancel_recognize()
-        if page_changed or bg_changed or was_other:
+        if page_changed or bg_changed or (not multi_mode and was_other) or client_switched:
             self._notify()
-            self.push_state({"sidecarChanged": True}, include_bg=bg_changed or page_changed)
+            self.push_state({"sidecarChanged": True}, include_bg=bg_changed or page_changed, target_clients=push_targets)
 
     def clear_sidecar_page(self, page=None):
         with self.lock:
@@ -1241,9 +1969,9 @@ class AppCore:
                 p = int(page if page is not None else self.sidecar_page)
             except (TypeError, ValueError):
                 p = self.sidecar_page
-            is_current = (self.scene == "sidecar" and p == self.sidecar_page and p > 0)
+            is_current = (p == self.sidecar_page and p > 0 and (self.scene == "sidecar" or self._any_client_on_scene_locked("sidecar")))
         if is_current:
-            self.clear(from_pc=True)
+            self.clear(from_pc=True, target_scene="sidecar")
             return
         if p > 0:
             with self.lock:
@@ -1276,6 +2004,10 @@ class AppCore:
             self.recognized_batches.clear()
             self._partial_removals.clear()
             self._clear_live_strokes_locked(sidecar_only=True)
+            for c in self.clients.values():
+                if c.get("scene") == "sidecar":
+                    c["scene"] = "board"
+                    was_sidecar = True
             if self.scene == "sidecar":
                 was_sidecar = True
                 self.scene = "board"
@@ -1289,6 +2021,10 @@ class AppCore:
                 self.last_writer_rev = -1
                 self.result = None
                 self.error = ""
+            elif was_sidecar:
+                self.sidecar_page = 0
+                self.sidecar_total = 0
+                self.rev += 1
         if should_cancel:
             self.cancel_recognize()
         if was_sidecar:
@@ -1301,7 +2037,7 @@ class AppCore:
         except (TypeError, ValueError):
             raise ValueError("无效的草稿纸页码")
         with self.lock:
-            if self.scene != "sidecar" or self.sidecar_total <= 0:
+            if (self.scene != "sidecar" and not self._any_client_on_scene_locked("sidecar")) or self.sidecar_total <= 0:
                 return False
             target = max(1, min(self.sidecar_total, target))
             if target == self.sidecar_page:
@@ -1318,7 +2054,8 @@ class AppCore:
         changed = False
         with self.lock:
             if active:
-                if self.scene != "sidecar" or self.sidecar_page <= 0 or self.recognizing or self.mode == core.MODE_PC:
+                if ((self.scene != "sidecar" and not self._any_client_on_scene_locked("sidecar"))
+                        or self.sidecar_page <= 0 or self.recognizing or self.mode == core.MODE_PC):
                     return False
                 target_page = self.sidecar_page
                 if page is not None:
@@ -1351,8 +2088,8 @@ class AppCore:
                 p = self.sidecar_page
             if p <= 0:
                 return False
-            is_current = (self.scene == "sidecar" and p == self.sidecar_page)
-            cur_doc = self.doc if is_current else self.sidecar_docs.get(p)
+            is_current = (p == self.sidecar_page and (self.scene == "sidecar" or self._any_client_on_scene_locked("sidecar")))
+            cur_doc = self.doc if (self.scene == "sidecar" and p == self.sidecar_page) else self.sidecar_docs.get(p)
             if cur_doc is None:
                 cur_doc = {"w": self.sidecar_size[0], "h": self.sidecar_size[1], "infinite": True, "strokes": []}
             cur_strokes = list(cur_doc.get("strokes") or [])
@@ -1364,27 +2101,44 @@ class AppCore:
             elif isinstance(fallback_strokes, list) and fallback_strokes:
                 to_remove = core.sanitize_strokes(fallback_strokes)
 
+            removed_stroke_ids = []
             if to_remove is not None:
-                counts = Counter(k for k in (_stroke_key(st) for st in to_remove) if k is not None)
+                remove_ids = {st.get("id") for st in to_remove if isinstance(st, dict) and st.get("id")}
+                counts = Counter(k for k in (_stroke_key(st) for st in to_remove if not (isinstance(st, dict) and st.get("id") in remove_ids)) if k is not None)
                 remaining = []
                 for st in cur_strokes:
+                    sid = st.get("id") if isinstance(st, dict) else None
+                    if sid and sid in remove_ids:
+                        remove_ids.discard(sid)
+                        removed_stroke_ids.append(sid)
+                        continue
                     key = _stroke_key(st)
                     if key is not None and counts.get(key, 0) > 0:
                         counts[key] -= 1
+                        if sid:
+                            removed_stroke_ids.append(sid)
                         continue
                     remaining.append(st)
             elif eff_scope == "full":
+                removed_stroke_ids = [st.get("id") for st in cur_strokes if isinstance(st, dict) and st.get("id")]
                 remaining = []
             else:
                 # 局部选区识别缺少对应批次记录时绝不误删整页笔迹
                 remaining = cur_strokes
 
+            if removed_stroke_ids:
+                dq = self._deleted_ids.setdefault(f"sidecar:{p}", deque(maxlen=512))
+                for rid in removed_stroke_ids:
+                    dq.append(rid)
+
             changed = (len(remaining) != len(cur_strokes))
+            updated_doc = dict(cur_doc, strokes=remaining)
             if is_current:
                 if changed:
                     prev_cleared_seq = self.cleared_seq
-                    self.doc = dict(self.doc, strokes=remaining)
-                    self._store_sidecar_doc_locked(p, self.doc)
+                    if self.scene == "sidecar":
+                        self.doc = updated_doc
+                    self._store_sidecar_doc_locked(p, updated_doc)
                     self.sidecar_doc_seq += 1
                     self.sidecar_doc_page = p
                     self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
@@ -1405,7 +2159,7 @@ class AppCore:
                 self.sidecar_select_mode = False
                 self.sidecar_select_page = 0
             elif changed:
-                self._store_sidecar_doc_locked(p, dict(cur_doc, strokes=remaining))
+                self._store_sidecar_doc_locked(p, updated_doc)
                 self.sidecar_doc_seq += 1
                 self.sidecar_doc_page = p
                 self.sidecar_doc_seqs[p] = self.sidecar_doc_seq
@@ -1415,7 +2169,10 @@ class AppCore:
 
         if is_current:
             self._notify()
-            self.push_state({"cleared": len(remaining) == 0, "strokesReplaced": changed})
+            extra = {"cleared": len(remaining) == 0, "strokesReplaced": changed}
+            if changed:
+                extra["sidecarDocs"] = {str(p): updated_doc}
+            self.push_state(extra)
         return changed
 
     def _collect_partial_removals_locked(self, eff_page_id, from_cleared_seq):
@@ -1438,9 +2195,10 @@ class AppCore:
 
     def set_doc(self, doc, rev=None, client_id="", wid=None, cleared_seq=None, update_id=None, page_id=None,
                 append_strokes=None, base_rev=None):
-        """客户端写入文档（支持全量 doc 或增量 append_strokes）。"""
+        """客户端写入文档（支持全量 doc 或增量 append_strokes，并按写入设备所属场景路由至草稿或白板）。"""
         with self.lock:
-            if self.mode == core.MODE_PC or self.scene == "mindmap":
+            c_scene = self._client_scene_locked(client_id) if (client_id and client_id in self.clients) else self.scene
+            if self.mode == core.MODE_PC or c_scene == "mindmap":
                 return self.rev, False
         is_sidecar_pid = isinstance(page_id, str) and page_id.startswith("sidecar:")
         if not is_sidecar_pid and not self.cfg.get("pages_enabled") and self.cfg.get("output_kind") != "paragraph":
@@ -1460,27 +2218,40 @@ class AppCore:
         if isinstance(append_strokes, list) and append_strokes:
             new_only = core.sanitize_doc({"w": 1000, "h": 700, "infinite": True, "strokes": append_strokes}).get("strokes", [])
             with self.lock:
-                if self.mode == core.MODE_PC:
+                c_scene = self._client_scene_locked(client_id) if (client_id and client_id in self.clients) else self.scene
+                if self.mode == core.MODE_PC or c_scene == "mindmap":
                     return self.rev, False
-                cur_eff_pid = (f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id)
+                target_scene = "sidecar" if is_sidecar_pid else c_scene
+                if target_scene == "sidecar":
+                    eff_sc_page = sc_page or self._client_sidecar_page_locked(client_id)
+                    cur_eff_pid = f"sidecar:{eff_sc_page}" if eff_sc_page > 0 else ""
+                    base_doc = self.sidecar_docs.get(eff_sc_page) or self.doc
+                else:
+                    cur_eff_pid = self.board_page_id if self.scene != "board" else self.page_id
+                    base_doc = self.board_doc if self.scene != "board" else self.doc
                 same_page = (page_id is None or page_id == cur_eff_pid)
                 if (not same_page
                         or (base_rev is not None and base_rev != self.rev)
                         or (cleared_seq is not None and cleared_seq != self.cleared_seq)):
                     return self.rev, "need_full"
-                merged_strokes = list(self.doc.get("strokes", [])) + new_only
-                doc = dict(self.doc, strokes=merged_strokes)
+                merged_strokes = list(base_doc.get("strokes", [])) + new_only
+                doc = dict(base_doc, strokes=merged_strokes)
         else:
             doc = core.sanitize_doc(doc)
 
         late_other_page = False
         merged_partial = False
+        wrote_sidecar_page = 0
+        wrote_board = False
         with self.lock:
-            if self.mode == core.MODE_PC or self.scene == "mindmap":
+            c_scene = self._client_scene_locked(client_id) if (client_id and client_id in self.clients) else self.scene
+            if self.mode == core.MODE_PC or c_scene == "mindmap":
                 return self.rev, False
             if cleared_seq is not None and cleared_seq != self.cleared_seq:
                 eff_pid = page_id if page_id is not None else (
-                    f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id
+                    f"sidecar:{self.sidecar_page}" if c_scene == "sidecar" and self.sidecar_page > 0 else (
+                        self.board_page_id if self.scene != "board" else self.page_id
+                    )
                 )
                 removed_counts = self._collect_partial_removals_locked(eff_pid, cleared_seq)
                 if not removed_counts:
@@ -1495,7 +2266,10 @@ class AppCore:
                         rem[sk] -= 1
                         continue
                     filtered.append(st)
-                cur_keys = Counter(k for k in (_stroke_key(st) for st in self.doc.get("strokes", [])) if k is not None)
+                cmp_doc = (self.sidecar_docs.get(sc_page) if is_sidecar_pid else None) or (
+                    self.board_doc if (not is_sidecar_pid and c_scene == "board") else self.doc
+                )
+                cur_keys = Counter(k for k in (_stroke_key(st) for st in cmp_doc.get("strokes", [])) if k is not None)
                 filt_keys = Counter(k for k in (_stroke_key(st) for st in filtered) if k is not None)
                 if not any(cnt > cur_keys.get(k, 0) for k, cnt in filt_keys.items()):
                     return self.rev, False
@@ -1512,19 +2286,39 @@ class AppCore:
                 self.sidecar_doc_seq += 1
                 self.sidecar_doc_page = sc_page
                 self.sidecar_doc_seqs[sc_page] = self.sidecar_doc_seq
+                wrote_sidecar_page = sc_page
                 if self.scene != "sidecar" or sc_page != self.sidecar_page:
                     late_other_page = True
+                    # 多设备下设备 A 在导图而设备 B 正在草稿本手写：仍需递增 rev 让长轮询与增量锚点保持一致
+                    if self._any_client_on_scene_locked("sidecar") and sc_page == self.sidecar_page:
+                        self.rev += 1
+                        self.last_writer_client = client_id or ""
+                        self.last_writer_rev = self.rev
+            elif c_scene == "board" and self.scene != "board":
+                # 多设备下设备 A 在导图/草稿而设备 B 正在白板/公式手写：直接更新 board_doc
+                self.board_doc = _clone_doc_shallow(doc)
+                if page_id is not None:
+                    self.board_page_id = page_id
+                self.board_rev += 1
+                self.rev += 1
+                self.last_writer_client = client_id or ""
+                self.last_writer_rev = self.rev
+                wrote_board = True
+                late_other_page = True
             elif self.scene == "sidecar":
                 if page_id is not None:
                     # 刚切到无界草稿本时，手机端尚未收完的自由白板尾帧存回自由白板，不覆盖草稿纸
                     self.board_doc = _clone_doc_shallow(doc)
                     self.board_page_id = page_id
+                    self.board_rev += 1
+                    wrote_board = True
                     late_other_page = True
                 elif self.sidecar_page > 0:
                     self._store_sidecar_doc_locked(self.sidecar_page, doc)
                     self.sidecar_doc_seq += 1
                     self.sidecar_doc_page = self.sidecar_page
                     self.sidecar_doc_seqs[self.sidecar_page] = self.sidecar_doc_seq
+                    wrote_sidecar_page = self.sidecar_page
             if not late_other_page:
                 if page_id is not None and page_id != self.page_id:
                     self.page_id = page_id
@@ -1535,6 +2329,8 @@ class AppCore:
                 if self.scene == "board":
                     self.board_doc = _clone_doc_shallow(doc)
                     self.board_page_id = self.page_id
+                    self.board_rev += 1
+                    wrote_board = True
                 self.rev += 1
                 self.last_writer_client = client_id or ""
                 self.last_writer_rev = self.rev
@@ -1547,7 +2343,9 @@ class AppCore:
                     self.auto_recognize_at = 0.0
             cur_rev = self.rev
             committed_page_id = page_id if page_id is not None else (
-                f"sidecar:{self.sidecar_page}" if self.scene == "sidecar" and self.sidecar_page > 0 else self.page_id
+                f"sidecar:{self.sidecar_page}" if c_scene == "sidecar" and self.sidecar_page > 0 else (
+                    self.board_page_id if c_scene == "board" and self.scene != "board" else self.page_id
+                )
             )
             # 清理已被本次正式文档覆盖的已抬笔/同版本实时笔迹，保留仍在书写中的新笔画（updateId > update_id）
             for lkey, lentry in list(self._live_strokes.items()):
@@ -1562,39 +2360,412 @@ class AppCore:
                 if c_uid is None or not isinstance(update_id, int) or c_uid <= update_id:
                     if not committed_page_id or not lentry.get("pageId") or lentry.get("pageId") == committed_page_id:
                         self._live_strokes.pop(lkey, None)
+            pc_extra_sidecar = {str(wrote_sidecar_page): self.sidecar_docs[wrote_sidecar_page]} if (wrote_sidecar_page and wrote_sidecar_page in self.sidecar_docs) else None
+            pc_extra_board = _clone_doc_shallow(self.board_doc) if wrote_board else None
         self._notify()
         # 不回推给写入者本人（否则手机会被自己的旧帧覆盖），
         # 但要回一个「已收到 + 当前 rev」，让手机知道服务端版本号。
         if wid is not None:
             self.send_to(wid, {"type": "ack", "rev": cur_rev,
                                "n": len(doc.get("strokes", []))})
-        live_extra = None
+        live_extra = {}
         if client_id and isinstance(update_id, int):
-            live_extra = {
-                "committedClient": client_id,
-                "committedUpdateId": update_id,
-                "committedPageId": committed_page_id or "",
-            }
+            live_extra["committedClient"] = client_id
+            live_extra["committedUpdateId"] = update_id
+            live_extra["committedPageId"] = committed_page_id or ""
         elif committed_page_id:
-            live_extra = {"committedPageId": committed_page_id}
-        self.push_state(live_extra, exclude_wid=wid, exclude_client=client_id)
+            live_extra["committedPageId"] = committed_page_id
+        if pc_extra_sidecar is not None:
+            live_extra["sidecarDocs"] = pc_extra_sidecar
+        if pc_extra_board is not None:
+            live_extra["boardDoc"] = pc_extra_board
+        self.push_state(live_extra or None, exclude_wid=wid, exclude_client=client_id)
         return cur_rev, ("merged" if merged_partial else True)
 
-    def clear(self, from_pc=False, client_id="", wid=None):
-        """清空当前模式的画布。"""
+    def _store_board_page_locked(self, pid, doc):
+        if not pid:
+            return
+        self.board_pages.pop(pid, None)
+        self.board_pages[pid] = _clone_doc_shallow(doc)
+        while len(self.board_pages) > 32:
+            victim = next((k for k in self.board_pages if k != self.board_page_id), None)
+            if victim is None:
+                break
+            self.board_pages.pop(victim, None)
+
+    def apply_op(self, body, client_id="", wid=None):
+        """多设备无冲突原子协同操作：按唯一 strokeId 执行 add / delete / move / clear / replace。
+
+        服务端作为共享画布权威状态，将操作增量广播给同一画布的其他移动设备并同步 PC，
+        彻底避免全量文档覆盖导致的双设备乒乓擦除。
+        """
+        if not isinstance(body, dict):
+            raise ValueError("操作格式无效")
+        op = str(body.get("op") or "").strip()
+        if op not in ("add", "delete", "move", "clear", "replace"):
+            raise ValueError("不支持的协同操作类型")
+        cid = str(client_id or body.get("client") or "").strip()[:64]
+        raw_oid = body.get("opId")
+        if raw_oid is None:
+            raw_oid = body.get("updateId")
+        op_id = raw_oid if isinstance(raw_oid, int) and not isinstance(raw_oid, bool) else None
+        raw_pid = body.get("pageId")
+        page_id = raw_pid if isinstance(raw_pid, str) and raw_pid and len(raw_pid) <= 100 else None
+        raw_scene = body.get("scene")
+        switch_page = bool(body.get("switchPage"))
+        restore_flag = bool(body.get("restore"))
+
+        # 预先在锁外做重型笔迹清洗
+        sanitized_add = None
+        sanitized_replace = None
+        if op == "add":
+            raw_strokes = body.get("strokes")
+            if not isinstance(raw_strokes, list):
+                raw_strokes = []
+            sanitized_add = core.sanitize_strokes(raw_strokes, bounds=None)
+            for idx, st in enumerate(sanitized_add):
+                if not st.get("id"):
+                    st["id"] = f"{cid or 's'}:{op_id or int(time.time()*1000)}:{idx}"
+                if cid and not st.get("author"):
+                    st["author"] = cid
+        elif op == "replace":
+            raw_doc = body.get("doc")
+            if not isinstance(raw_doc, dict):
+                raw_doc = {"w": 1000, "h": 700, "infinite": True, "strokes": []}
+            sanitized_replace = core.sanitize_doc(raw_doc)
+
+        with self.lock:
+            c_scene = self._client_scene_locked(cid) if (cid and cid in self.clients) else self.scene
+            if self.mode == core.MODE_PC or c_scene == "mindmap":
+                return {
+                    "ok": True, "accepted": False, "rev": self.rev, "opSeq": self.op_seq,
+                    "mode": self.mode, "clearedSeq": self.cleared_seq,
+                }
+            if cid and op_id is not None:
+                if op_id <= self.client_updates.get(cid, -1):
+                    return {
+                        "ok": True, "accepted": True, "duplicate": True,
+                        "rev": self.rev, "opSeq": self.op_seq, "mode": self.mode,
+                        "clearedSeq": self.cleared_seq,
+                    }
+                self.client_updates[cid] = op_id
+                if len(self.client_updates) > 64:
+                    del self.client_updates[next(iter(self.client_updates))]
+
+            is_sidecar = (
+                (isinstance(page_id, str) and page_id.startswith("sidecar:"))
+                or raw_scene == "sidecar"
+                or (page_id is None and c_scene == "sidecar")
+            )
+            sc_page = 0
+            if is_sidecar:
+                if isinstance(page_id, str) and page_id.startswith("sidecar:"):
+                    try:
+                        sc_page = int(page_id.split(":", 1)[1])
+                    except (TypeError, ValueError):
+                        raise ValueError("无效的草稿纸页标识")
+                else:
+                    try:
+                        sc_page = int(body.get("sidecarPage") or 0)
+                    except (TypeError, ValueError):
+                        sc_page = 0
+                    if sc_page <= 0:
+                        sc_page = self._client_sidecar_page_locked(cid)
+                if sc_page < 1 or sc_page > 100000:
+                    return {
+                        "ok": True, "accepted": False, "rev": self.rev, "opSeq": self.op_seq,
+                        "mode": self.mode, "clearedSeq": self.cleared_seq,
+                    }
+                canvas_scene = "sidecar"
+                canvas_pid = f"sidecar:{sc_page}"
+                target_doc = self.sidecar_docs.get(sc_page)
+                if target_doc is None:
+                    target_doc = {"w": self.sidecar_size[0], "h": self.sidecar_size[1], "infinite": True, "strokes": []}
+            else:
+                canvas_scene = "board"
+                online_board = [c for c in self._online_clients_locked() if self._client_scene_locked(c["id"]) == "board"]
+                multi_board = len(online_board) >= 2
+                if page_id:
+                    if not self.board_page_id:
+                        self.board_page_id = page_id
+                    elif page_id != self.board_page_id:
+                        if switch_page or not multi_board:
+                            self._store_board_page_locked(self.board_page_id, self.board_doc)
+                            self.board_page_id = page_id
+                            cached_page = self.board_pages.get(page_id)
+                            if cached_page is not None:
+                                self.board_doc = _clone_doc_shallow(cached_page)
+                            elif op != "replace":
+                                self.board_doc = {"w": self.board_doc.get("w", 1000), "h": self.board_doc.get("h", 700), "infinite": True, "strokes": []}
+                            self.page_generation += 1
+                            self.result = None
+                            self.error = ""
+                canvas_pid = self.board_page_id
+                target_doc = self.board_doc
+
+            canvas_key = f"{canvas_scene}:{canvas_pid or 'default'}"
+            tombstones = self._deleted_ids.setdefault(canvas_key, deque(maxlen=512))
+            strokes = list(target_doc.get("strokes") or [])
+            doc_w = int(target_doc.get("w") or (self.sidecar_size[0] if canvas_scene == "sidecar" else 1000))
+            doc_h = int(target_doc.get("h") or (self.sidecar_size[1] if canvas_scene == "sidecar" else 700))
+            raw_sz = body.get("docSize")
+            if canvas_scene == "board" and not strokes and isinstance(raw_sz, (list, tuple)) and len(raw_sz) >= 2:
+                doc_w = max(80, min(6000, int(round(core._to_float(raw_sz[0], doc_w)))))
+                doc_h = max(80, min(6000, int(round(core._to_float(raw_sz[1], doc_h)))))
+
+            op_event = None
+            added_ids = set()
+            broadcast_full_state = False
+
+            if op == "add":
+                existing_ids = {s.get("id") for s in strokes if isinstance(s, dict) and s.get("id")}
+                if restore_flag and tombstones:
+                    restore_set = {s.get("id") for s in sanitized_add if s.get("id")}
+                    if restore_set:
+                        tombstones = deque((tid for tid in tombstones if tid not in restore_set), maxlen=512)
+                        self._deleted_ids[canvas_key] = tombstones
+                tomb_set = set(tombstones)
+                accepted_add = []
+                for st in sanitized_add:
+                    sid = st.get("id")
+                    if sid and (sid in existing_ids or (not restore_flag and sid in tomb_set)):
+                        continue
+                    if sid:
+                        existing_ids.add(sid)
+                        added_ids.add(sid)
+                    accepted_add.append(st)
+                if len(strokes) + len(accepted_add) > 50000:
+                    raise ValueError("笔迹已达到单页容量，请先保存或识别，再清空继续书写")
+                if accepted_add:
+                    strokes.extend(accepted_add)
+                    op_event = {
+                        "type": "op", "op": "add", "client": cid,
+                        "scene": canvas_scene, "pageId": canvas_pid, "sidecarPage": sc_page,
+                        "strokes": accepted_add,
+                    }
+            elif op == "delete":
+                raw_ids = body.get("ids")
+                del_ids = [str(x).strip()[:64] for x in (raw_ids if isinstance(raw_ids, list) else []) if isinstance(x, str) and x.strip()]
+                del_set = set(del_ids)
+                if del_set:
+                    new_strokes = [s for s in strokes if not (isinstance(s, dict) and s.get("id") in del_set)]
+                    for did in del_ids:
+                        tombstones.append(did)
+                    if len(new_strokes) != len(strokes):
+                        strokes = new_strokes
+                        op_event = {
+                            "type": "op", "op": "delete", "client": cid,
+                            "scene": canvas_scene, "pageId": canvas_pid, "sidecarPage": sc_page,
+                            "ids": del_ids,
+                        }
+            elif op == "move":
+                raw_ids = body.get("ids")
+                move_ids = [str(x).strip()[:64] for x in (raw_ids if isinstance(raw_ids, list) else []) if isinstance(x, str) and x.strip()]
+                move_set = set(move_ids)
+                dx = round(core._to_float(body.get("dx"), 0.0), 2)
+                dy = round(core._to_float(body.get("dy"), 0.0), 2)
+                if move_set and (dx != 0.0 or dy != 0.0):
+                    moved_any = False
+                    updated = []
+                    for s in strokes:
+                        if isinstance(s, dict) and s.get("id") in move_set and isinstance(s.get("p"), list):
+                            ns = dict(s)
+                            ns["p"] = [[round(core._to_float(pt[0]) + dx, 2), round(core._to_float(pt[1]) + dy, 2)] for pt in s["p"] if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                            updated.append(ns)
+                            moved_any = True
+                        else:
+                            updated.append(s)
+                    if moved_any:
+                        strokes = updated
+                        op_event = {
+                            "type": "op", "op": "move", "client": cid,
+                            "scene": canvas_scene, "pageId": canvas_pid, "sidecarPage": sc_page,
+                            "ids": move_ids, "dx": dx, "dy": dy,
+                        }
+            elif op == "clear":
+                strokes = []
+                self.cleared_seq += 1
+                self._partial_removals.clear()
+                self._clear_live_strokes_locked(
+                    page_id=(canvas_pid or None),
+                    scene=canvas_scene,
+                    sidecar_page=(sc_page if canvas_scene == "sidecar" else None),
+                )
+                op_event = {
+                    "type": "op", "op": "clear", "client": cid,
+                    "scene": canvas_scene, "pageId": canvas_pid, "sidecarPage": sc_page,
+                    "clearedSeq": self.cleared_seq,
+                }
+                broadcast_full_state = True
+            elif op == "replace":
+                online_same = [c for c in self._online_clients_locked() if self._client_scene_locked(c["id"]) == canvas_scene]
+                if len(online_same) <= 1 or switch_page:
+                    doc_w = int(sanitized_replace.get("w") or doc_w)
+                    doc_h = int(sanitized_replace.get("h") or doc_h)
+                    strokes = list(sanitized_replace.get("strokes") or [])
+                    broadcast_full_state = True
+                else:
+                    # 多设备同画布下绝不覆盖他人笔迹，仅增量合并缺失 ID 的笔迹
+                    existing_ids = {s.get("id") for s in strokes if isinstance(s, dict) and s.get("id")}
+                    tomb_set = set(tombstones)
+                    merged_add = []
+                    for st in (sanitized_replace.get("strokes") or []):
+                        sid = st.get("id")
+                        if sid and (sid in existing_ids or sid in tomb_set):
+                            continue
+                        if sid:
+                            existing_ids.add(sid)
+                        merged_add.append(st)
+                    if merged_add:
+                        strokes.extend(merged_add)
+                        op_event = {
+                            "type": "op", "op": "add", "client": cid,
+                            "scene": canvas_scene, "pageId": canvas_pid, "sidecarPage": sc_page,
+                            "strokes": merged_add,
+                        }
+
+            new_doc = {"w": doc_w, "h": doc_h, "infinite": True, "strokes": strokes}
+            pc_extra_sidecar = None
+            pc_extra_board = None
+            if canvas_scene == "sidecar":
+                self._store_sidecar_doc_locked(sc_page, new_doc)
+                self.sidecar_doc_seq += 1
+                self.sidecar_doc_page = sc_page
+                self.sidecar_doc_seqs[sc_page] = self.sidecar_doc_seq
+                if self.scene == "sidecar" and self.sidecar_page == sc_page:
+                    self.doc = _clone_doc_shallow(new_doc)
+                pc_extra_sidecar = {str(sc_page): self.sidecar_docs[sc_page]}
+            else:
+                self.board_doc = _clone_doc_shallow(new_doc)
+                if canvas_pid:
+                    self._store_board_page_locked(canvas_pid, new_doc)
+                self.board_rev += 1
+                if self.scene == "board":
+                    self.doc = _clone_doc_shallow(new_doc)
+                    self.page_id = canvas_pid
+                pc_extra_board = _clone_doc_shallow(self.board_doc)
+
+            self.rev += 1
+            self.op_seq += 1
+            self.last_writer_client = cid
+            self.last_writer_rev = self.rev
+            self.error = ""
+            if self.cfg.get("auto_recognize") and core.ink_pixels(new_doc) > 0:
+                self.auto_recognize_at = (
+                    time.monotonic() + float(self.cfg.get("auto_recognize_delay", 1800)) / 1000.0
+                )
+            elif core.ink_pixels(new_doc) <= 0:
+                self.auto_recognize_at = 0.0
+
+            # 清理已被本次 op 落盘覆盖的实时笔迹
+            for lkey, lentry in list(self._live_strokes.items()):
+                if cid and lentry.get("client") != cid:
+                    continue
+                l_sid = lentry.get("strokeId") or ""
+                c_uid = lentry.get("commitUpdateId")
+                if c_uid is None:
+                    c_uid = lentry.get("updateId")
+                matched_sid = bool(l_sid and l_sid in added_ids)
+                covered_by_uid = op_id is not None and isinstance(c_uid, int) and c_uid <= op_id
+                if not matched_sid and not lentry.get("committed") and not covered_by_uid:
+                    continue
+                if matched_sid or c_uid is None or op_id is None or c_uid <= op_id:
+                    if not canvas_pid or not lentry.get("pageId") or lentry.get("pageId") == canvas_pid:
+                        self._live_strokes.pop(lkey, None)
+
+            if op_event is not None:
+                op_event["rev"] = self.rev
+                op_event["opSeq"] = self.op_seq
+                op_event["opId"] = op_id
+                self._op_log.append(op_event)
+
+            cur_rev = self.rev
+            cur_op_seq = self.op_seq
+            cur_cleared = self.cleared_seq
+            cur_pid = canvas_pid
+            cur_mode = self.mode
+
+        self._notify()
+        if op_event is not None:
+            self.broadcast_filtered(
+                op_event,
+                lambda target_cid: (
+                    target_cid != "__pc_monitor__"
+                    and self._client_matches_canvas(target_cid, canvas_scene, sc_page)
+                ),
+                exclude_wid=wid,
+                exclude_client=cid,
+            )
+        pc_extra = {"committedPageId": cur_pid or ""}
+        if cid and op_id is not None:
+            pc_extra["committedClient"] = cid
+            pc_extra["committedUpdateId"] = op_id
+        if pc_extra_sidecar is not None:
+            pc_extra["sidecarDocs"] = pc_extra_sidecar
+        if pc_extra_board is not None:
+            pc_extra["boardDoc"] = pc_extra_board
+        if op == "clear":
+            pc_extra["cleared"] = True
+            pc_extra["clearedScene"] = canvas_scene
+        # 常规 add/delete/move 已通过轻量 op 帧实时送达同画布移动端，因此 state 仅推给 PC 监视器（仍递增 seq 唤醒 HTTP 轮询端）
+        if broadcast_full_state:
+            with self.lock:
+                if self.clients:
+                    state_targets = {
+                        c_id for c_id in self.clients
+                        if self._client_matches_canvas(c_id, canvas_scene, sc_page)
+                    }
+                else:
+                    state_targets = None
+        else:
+            state_targets = set()
+        self.push_state(
+            pc_extra,
+            exclude_wid=wid,
+            exclude_client=cid,
+            target_clients=state_targets,
+        )
+        return {
+            "ok": True,
+            "accepted": True,
+            "rev": cur_rev,
+            "opSeq": cur_op_seq,
+            "mode": cur_mode,
+            "clearedSeq": cur_cleared,
+            "pageId": cur_pid,
+        }
+
+    def clear(self, from_pc=False, client_id="", wid=None, target_scene=None):
+        """清空当前模式（或指定场景）的画布。"""
         if self.mode == core.MODE_PC:
             return
         with self.lock:
-            self.doc = dict(self.doc, strokes=[])
-            if self.scene == "sidecar" and self.sidecar_page > 0:
-                self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
+            eff_scene = target_scene if target_scene in ("board", "sidecar") else (
+                self._client_scene_locked(client_id) if (not from_pc and client_id and client_id in self.clients) else self.scene
+            )
+            pc_sidecar_extra = None
+            pc_board_extra = None
+            if eff_scene == "sidecar" and self.sidecar_page > 0:
+                base_sc = self.sidecar_docs.get(self.sidecar_page) or {"w": self.sidecar_size[0], "h": self.sidecar_size[1], "infinite": True, "strokes": []}
+                cleared_doc = dict(base_sc, strokes=[])
+                if self.scene == "sidecar":
+                    self.doc = cleared_doc
+                self._store_sidecar_doc_locked(self.sidecar_page, cleared_doc)
                 self.sidecar_doc_seq += 1
                 self.sidecar_doc_page = self.sidecar_page
                 self.sidecar_doc_seqs[self.sidecar_page] = self.sidecar_doc_seq
                 self._clear_live_strokes_locked(page_id=f"sidecar:{self.sidecar_page}", scene="sidecar", sidecar_page=self.sidecar_page)
-            elif self.scene == "board":
-                self.board_doc = _clone_doc_shallow(self.doc)
-                self._clear_live_strokes_locked(page_id=self.page_id or None, scene="board")
+                pc_sidecar_extra = {str(self.sidecar_page): cleared_doc}
+            else:
+                cleared_doc = dict(self.board_doc, strokes=[])
+                self.board_doc = cleared_doc
+                if self.board_page_id:
+                    self._store_board_page_locked(self.board_page_id, cleared_doc)
+                self.board_rev += 1
+                if self.scene == "board":
+                    self.doc = _clone_doc_shallow(cleared_doc)
+                self._clear_live_strokes_locked(page_id=(self.board_page_id or self.page_id or None), scene="board")
+                pc_board_extra = _clone_doc_shallow(cleared_doc)
             self.rev += 1
             self.result = None
             self.error = ""
@@ -1611,12 +2782,22 @@ class AppCore:
                 self.last_writer_client = client_id or ""
                 self.last_writer_rev = self.rev
             cur_rev = self.rev
+            target_cids = (
+                {c_id for c_id in self.clients if self._client_scene_locked(c_id) == eff_scene}
+                if self.clients else None
+            )
         self._notify()
         if wid is not None and not from_pc:
             self.send_to(wid, {"type": "ack", "rev": cur_rev, "n": 0})
-        self.push_state({"cleared": True},
+        extra = {"cleared": True, "clearedScene": eff_scene}
+        if pc_sidecar_extra is not None:
+            extra["sidecarDocs"] = pc_sidecar_extra
+        if pc_board_extra is not None:
+            extra["boardDoc"] = pc_board_extra
+        self.push_state(extra,
                         exclude_wid=None if from_pc else wid,
-                        exclude_client=None if from_pc else client_id)
+                        exclude_client=None if from_pc else client_id,
+                        target_clients=target_cids)
 
     def undo(self, client_id="", wid=None, remote=False):
         if self.mode == core.MODE_PC:
@@ -1676,16 +2857,41 @@ class AppCore:
         with self.lock:
             if req_id and self._early_recog_cancels.pop(req_id, None) is not None:
                 return False
-            if remote and page_id is not None and page_id != self.page_id:
+            c_scene = self._client_scene_locked(client_id) if (remote and client_id and client_id in self.clients) else self.scene
+            if remote and c_scene == "mindmap":
+                return False
+            if remote:
+                if isinstance(page_id, str) and page_id.startswith("sidecar:"):
+                    recog_scene = "sidecar"
+                else:
+                    recog_scene = c_scene
+            elif target == "sidecar":
+                recog_scene = "sidecar"
+            elif target in ("whiteboard", "formula"):
+                recog_scene = "board"
+            else:
+                recog_scene = self.scene
+            if recog_scene == "sidecar":
+                c_sc_page = self._client_sidecar_page_locked(client_id) if (remote and client_id and client_id in self.clients) else self.sidecar_page
+                expected_pid = f"sidecar:{c_sc_page}" if c_sc_page > 0 else self.page_id
+                src_canvas = self.sidecar_docs.get(c_sc_page) if c_sc_page > 0 else self.doc
+                if src_canvas is None:
+                    src_canvas = {"w": self.sidecar_size[0], "h": self.sidecar_size[1], "infinite": True, "strokes": []}
+            else:
+                expected_pid = self.board_page_id if self.scene != "board" else self.page_id
+                src_canvas = self.board_doc if self.scene != "board" else self.doc
+            if remote and page_id is not None and page_id != expected_pid:
                 return False
             if self.recognizing:
                 return False
-            eff_purpose = self.active_purpose if remote or not purpose else purpose
+            eff_purpose = (self._client_purpose_locked(client_id) if (remote and client_id in self.clients) else self.active_purpose) if remote or not purpose else purpose
             eff_target = self.active_target if remote or not target else target
-            if self.scene == "sidecar" and remote and eff_target != "formula":
+            if recog_scene == "sidecar" and remote and eff_target != "formula":
                 eff_purpose = "whiteboard"
                 eff_target = "sidecar"
-            src = self.pc_doc if mode == core.MODE_PC else self.doc
+            elif recog_scene == "board" and remote:
+                eff_target = "formula" if eff_purpose == "formula" else "whiteboard"
+            src = self.pc_doc if mode == core.MODE_PC else src_canvas
             if sanitized_region is not None:
                 doc = sanitized_region
                 scope = "selection"
@@ -1694,7 +2900,7 @@ class AppCore:
                 doc = deepcopy(src)
                 scope = "full"
             page_generation = self.page_generation
-            recognized_page = self.page_id
+            recognized_page = expected_pid
         if core.ink_pixels(doc) <= 0:
             with self.lock:
                 self.error = ("框选区域内没有笔迹，请重新框选"
@@ -1729,6 +2935,7 @@ class AppCore:
             self._recog_request_id = req_id
             self.recognizing = True
             self.recognizing_target = eff_target or ""
+            self.recognizing_scene = recog_scene
             if self.result is not None and (not self.result.get("target") or self.result.get("target") == (eff_target or "")):
                 self.result = None
             self.sidecar_select_mode = False
@@ -1768,6 +2975,7 @@ class AppCore:
             self._recog_request_id = ""
             self.recognizing = False
             self.recognizing_target = ""
+            self.recognizing_scene = ""
             self.auto_recognize_at = 0.0
             if was_recognizing:
                 self.error = ""
@@ -1843,11 +3051,13 @@ class AppCore:
                     self._recog_request_id = ""
                     self.recognizing = False
                     self.recognizing_target = ""
+                    self.recognizing_scene = ""
                 return None
             self._recog_cancel = None
             self._recog_request_id = ""
             self.recognizing = False
             self.recognizing_target = ""
+            self.recognizing_scene = ""
             stale_page = mode == core.MODE_PHONE and page_generation is not None and page_generation != self.page_generation
             if stale_page:
                 # 翻页后旧识别任务只结束忙碌状态，不能把旧结果显示到新页。
@@ -2262,16 +3472,19 @@ class Handler(BaseHTTPRequestHandler):
             is_pc_monitor = query.get("role", [""])[0] == "pc"
             req_cid = "" if is_pc_monitor else ((query.get("_c") or [""])[0] or self.headers.get("X-Airtex-Client", ""))
             if not is_pc_monitor:
-                self.app.touch(device=core.guess_device_name(self._ua()),
-                               ip=self._client_ip())
+                self.app.touch_client(client_id=req_cid, device=core.guess_device_name(self._ua()),
+                                      ip=self._client_ip())
                 if wait_s > 0.0 and (since_seq is not None or since is not None):
                     self.app.wait_for_change(
                         since_seq=since_seq, since_rev=since, since_bg_rev=bg_rev,
                         since_mirror_rev=mirror_rev, timeout=wait_s, client_id=req_cid,
                     )
-                    self.app.touch(device=core.guess_device_name(self._ua()),
-                                   ip=self._client_ip())
-            return self._json(200, self.app.snapshot(since, since_bg_rev=bg_rev, inline_bg=inline_bg, client_id=req_cid))
+                    self.app.touch_client(client_id=req_cid, device=core.guess_device_name(self._ua()),
+                                          ip=self._client_ip())
+            return self._json(200, self.app.snapshot(
+                since, since_bg_rev=bg_rev, inline_bg=inline_bg,
+                client_id=req_cid, for_pc=is_pc_monitor,
+            ))
         if path == "/api/health":
             return self._json(200, {"ok": True, "app": core.APP_NAME,
                                     "protocol": PROTOCOL_VERSION,
@@ -2294,15 +3507,26 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self._json(400, {"error": "请求体解析失败：" + str(exc)})
         who = core.guess_device_name(self._ua())
-        self.app.touch(device=who, ip=self._client_ip())
-        cid = str(body.get("client") or self.headers.get("X-Airtex-Client", ""))
+        cid = str(body.get("client") or (query.get("_c") or [""])[0] or self.headers.get("X-Airtex-Client", ""))
+        if path == "/api/bye":
+            self.app.disconnect_client(cid)
+            return self._json(200, {"ok": True})
+        if path != "/api/hello":
+            self.app.touch_client(client_id=cid, device=who, ip=self._client_ip())
 
         if path == "/api/hello":
-            self.app.touch(device=body.get("device") or who,
-                           ip=self._client_ip())
+            raw_dev_name = body.get("deviceName") or (core.guess_device_name(body.get("device")) if body.get("device") else who)
+            self.app.touch_client(
+                client_id=cid,
+                device=raw_dev_name,
+                device_id=body.get("deviceId") or "",
+                form_factor=body.get("formFactor") or "",
+                ip=self._client_ip(),
+                explicit=bool(body.get("deviceName")),
+            )
             inline_bg = (body.get("bgMode") != "url")
+            snap = self.app.snapshot(inline_bg=inline_bg, client_id=cid)
             with self.app.lock:
-                doc = self.app.doc
                 rev = self.app.rev
                 session = self.app.session
                 mode = self.app.mode
@@ -2310,13 +3534,22 @@ class Handler(BaseHTTPRequestHandler):
             sc = self._session_cookie_header()
             if sc:
                 extra["Set-Cookie"] = sc
+            live_init = self.app.live_strokes_snapshot(client_id=cid, for_pc=False)
+            if live_init:
+                snap["liveStrokes"] = live_init
             return self._send(200, json.dumps({
                 "ok": True, "protocol": PROTOCOL_VERSION,
-                "session": session, "rev": rev, "doc": doc,
+                "session": session, "rev": rev, "doc": snap.get("doc") or self.app.doc,
                 "mode": mode,
-                "capabilities": {"incrementalUpdate": True, "partialMerge": True},
-                "state": self.app.snapshot(inline_bg=inline_bg),
+                "capabilities": {"incrementalUpdate": True, "partialMerge": True, "multiDevice": True, "opSync": True},
+                "state": snap,
             }, ensure_ascii=False), "application/json; charset=utf-8", extra=extra)
+        if path == "/api/op":
+            try:
+                resp = self.app.apply_op(body, client_id=cid)
+            except ValueError as exc:
+                return self._json(400, {"ok": False, "error": str(exc)})
+            return self._json(200, resp)
         if path == "/api/live":
             accepted = self.app.handle_live(
                 body, client_id=cid, device=who, ip=self._client_ip(),
@@ -2394,7 +3627,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "accepted": accepted,
                                     "sidecarSelectMode": self.app.sidecar_select_mode})
         if path == "/api/mirror_view":
-            accepted = self.app.request_mirror_view(body.get("view"))
+            accepted = self.app.request_mirror_view(body.get("view"), client_id=cid)
             return self._json(200, {"ok": True, "accepted": accepted})
         return self._json(404, {"error": "未知路径"})
 
@@ -2458,22 +3691,23 @@ class Handler(BaseHTTPRequestHandler):
         sock = self.connection
         sock.settimeout(None)
         app = self.app
+        qs_cid = "" if is_pc_monitor else str((query.get("_c") or [""])[0] or "").strip()[:64]
+        client_id = "__pc_monitor__" if is_pc_monitor else qs_cid
+        wid = app.register_ws(sock, client_id=client_id)
         if not is_pc_monitor:
-            app.touch(device=core.guess_device_name(self._ua()),
-                      ip=self._client_ip())
-        wid = app.register_ws(sock)
+            app.touch_client(client_id=client_id, device=core.guess_device_name(self._ua()),
+                             ip=self._client_ip())
         log(f"WebSocket 已连接（#{wid} {self._client_ip()}{' pc' if is_pc_monitor else ''}）")
-        client_id = "__pc_monitor__" if is_pc_monitor else ""
-        if is_pc_monitor:
-            app.set_ws_client(wid, client_id)
         try:
             # 首帧只给这个新连接自己的状态（不是群发），避免打扰其它客户端
             init_bg_rev = app.sidecar_bg_rev if is_pc_monitor else None
-            init_payload = dict({"type": "state"}, **app.snapshot(since_bg_rev=init_bg_rev, inline_bg=False))
-            if is_pc_monitor:
-                live_init = app.live_strokes_snapshot()
-                if live_init:
-                    init_payload["liveStrokes"] = live_init
+            init_payload = dict(
+                {"type": "state"},
+                **app.snapshot(since_bg_rev=init_bg_rev, inline_bg=False, client_id=client_id, for_pc=is_pc_monitor),
+            )
+            live_init = app.live_strokes_snapshot(client_id=client_id, for_pc=is_pc_monitor)
+            if live_init:
+                init_payload["liveStrokes"] = live_init
             if not app.send_frame(wid, ws_encode(json.dumps(
                 init_payload, ensure_ascii=False).encode("utf-8"), OP_TEXT)):
                 return
@@ -2553,6 +3787,14 @@ class Handler(BaseHTTPRequestHandler):
                 # 手机据此保留本地内容，切回手机手写时再补发
                 app.send_to(wid, {"type": "ack", "rev": rev, "n": 0,
                                   "accepted": False})
+        elif kind == "op":
+            try:
+                resp = app.apply_op(msg, client_id=client_id, wid=wid)
+                if wid is not None:
+                    app.send_to(wid, {"type": "op_ack", "opId": msg.get("opId"), **resp})
+            except ValueError as exc:
+                if wid is not None:
+                    app.send_to(wid, {"type": "op_ack", "opId": msg.get("opId"), "ok": False, "error": str(exc)})
         elif kind == "live":
             app.handle_live(
                 msg, wid=wid, client_id=client_id,
@@ -2585,21 +3827,35 @@ class Handler(BaseHTTPRequestHandler):
                 app.update_pc_cursor(msg, exclude_wid=wid)
         elif kind == "mirror_view":
             if client_id != "__pc_monitor__":
-                app.touch(device=core.guess_device_name(self._ua()),
-                          ip=self._client_ip())
-                app.request_mirror_view(msg.get("view"))
+                app.touch_client(client_id=client_id, device=core.guess_device_name(self._ua()),
+                                 ip=self._client_ip())
+                app.request_mirror_view(msg.get("view"), client_id=client_id)
         elif kind == "hello":
-            # 手机页连上后自报身份；回一份最新状态给它
+            # 手机页连上后自报身份；回一份属于该设备自身视图的最新状态
             if client_id != "__pc_monitor__":
-                app.touch(device=core.guess_device_name(self._ua()),
-                          ip=self._client_ip())
-            bg_rev = app.sidecar_bg_rev if client_id == "__pc_monitor__" else None
-            app.send_to(wid, dict({"type": "state", "hello": True},
-                                  **app.snapshot(since_bg_rev=bg_rev, inline_bg=False)))
+                raw_dev_name = msg.get("deviceName") or (core.guess_device_name(msg.get("device")) if msg.get("device") else core.guess_device_name(self._ua()))
+                app.touch_client(
+                    client_id=client_id,
+                    device=raw_dev_name,
+                    device_id=msg.get("deviceId") or "",
+                    form_factor=msg.get("formFactor") or "",
+                    ip=self._client_ip(),
+                    explicit=bool(msg.get("deviceName")),
+                )
+            is_pc = (client_id == "__pc_monitor__")
+            bg_rev = app.sidecar_bg_rev if is_pc else None
+            hello_payload = dict(
+                {"type": "state", "hello": True},
+                **app.snapshot(since_bg_rev=bg_rev, inline_bg=False, client_id=client_id, for_pc=is_pc),
+            )
+            live_init = app.live_strokes_snapshot(client_id=client_id, for_pc=is_pc)
+            if live_init:
+                hello_payload["liveStrokes"] = live_init
+            app.send_to(wid, hello_payload)
         elif kind == "ping":
             if client_id != "__pc_monitor__":
-                app.touch(device=core.guess_device_name(self._ua()),
-                          ip=self._client_ip())
+                app.touch_client(client_id=client_id, device=core.guess_device_name(self._ua()),
+                                 ip=self._client_ip())
             app.send_to(wid, {"type": "pong", "t": msg.get("t")})
 
 

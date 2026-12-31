@@ -110,6 +110,7 @@
                                 <path d="M11 9.5h5.5m-2-2 2 2-2 2" />
                             </svg>
                             <span class="extended-online-dot" aria-hidden="true"></span>
+                            <span id="extended-device-count" class="extended-device-count" hidden aria-hidden="true"></span>
                         </button>
                         <div id="extended-cursor-dropdown" class="extended-cursor-dropdown">
                             <div class="extended-cursor-card">
@@ -119,6 +120,12 @@
                                     <button type="button" class="extended-view-btn" data-ext-view="mindmap" aria-pressed="false">导图</button>
                                     <button type="button" class="extended-view-btn" data-ext-view="sidecar" aria-pressed="false">草稿</button>
                                     <button type="button" class="extended-view-btn" data-ext-view="board" aria-pressed="false">白板</button>
+                                </div>
+                                <div id="extended-devices-section" class="extended-devices-section" hidden>
+                                    <div class="extended-devices-head">
+                                        <span>已连设备（点击绑定跨屏鼠标）</span>
+                                    </div>
+                                    <div id="extended-devices-list" class="extended-devices-list" role="list"></div>
                                 </div>
                             </div>
                         </div>

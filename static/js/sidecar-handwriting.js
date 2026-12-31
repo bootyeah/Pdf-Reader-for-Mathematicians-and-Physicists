@@ -1448,7 +1448,7 @@
             q('#sidecar-hw-qr-placeholder').hidden = false;
             q('#sidecar-hw-url').removeAttribute('href');
             await ensurePhone().start(true);
-            if (sidecarActive && activePage > 0) syncActivePageToPhone(true);
+            if (sidecarActive && activePage > 0) syncActivePageToPhone(true, { forceScene: true });
         };
 
         q('#sidecar-hw-result-toggle').onclick = () => {
@@ -1601,15 +1601,19 @@
         updateTriggersAndDock();
     }
 
-    async function syncActivePageToPhone(includeInitialDoc = false, { forceScene = false } = {}) {
+    async function syncActivePageToPhone(includeInitialDoc = false, { forceScene = false, targetClient = '', targetScope = '' } = {}) {
         if (!sidecarActive || !activePage || !currentDocLoaded()) return;
-        if (!forceScene && window.ExtendedScreen?.isNonSidecarScene?.()) return;
+        const isMulti = Boolean(window.ExtendedScreen?.isMultiDevice?.());
+        const effScope = targetScope || (!forceScene && !targetClient && isMulti ? 'sidecar_only' : '');
+        if (effScope === 'sidecar_only' && !phone?.state?.anyOnSidecar) return;
+        if (!forceScene && !targetClient && effScope !== 'sidecar_only' && window.ExtendedScreen?.isNonSidecarScene?.()) return;
         const p = ensurePhone();
         const myGen = ++syncGeneration;
         const targetPage = activePage;
         await p.start();
         if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id) return;
-        if (!forceScene && window.ExtendedScreen?.isNonSidecarScene?.()) return;
+        if (effScope === 'sidecar_only' && !phone?.state?.anyOnSidecar) return;
+        if (!forceScene && !targetClient && effScope !== 'sidecar_only' && window.ExtendedScreen?.isNonSidecarScene?.()) return;
 
         const { w, h } = worldSizeForPage(targetPage);
         const existing = pageDocs.get(targetPage);
@@ -1630,12 +1634,13 @@
             console.warn('手写同步背景生成失败', error);
         }
         if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id) return;
-        if (!forceScene && window.ExtendedScreen?.isNonSidecarScene?.()) return;
+        if (effScope === 'sidecar_only' && !phone?.state?.anyOnSidecar) return;
+        if (!forceScene && !targetClient && effScope !== 'sidecar_only' && window.ExtendedScreen?.isNonSidecarScene?.()) return;
         if (!bgImage && withPdf) {
             withPdf = false;
             updateTriggersAndDock();
             statusToast('PDF 画面加载失败，已切回仅同步草稿', 'warning');
-            return syncActivePageToPhone(includeInitialDoc, { forceScene });
+            return syncActivePageToPhone(includeInitialDoc, { forceScene, targetClient, targetScope: effScope });
         }
 
         if (p.id !== syncedSessionId) {
@@ -1651,6 +1656,8 @@
             withPdf,
             bgImage
         };
+        if (targetClient) payload.targetClient = targetClient;
+        if (effScope) payload.targetScope = effScope;
         if (includeInitialDoc && existing?.strokes?.length && !syncedPages.has(targetPage)) {
             payload.doc = existing;
         }
@@ -1662,7 +1669,8 @@
 
     async function activatePage(pageNum, options = {}) {
         if (!currentDocLoaded()) return;
-        if (options.fromScroll && (window.ExtendedScreen?.isNonSidecarScene?.() || (phone?.state?.scene && phone.state.scene !== 'sidecar'))) {
+        const multiSidecar = Boolean(window.ExtendedScreen?.isMultiDevice?.() && phone?.state?.anyOnSidecar);
+        if (options.fromScroll && !multiSidecar && (window.ExtendedScreen?.isNonSidecarScene?.() || (phone?.state?.scene && phone.state.scene !== 'sidecar'))) {
             return;
         }
         pageNum = Math.max(1, Math.min(state.pdfDoc.numPages, Number(pageNum) || 1));
@@ -1702,7 +1710,11 @@
             showPairingPopover(false);
         }
 
-        await syncActivePageToPhone(!wasActive || prevPage !== pageNum, { forceScene: !options.fromScroll });
+        await syncActivePageToPhone(!wasActive || prevPage !== pageNum, {
+            forceScene: !options.fromScroll,
+            targetClient: options.targetClient || '',
+            targetScope: options.targetScope || ''
+        });
         updateTriggersAndDock();
     }
 
@@ -1891,15 +1903,19 @@
     function notifyAnnotationsChanged(pageNum) {
         window.ExtendedScreen?.notifyPdfLiveChange?.(pageNum);
         if (!sidecarActive || Number(pageNum) !== activePage) return;
-        if (window.ExtendedScreen?.isNonSidecarScene?.()) return;
-        if (phone?.state?.scene && phone.state.scene !== 'sidecar') return;
+        const multiSidecar = Boolean(window.ExtendedScreen?.isMultiDevice?.() && phone?.state?.anyOnSidecar);
+        if (!multiSidecar) {
+            if (window.ExtendedScreen?.isNonSidecarScene?.()) return;
+            if (phone?.state?.scene && phone.state.scene !== 'sidecar') return;
+        }
         if (typeof state !== 'undefined' && state.isZooming) return;
         clearTimeout(bgRefreshTimer);
         bgRefreshTimer = setTimeout(() => {
             bgRefreshTimer = 0;
+            const stillMultiSidecar = Boolean(window.ExtendedScreen?.isMultiDevice?.() && phone?.state?.anyOnSidecar);
             if (sidecarActive && Number(pageNum) === activePage && !(typeof state !== 'undefined' && state.isZooming)
-                && !window.ExtendedScreen?.isNonSidecarScene?.()
-                && (!phone?.state?.scene || phone.state.scene === 'sidecar')) {
+                && (stillMultiSidecar || (!window.ExtendedScreen?.isNonSidecarScene?.()
+                && (!phone?.state?.scene || phone.state.scene === 'sidecar')))) {
                 syncActivePageToPhone(false);
             }
         }, 180);
@@ -1907,15 +1923,21 @@
 
     function onCurrentPageChanged(pageNum) {
         if (!sidecarActive || !autoFollow || !isSidecarShown()) return;
-        if (window.ExtendedScreen?.isNonSidecarScene?.()) return;
-        if (phone?.state?.scene && phone.state.scene !== 'sidecar') return;
+        const multiSidecar = Boolean(window.ExtendedScreen?.isMultiDevice?.() && phone?.state?.anyOnSidecar);
+        if (!multiSidecar) {
+            if (window.ExtendedScreen?.isNonSidecarScene?.()) return;
+            if (phone?.state?.scene && phone.state.scene !== 'sidecar') return;
+        }
         if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum === activePage) return;
         clearTimeout(scrollFollowTimer);
         scrollFollowTimer = setTimeout(() => {
             scrollFollowTimer = 0;
             if (!sidecarActive || !autoFollow || !isSidecarShown()) return;
-            if (window.ExtendedScreen?.isNonSidecarScene?.()) return;
-            if (phone?.state?.scene && phone.state.scene !== 'sidecar') return;
+            const stillMultiSidecar = Boolean(window.ExtendedScreen?.isMultiDevice?.() && phone?.state?.anyOnSidecar);
+            if (!stillMultiSidecar) {
+                if (window.ExtendedScreen?.isNonSidecarScene?.()) return;
+                if (phone?.state?.scene && phone.state.scene !== 'sidecar') return;
+            }
             if (phone?.state?.recognizing || regionSelectMode) return;
             const latest = state.currentPhysicalPage;
             if (Number.isInteger(latest) && latest >= 1 && latest !== activePage) {
@@ -1955,6 +1977,13 @@
 
     function pauseToBoard() {
         pausedByFold = false;
+        // 多设备下若跨屏目标设备正在查看草稿本，保持草稿本服务与实时画面运行，不强行踢走跨屏副屏
+        if (window.ExtendedScreen?.isMultiDevice?.()) {
+            const extState = window.ExtendedScreen.getState?.();
+            if (extState?.extendedScene === 'sidecar') return;
+            if (sidecarActive) suspendForOtherScene();
+            return;
+        }
         if (sidecarActive) deactivate(false);
     }
 

@@ -224,7 +224,10 @@
     }
     let phoneDrawFrame = 0;
     function drawPhone() {
-        const liveStrokes = phone?.getLiveStrokes?.({ scene: 'board', pageId: phone?.state?.pageId || '' }) || [];
+        const boardPid = (!phone?.state?.scene || phone.state.scene === 'board')
+            ? (phone?.state?.pageId || '')
+            : (phone?.state?.boardPageId || '');
+        const liveStrokes = phone?.getLiveStrokes?.({ scene: 'board', pageId: boardPid }) || [];
         PhoneHandwriting.draw($('phone-pad'), phoneDoc, phoneWholeBoard, null, liveStrokes);
     }
     function schedulePhoneDraw() {
@@ -410,8 +413,9 @@
         error: message => { if (editing() && activeMode === 'phone') status(message, true); },
         change: (data, pairing) => {
             const isBoardDoc = (!data.scene || data.scene === 'board') && !!data.doc;
-            const changed = isBoardDoc && phoneDoc !== data.doc;
-            if (isBoardDoc) phoneDoc = data.doc;
+            const incomingBoardDoc = isBoardDoc ? data.doc : (data.boardDoc || null);
+            const changed = !!incomingBoardDoc && phoneDoc !== incomingBoardDoc;
+            if (incomingBoardDoc) phoneDoc = incomingBoardDoc;
             if (data.online) phoneHasConnected = true;
             if (!editing() || activeMode !== 'phone') return;
             PhoneHandwriting.renderPairing(phone, pairing, { qr: $('qr'), link: $('phone-url'),
@@ -419,7 +423,8 @@
             const myRecognizing = data.isMyRecognizing !== undefined
                 ? data.isMyRecognizing
                 : (!!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'formula'));
-            $('phone-status').textContent = myRecognizing ? '正在识别…' : data.online ? '手机已连接' : phoneHasConnected ? '手机已离线' : '等待手机扫码';
+            const onlineText = (data.onlineCount >= 2) ? `已连 ${data.onlineCount} 台设备` : '手机已连接';
+            $('phone-status').textContent = myRecognizing ? '正在识别…' : data.online ? onlineText : phoneHasConnected ? '手机已离线' : '等待手机扫码';
             $('phone-status').dataset.online = String(!!data.online);
             if (data.online && !phoneWasOnline) { phoneWasOnline = true; showPairing(false); }
             else if (!data.online) { phoneWasOnline = false; }
@@ -453,7 +458,7 @@
         }
         clearResult(); phone.action('recognize');
     };
-    $('phone-clear').onclick = () => { clearResult(); phoneResult = ''; phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phone?.state?.pageId || '' }); phone.action('clear'); };
+    $('phone-clear').onclick = () => { clearResult(); phoneResult = ''; phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phone?.state?.boardPageId || phone?.state?.pageId || '' }); phone.action('clear', { targetScene: 'board' }); };
     $('crop').onclick = () => {
         if (!state.pdfDoc) return status('请先打开 PDF', true);
         cancelRequest(); clearResult(); modal.style.visibility = 'hidden';

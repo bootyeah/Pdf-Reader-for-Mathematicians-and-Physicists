@@ -25,7 +25,16 @@
     let phone = null;
     let phoneOnline = false;
     let serverScene = 'board';
+    let extendedScene = 'board';
+    let extendedTargetId = '';
+    let connectedDevices = [];
+    let anyOnMindmap = false;
+    let anyOnSidecar = false;
     let handledMirrorReqSeq = 0;
+
+    function isMultiDevice() {
+        return connectedDevices.length >= 2;
+    }
 
     // 副屏镜像状态
     let viewPref = 'auto'; // auto | mindmap | sidecar | board | formula
@@ -382,12 +391,12 @@
         }
     }
 
-    async function pushMindmapFrame({ forceHttp = false, expectedEpoch = null } = {}) {
+    async function pushMindmapFrame({ forceHttp = false, expectedEpoch = null, targetClient = '', targetScope = '' } = {}) {
         if (!phoneOnline || !phone?.id || !isMindmapAttachedOpen()) return;
         const myEpoch = expectedEpoch ?? sceneEpoch;
         if (myEpoch !== sceneEpoch) return;
-        if (mirrorScene !== 'mindmap' && !forceHttp) return;
-        if (!forceHttp && serverScene !== 'mindmap') return;
+        const mindmapActiveOnAny = (mirrorScene === 'mindmap' || serverScene === 'mindmap' || anyOnMindmap);
+        if (!mindmapActiveOnAny && !forceHttp) return;
         if (mindmapCapturing) {
             mindmapDirtyWhileBusy = true;
             if (forceHttp) mindmapDirtyForceHttp = true;
@@ -398,37 +407,43 @@
         try {
             const cap = await captureMindmapBlob();
             if (!cap || !phoneOnline || !phone?.id || myEpoch !== sceneEpoch) return;
-            if (!forceHttp && mirrorScene !== 'mindmap') return;
+            if (!forceHttp && !anyOnMindmap && mirrorScene !== 'mindmap' && serverScene !== 'mindmap') return;
             const available = getAvailableViews();
             const isPng = cap.ctype === 'image/png';
-            const shouldSwitchScene = forceHttp || serverScene !== 'mindmap' || !phone.isWsOpen();
+            const shouldSwitchScene = forceHttp || (!anyOnMindmap && serverScene !== 'mindmap') || !phone.isWsOpen();
             if (shouldSwitchScene) {
                 const dataUrl = await blobToDataUrl(cap.blob);
                 if (myEpoch !== sceneEpoch || !phoneOnline || !phone?.id) return;
                 mirrorScene = 'mindmap';
-                await phone.action('mirror_sync', {
+                const payload = {
                     active: true,
                     kind: 'mindmap',
                     width: cap.cssW,
                     height: cap.cssH,
                     frameImage: dataUrl,
                     available
-                });
+                };
+                if (targetClient) payload.targetClient = targetClient;
+                if (targetScope) payload.targetScope = targetScope;
+                await phone.action('mirror_sync', payload);
             } else {
                 const arr = new Uint8Array(await cap.blob.arrayBuffer());
-                if (myEpoch !== sceneEpoch || !phoneOnline || !phone?.id || serverScene !== 'mindmap') return;
+                if (myEpoch !== sceneEpoch || !phoneOnline || !phone?.id || (!anyOnMindmap && serverScene !== 'mindmap')) return;
                 const buf = packBinaryFrame(KIND_MINDMAP, isPng ? 2 : 0, ++mirrorFrameSeq, cap.cssW, cap.cssH, 0, arr);
                 if (!phone.sendWsBinary(buf)) {
                     const dataUrl = await blobToDataUrl(cap.blob);
                     if (myEpoch !== sceneEpoch || !phoneOnline || !phone?.id) return;
-                    await phone.action('mirror_sync', {
+                    const payload = {
                         active: true,
                         kind: 'mindmap',
                         width: cap.cssW,
                         height: cap.cssH,
                         frameImage: dataUrl,
                         available
-                    });
+                    };
+                    if (targetClient) payload.targetClient = targetClient;
+                    if (targetScope) payload.targetScope = targetScope;
+                    await phone.action('mirror_sync', payload);
                 }
             }
         } finally {
@@ -451,8 +466,8 @@
 
     function scheduleMindmapPush(delayMs = 55) {
         if (!phoneOnline || !isMindmapAttachedOpen()) return;
-        if (mirrorScene !== 'mindmap' && serverScene !== 'mindmap') return;
-        if (mirrorSwitchingKind && mirrorSwitchingKind !== 'mindmap') return;
+        if (mirrorScene !== 'mindmap' && serverScene !== 'mindmap' && !anyOnMindmap) return;
+        if (mirrorSwitchingKind && mirrorSwitchingKind !== 'mindmap' && !anyOnMindmap) return;
         if (mindmapCaptureTimer) return;
         const myEpoch = sceneEpoch;
         mindmapCaptureTimer = setTimeout(() => {
@@ -466,7 +481,8 @@
         if (state.handDrag?.isDragging || state.isZooming) return;
         const myEpoch = expectedEpoch ?? sceneEpoch;
         if (myEpoch !== sceneEpoch) return;
-        if (serverScene !== 'sidecar' || mirrorScene || mirrorSwitchingKind) return;
+        const sidecarLiveOk = anyOnSidecar || (serverScene === 'sidecar' && !mirrorScene && !mirrorSwitchingKind);
+        if (!sidecarLiveOk) return;
         if (!window.SidecarHandwriting?.isActive?.()) return;
         const targetPage = Math.max(1, Math.min(state.pdfDoc.numPages, Number(pageNum) || currentActivePdfPage() || 1));
         if (pdfLiveCapturing) {
@@ -481,16 +497,16 @@
             const cap = await window.SidecarHandwriting?.captureSnapshot?.(scPage, withPdf, {
                 asBlob: true, quality: 0.75, maxPaperW: 1000
             });
-            if (!cap || !phoneOnline || !phone?.id || !phone.isWsOpen() || myEpoch !== sceneEpoch || serverScene !== 'sidecar') return;
+            if (!cap || !phoneOnline || !phone?.id || !phone.isWsOpen() || myEpoch !== sceneEpoch || (!anyOnSidecar && serverScene !== 'sidecar')) return;
             const isPng = cap.ctype === 'image/png';
             const flags = (withPdf ? 1 : 0) | (isPng ? 2 : 0);
             const arr = new Uint8Array(await cap.blob.arrayBuffer());
-            if (myEpoch !== sceneEpoch || serverScene !== 'sidecar') return;
+            if (myEpoch !== sceneEpoch || (!anyOnSidecar && serverScene !== 'sidecar')) return;
             const buf = packBinaryFrame(KIND_SIDECAR, flags, ++mirrorFrameSeq, cap.width, cap.height, scPage, arr);
             phone.sendWsBinary(buf);
         } finally {
             pdfLiveCapturing = false;
-            if (pdfLiveDirtyPage > 0 && pdfLiveDirtyEpoch === sceneEpoch && serverScene === 'sidecar' && !state.handDrag?.isDragging) {
+            if (pdfLiveDirtyPage > 0 && pdfLiveDirtyEpoch === sceneEpoch && (anyOnSidecar || serverScene === 'sidecar') && !state.handDrag?.isDragging) {
                 const next = pdfLiveDirtyPage;
                 pdfLiveDirtyPage = 0;
                 pdfLiveDirtyEpoch = -1;
@@ -503,9 +519,9 @@
     }
 
     function scheduleSidecarLivePush(pageNum, delayMs = 75) {
-        if (!phoneOnline || !extendedActive || serverScene !== 'sidecar') return;
+        if (!phoneOnline || !extendedActive || (!anyOnSidecar && serverScene !== 'sidecar')) return;
         if (typeof state !== 'undefined' && (state.handDrag?.isDragging || state.isZooming)) return;
-        if (mirrorSwitchingKind || mirrorScene) return;
+        if (!isMultiDevice() && (mirrorSwitchingKind || mirrorScene)) return;
         if (pdfLiveTimer) return;
         const myEpoch = sceneEpoch;
         pdfLiveTimer = setTimeout(() => {
@@ -514,9 +530,11 @@
         }, delayMs);
     }
 
-    async function switchMobileView(targetView, { userInitiated = false, fromBoardYield = false } = {}) {
+    async function switchMobileView(targetView, { userInitiated = false, fromBoardYield = false, targetClient = '', targetScope = '' } = {}) {
         if (!phoneOnline || !phone?.id) return;
-        if (userInitiated) {
+        const multi = isMultiDevice();
+        const isExtClientTarget = !targetClient || targetClient === extendedTargetId;
+        if (userInitiated && isExtClientTarget) {
             manualSwitchSinceYield = true;
             returnViewAfterFormula = '';
             if (['auto', 'mindmap', 'sidecar', 'board', 'formula'].includes(targetView)) {
@@ -533,36 +551,64 @@
         const mySwitchGen = ++mirrorSwitchGen;
         cancelPendingMirrorCaptures();
 
+        const effTargetClient = targetClient || (multi && !targetScope ? extendedTargetId : '');
+        const effTargetScope = targetScope || (multi && !effTargetClient ? 'extended' : '');
+
         if (resolved === 'mindmap') {
-            window.SidecarHandwriting?.suspendForOtherScene?.();
+            // 多设备下切跨屏设备到导图时，绝不挂起另一台正在使用草稿本的手写设备！
+            if (!multi) {
+                window.SidecarHandwriting?.suspendForOtherScene?.();
+            }
             mirrorScene = 'mindmap';
             mirrorSwitchingKind = 'mindmap';
             updateExtendedUI();
-            try { await pushMindmapFrame({ forceHttp: true, expectedEpoch: myEpoch }); }
-            finally { if (mirrorSwitchGen === mySwitchGen) mirrorSwitchingKind = ''; }
+            try {
+                await pushMindmapFrame({
+                    forceHttp: true,
+                    expectedEpoch: myEpoch,
+                    targetClient: effTargetClient,
+                    targetScope: effTargetScope
+                });
+            } finally {
+                if (mirrorSwitchGen === mySwitchGen) mirrorSwitchingKind = '';
+            }
         } else if (resolved === 'sidecar') {
-            mirrorScene = '';
+            if (!multi || !anyOnMindmap) mirrorScene = '';
             mirrorSwitchingKind = '';
             const p = currentActivePdfPage() || 1;
             updateExtendedUI();
             if (window.SidecarHandwriting) {
-                await window.SidecarHandwriting.activate(p, { fromExtended: true });
+                await window.SidecarHandwriting.activate(p, {
+                    fromExtended: true,
+                    targetClient: effTargetClient,
+                    targetScope: effTargetScope
+                });
             }
             if (myEpoch === sceneEpoch) syncAvailableToServer(true);
         } else if (resolved === 'board' || resolved === 'formula' || !resolved) {
-            window.SidecarHandwriting?.suspendForOtherScene?.();
-            mirrorScene = '';
+            if (!multi) {
+                window.SidecarHandwriting?.suspendForOtherScene?.();
+                mirrorScene = '';
+            }
             mirrorSwitchingKind = 'board';
             const reqPurpose = resolved === 'formula'
                 ? 'formula'
                 : (fromBoardYield ? 'whiteboard' : (isFormulaPhoneOpen() && !isWhiteboardOpen() ? 'formula' : 'whiteboard'));
             updateExtendedUI();
             try {
-                await phone.action('mirror_sync', {
+                const payload = {
                     active: false,
                     purpose: reqPurpose,
                     available: avail
-                });
+                };
+                if (fromBoardYield && multi) {
+                    payload.targetScope = 'non_extended';
+                } else if (effTargetClient) {
+                    payload.targetClient = effTargetClient;
+                } else if (effTargetScope) {
+                    payload.targetScope = effTargetScope;
+                }
+                await phone.action('mirror_sync', payload);
             } finally {
                 if (mirrorSwitchGen === mySwitchGen) mirrorSwitchingKind = '';
             }
@@ -571,10 +617,12 @@
     }
 
     function resolveAutoView() {
-        if (isFormulaPhoneOpen()) return 'formula';
-        if (isWhiteboardOpen()) return 'board';
-        if (serverScene === 'sidecar' && isSidecarVisible()) return 'sidecar';
-        if (serverScene === 'mindmap' && isMindmapAttachedOpen()) return 'mindmap';
+        const multi = isMultiDevice();
+        if (!multi && isFormulaPhoneOpen()) return 'formula';
+        if (!multi && isWhiteboardOpen()) return 'board';
+        const curExtScene = multi ? extendedScene : serverScene;
+        if (curExtScene === 'sidecar' && isSidecarVisible()) return 'sidecar';
+        if (curExtScene === 'mindmap' && isMindmapAttachedOpen()) return 'mindmap';
         if (window.SidecarHandwriting?.isActive?.() && isSidecarVisible()) return 'sidecar';
         if (isSidecarVisible() && !isMindmapAttachedOpen()) return 'sidecar';
         if (isMindmapAttachedOpen()) return 'mindmap';
@@ -583,6 +631,7 @@
     }
 
     function isNonSidecarScene() {
+        if (isMultiDevice() && anyOnSidecar) return false;
         if (mirrorScene === 'mindmap') return true;
         if (mirrorSwitchingKind === 'mindmap' || mirrorSwitchingKind === 'board') return true;
         if (serverScene === 'mindmap') return true;
@@ -591,6 +640,19 @@
     }
 
     function yieldToBoard(purpose = 'whiteboard') {
+        if (isMultiDevice()) {
+            // 多设备下打开公式框或独立白板：保持跨屏目标设备画面不动，只把非跨屏设备自动切去手写！
+            if (!phoneOnline || !phone?.id) {
+                updateExtendedUI();
+                return;
+            }
+            switchMobileView(purpose === 'formula' ? 'formula' : 'board', {
+                userInitiated: false,
+                fromBoardYield: true,
+                targetScope: 'non_extended'
+            });
+            return;
+        }
         if (purpose === 'formula') {
             const cur = mirrorScene || (serverScene === 'mindmap' || serverScene === 'sidecar' ? serverScene : '');
             if (cur && !returnViewAfterFormula) returnViewAfterFormula = cur;
@@ -610,6 +672,11 @@
     }
 
     function notifyBoardClosed(purpose = 'whiteboard') {
+        if (isMultiDevice()) {
+            syncAvailableToServer(true);
+            updateExtendedUI();
+            return;
+        }
         const restoreTarget = (purpose === 'formula' && returnViewAfterFormula && !manualSwitchSinceYield && !isWhiteboardOpen())
             ? returnViewAfterFormula
             : '';
@@ -626,6 +693,12 @@
     }
 
     function onSidecarExplicitActivate(userExplicit = true) {
+        if (isMultiDevice() && anyOnMindmap) {
+            // 多设备下有设备仍在看导图时，激活草稿本不清空导图镜像流
+            returnViewAfterFormula = '';
+            updateExtendedUI();
+            return;
+        }
         sceneEpoch++;
         mirrorScene = '';
         mirrorSwitchingKind = '';
@@ -964,25 +1037,27 @@
         const b = computeVirtualBounds();
         const down = virtualButtons !== 0;
         const button = down ? lastDownButton : 0;
+        const multi = isMultiDevice();
+        const curExtScene = multi ? extendedScene : serverScene;
 
-        // 1. 自动模式下，仅当光标真实移出电脑左边缘进入贴附导图、或移出右边缘进入无界草稿本时才自动引导移动副屏；
-        //    从导图/草稿移回电脑屏幕（PDF 主阅读区）时保持副屏原状，绝不误切
-        if (viewPref === 'auto' && !isFormulaPhoneOpen() && !isWhiteboardOpen() && !(typeof state !== 'undefined' && state.handDrag?.isDragging)) {
+        // 1. 自动模式下，仅当光标真实移出电脑左边缘进入贴附导图、或移出右边缘进入无界草稿本时才自动引导跨屏目标设备；
+        //    多设备下仅切跨屏目标设备，绝不影响另一台正在手写的设备！
+        if (viewPref === 'auto' && (multi || (!isFormulaPhoneOpen() && !isWhiteboardOpen())) && !(typeof state !== 'undefined' && state.handDrag?.isDragging)) {
             const now = performance.now();
             if (now - lastAutoSwitchAt > 450) {
-                if (vx < 0 && b.mmRect && vx >= b.mmRect.left && vx <= b.mmRect.right && serverScene !== 'mindmap') {
+                if (vx < 0 && b.mmRect && vx >= b.mmRect.left && vx <= b.mmRect.right && curExtScene !== 'mindmap') {
                     lastAutoSwitchAt = now;
-                    switchMobileView('mindmap');
+                    switchMobileView('mindmap', { targetClient: extendedTargetId, targetScope: 'extended' });
                 } else if (vx >= b.vw && b.pdfRect && document.body.classList.contains('show-sidecars')
-                    && vx > b.pdfRect.right && vx <= b.pdfRect.right + b.pdfRect.width && serverScene !== 'sidecar') {
+                    && vx > b.pdfRect.right && vx <= b.pdfRect.right + b.pdfRect.width && curExtScene !== 'sidecar') {
                     lastAutoSwitchAt = now;
-                    switchMobileView('sidecar');
+                    switchMobileView('sidecar', { targetClient: extendedTargetId, targetScope: 'extended' });
                 }
             }
         }
 
-        // 2. 按移动副屏当前展示的场景计算精确世界坐标 + 拖拽叠加元数据
-        if (serverScene === 'mindmap' || mirrorScene === 'mindmap') {
+        // 2. 按跨屏目标设备当前展示的场景计算精确世界坐标 + 拖拽叠加元数据
+        if (curExtScene === 'mindmap' || (!multi && mirrorScene === 'mindmap')) {
             if (b.mmRect && b.mmRect.width > 0 && b.mmRect.height > 0) {
                 const mx = vx - b.mmRect.left;
                 const my = vy - b.mmRect.top;
@@ -1002,7 +1077,7 @@
             }
         }
 
-        if (serverScene === 'sidecar') {
+        if (curExtScene === 'sidecar') {
             const scPage = window.SidecarHandwriting?.getActivePage?.() || b.pageNum;
             const wr = scPage > 0 ? document.getElementById(`page-wrapper-${scPage}`)?.getBoundingClientRect() : b.pdfRect;
             if (wr && wr.width > 0 && wr.height > 0) {
@@ -1187,7 +1262,7 @@
         }
 
         // 仅当悬停的导图交互节点/按钮确实变化时刷新附屏画面，避免在卡片内文字间移动反复截帧引发闪动
-        if (serverScene === 'mindmap') {
+        if (anyOnMindmap || serverScene === 'mindmap') {
             const mmInteractiveSel = '.mm-card, .mm-tool-btn, .mm-dock-btn, .mm-page-tab, .mm-connect-row';
             const prevMM = prev?.closest?.(mmInteractiveSel) || null;
             const nextMM = nextTarget?.closest?.(mmInteractiveSel) || null;
@@ -1301,12 +1376,12 @@
         if (!phoneOnline) return;
         // PDF 抓手拖拽期间不截帧、不编码，彻底消除空格拖屏掉帧与卡顿
         if (typeof state !== 'undefined' && state.handDrag?.isDragging) return;
-        if (target?.closest?.('#mindmap-panel') || serverScene === 'mindmap') {
+        if (target?.closest?.('#mindmap-panel') || anyOnMindmap || serverScene === 'mindmap') {
             scheduleMindmapPush(isDrag ? 55 : 35);
         }
         if (target?.closest?.('.page-wrapper, #viewer-container')) {
             const p = Number(target.closest('.page-wrapper')?.dataset.pageNum) || currentActivePdfPage();
-            if (serverScene === 'sidecar' && (activeTextSelection || state.drawingArrow?.isDrawing || state.draggingText?.isPressed || !isDrag)) {
+            if ((anyOnSidecar || serverScene === 'sidecar') && (activeTextSelection || state.drawingArrow?.isDrawing || state.draggingText?.isPressed || !isDrag)) {
                 scheduleSidecarLivePush(p, isDrag ? 85 : 50);
             }
         }
@@ -1494,8 +1569,8 @@
             settlePushTimer = setTimeout(() => {
                 settlePushTimer = 0;
                 if (settleEpoch !== sceneEpoch || !phoneOnline) return;
-                if (serverScene === 'mindmap') pushMindmapFrame({ expectedEpoch: settleEpoch });
-                else if (serverScene === 'sidecar' && extendedActive) {
+                if (anyOnMindmap || serverScene === 'mindmap') pushMindmapFrame({ expectedEpoch: settleEpoch });
+                if ((anyOnSidecar || serverScene === 'sidecar') && extendedActive) {
                     pushSidecarLiveFrame(currentActivePdfPage(), { expectedEpoch: settleEpoch });
                 }
             }, 125);
@@ -1669,11 +1744,14 @@
         syncAvailableToServer(true);
         scheduleCursorSend(true);
 
-        // 若移动设备当前停留在自由白板（且未在使用公式识别或手写白板窗口），自动切换至对应附屏内容
-        if (phoneOnline && serverScene === 'board' && !isFormulaPhoneOpen() && !isWhiteboardOpen()) {
+        // 若跨屏目标设备当前停留在自由白板（且单设备未在使用公式/白板，或多设备模式下），自动切换至对应附屏内容
+        const curExtScene = isMultiDevice() ? extendedScene : serverScene;
+        if (phoneOnline && curExtScene === 'board' && (isMultiDevice() || (!isFormulaPhoneOpen() && !isWhiteboardOpen()))) {
             const autoTarget = viewPref === 'auto' ? resolveAutoView() : viewPref;
-            if (autoTarget && autoTarget !== 'board' && autoTarget !== 'formula') switchMobileView(autoTarget);
-        } else if (phoneOnline && serverScene === 'mindmap') {
+            if (autoTarget && autoTarget !== 'board' && autoTarget !== 'formula') {
+                switchMobileView(autoTarget, { targetClient: extendedTargetId, targetScope: 'extended' });
+            }
+        } else if (phoneOnline && (anyOnMindmap || curExtScene === 'mindmap')) {
             scheduleMindmapPush(30);
         }
     }
@@ -1832,10 +1910,23 @@
     }
 
     // ---------- UI 同步 ----------
+    function sceneShortLabel(sc, purpose) {
+        if (sc === 'mindmap') return '导图';
+        if (sc === 'sidecar') return '草稿';
+        return purpose === 'formula' ? '公式' : '白板';
+    }
+
     function actualMobileSceneLabel() {
-        if (serverScene === 'mindmap') return '思维导图';
-        if (serverScene === 'sidecar') return '无界草稿本';
+        const sc = isMultiDevice() ? extendedScene : serverScene;
+        if (sc === 'mindmap') return '思维导图';
+        if (sc === 'sidecar') return '无界草稿本';
         return (isFormulaPhoneOpen() && !isWhiteboardOpen()) ? '公式手写' : '手写白板';
+    }
+
+    function activeExtendedDeviceLabel() {
+        if (!isMultiDevice()) return '';
+        const target = connectedDevices.find(d => d.id === extendedTargetId) || connectedDevices.find(d => d.isExtendedTarget);
+        return target?.label || target?.name || '';
     }
 
     function updateExtendedBadge() {
@@ -1845,43 +1936,154 @@
             statusEl.textContent = '未连接移动设备';
             return;
         }
+        const devName = activeExtendedDeviceLabel();
+        const devPrefix = devName ? `${devName}:` : '副屏:';
         if (extendedActive) {
             statusEl.textContent = lastOffscreenState
-                ? `光标在副屏(${actualMobileSceneLabel()}) · Esc 退出`
-                : `跨屏已开 · 副屏:${actualMobileSceneLabel()} · Esc 退出`;
+                ? `光标在${devName || '副屏'}(${actualMobileSceneLabel()}) · Esc 退出`
+                : `跨屏已开 · ${devPrefix}${actualMobileSceneLabel()} · Esc 退出`;
         } else {
-            statusEl.textContent = `副屏:${actualMobileSceneLabel()} · 点击开启跨屏`;
+            statusEl.textContent = `${devPrefix}${actualMobileSceneLabel()} · 点击开启跨屏`;
         }
+    }
+
+    let lastDevicesRenderKey = '';
+    function renderExtendedDevicesList() {
+        const card = document.querySelector('#extended-cursor-dropdown .extended-cursor-card');
+        const section = document.getElementById('extended-devices-section');
+        const listEl = document.getElementById('extended-devices-list');
+        const countEl = document.getElementById('extended-device-count');
+        const multi = phoneOnline && isMultiDevice();
+
+        if (countEl) {
+            countEl.hidden = !multi;
+            if (multi) countEl.textContent = String(connectedDevices.length);
+        }
+        if (card) card.classList.toggle('has-multi-devices', multi);
+        if (!section || !listEl) return;
+        section.hidden = !multi;
+        if (!multi) {
+            if (lastDevicesRenderKey) {
+                lastDevicesRenderKey = '';
+                listEl.replaceChildren();
+            }
+            return;
+        }
+
+        const avail = getAvailableViews();
+        const renderKey = connectedDevices.map(d =>
+            `${d.id}|${d.label}|${d.scene}|${d.purpose}|${d.id === extendedTargetId ? 1 : 0}`
+        ).join(';') + '::' + avail.join(',');
+        if (renderKey === lastDevicesRenderKey) return;
+        lastDevicesRenderKey = renderKey;
+
+        const frag = document.createDocumentFragment();
+        const cycleViews = [];
+        if (avail.includes('sidecar')) cycleViews.push('sidecar');
+        if (avail.includes('mindmap')) cycleViews.push('mindmap');
+        cycleViews.push('board');
+
+        for (const dev of connectedDevices) {
+            const isTarget = dev.id === extendedTargetId || (dev.isExtendedTarget && !extendedTargetId);
+            const row = document.createElement('div');
+            row.className = 'extended-device-row' + (isTarget ? ' is-target' : '');
+            row.dataset.clientId = dev.id;
+            row.setAttribute('role', 'listitem');
+
+            const targetBtn = document.createElement('button');
+            targetBtn.type = 'button';
+            targetBtn.className = 'extended-device-target-btn';
+            targetBtn.title = isTarget
+                ? `${dev.label} 当前绑定为跨屏鼠标目标`
+                : `点击将跨屏鼠标绑定到 ${dev.label}（原设备切为手写）`;
+            targetBtn.setAttribute('aria-pressed', String(isTarget));
+            const radio = document.createElement('span');
+            radio.className = 'extended-device-radio';
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'extended-device-name';
+            nameSpan.textContent = dev.label || dev.name || '设备';
+            const roleSpan = document.createElement('span');
+            roleSpan.className = 'extended-device-role' + (isTarget ? '' : ' is-writer');
+            roleSpan.textContent = isTarget ? '跨屏' : '手写';
+            targetBtn.append(radio, nameSpan, roleSpan);
+            targetBtn.onclick = e => {
+                e.stopPropagation();
+                if (dev.id && dev.id !== extendedTargetId) {
+                    setExtendedTargetDevice(dev.id);
+                }
+            };
+
+            const sceneBtn = document.createElement('button');
+            sceneBtn.type = 'button';
+            sceneBtn.className = 'extended-device-scene-btn';
+            sceneBtn.textContent = sceneShortLabel(dev.scene, dev.purpose);
+            sceneBtn.title = `切换 ${dev.label} 的显示页面（当前：${sceneShortLabel(dev.scene, dev.purpose)}）`;
+            sceneBtn.onclick = e => {
+                e.stopPropagation();
+                const idx = cycleViews.indexOf(dev.scene);
+                const nextView = cycleViews[(idx + 1) % cycleViews.length] || 'board';
+                switchMobileView(nextView, { userInitiated: dev.id === extendedTargetId, targetClient: dev.id });
+            };
+
+            const pingBtn = document.createElement('button');
+            pingBtn.type = 'button';
+            pingBtn.className = 'extended-device-ping-btn';
+            pingBtn.title = `闪烁提示 ${dev.label} 屏幕以辨认设备`;
+            pingBtn.setAttribute('aria-label', `识别 ${dev.label}`);
+            pingBtn.innerHTML = '<i class="ph ph-sparkle"></i>';
+            pingBtn.onclick = e => {
+                e.stopPropagation();
+                phone?.action?.('identify_device', { targetClient: dev.id });
+            };
+
+            row.append(targetBtn, sceneBtn, pingBtn);
+            frag.appendChild(row);
+        }
+        listEl.replaceChildren(frag);
+    }
+
+    async function setExtendedTargetDevice(clientId) {
+        if (!phone?.id || !clientId) return false;
+        extendedTargetId = clientId;
+        lastCursorSentKey = '';
+        await phone.action('set_extended_target', { targetClient: clientId });
+        if (extendedActive) scheduleCursorSend(true);
+        updateExtendedUI();
+        return true;
     }
 
     function updateExtendedUI() {
         const wrapper = document.getElementById('extended-cursor-wrapper');
         const btn = document.getElementById('extended-cursor-btn');
         if (wrapper) wrapper.hidden = !phoneOnline;
+        const devLabel = activeExtendedDeviceLabel();
         if (btn) {
             btn.classList.toggle('text-blue-600', extendedActive);
             btn.classList.toggle('bg-blue-50', extendedActive);
             btn.classList.toggle('text-gray-600', !extendedActive);
             btn.classList.toggle('is-active', extendedActive);
             btn.setAttribute('aria-pressed', String(extendedActive));
+            const targetHint = devLabel ? `目标：${devLabel} · ` : '';
             btn.title = extendedActive
-                ? `副屏跨屏鼠标已开启（当前副屏：${actualMobileSceneLabel()} · 按 Esc 退出）`
-                : `副屏跨屏鼠标（当前副屏：${actualMobileSceneLabel()} · 点击开启）`;
+                ? `副屏跨屏鼠标已开启（${targetHint}当前副屏：${actualMobileSceneLabel()} · 按 Esc 退出）`
+                : `副屏跨屏鼠标（${targetHint}当前副屏：${actualMobileSceneLabel()} · 点击开启）`;
         }
 
         const mmPhoneBtn = document.getElementById('mindmap-phone-btn');
         if (mmPhoneBtn) {
+            const mmActive = phoneOnline && (anyOnMindmap || serverScene === 'mindmap');
             mmPhoneBtn.dataset.online = String(phoneOnline);
             mmPhoneBtn.classList.toggle('is-online', phoneOnline);
-            mmPhoneBtn.classList.toggle('is-active', phoneOnline && serverScene === 'mindmap');
+            mmPhoneBtn.classList.toggle('is-active', mmActive);
             mmPhoneBtn.title = phoneOnline
-                ? (serverScene === 'mindmap' ? '移动副屏正在显示思维导图（点击查看配对码）' : '移动设备已连接，点击将思维导图投屏到移动副屏')
+                ? (mmActive ? '移动副屏正在显示思维导图（点击查看配对码）' : '移动设备已连接，点击将思维导图投屏到移动副屏')
                 : '扫码连接手机 / iPad 作为左侧思维导图副屏';
         }
 
         const avail = new Set(getAvailableViews());
         const formulaActive = isFormulaPhoneOpen();
-        const actualScene = serverScene === 'mindmap' ? 'mindmap' : (serverScene === 'sidecar' ? 'sidecar' : 'board');
+        const curExtScene = isMultiDevice() ? extendedScene : serverScene;
+        const actualScene = curExtScene === 'mindmap' ? 'mindmap' : (curExtScene === 'sidecar' ? 'sidecar' : 'board');
         document.querySelectorAll('#extended-cursor-dropdown [data-ext-view]').forEach(item => {
             const v = item.dataset.extView;
             if (v === 'auto') {
@@ -1892,7 +2094,7 @@
                 return;
             }
             if (v === 'board') {
-                item.textContent = (formulaActive && !isWhiteboardOpen()) ? '公式' : '白板';
+                item.textContent = (!isMultiDevice() && formulaActive && !isWhiteboardOpen()) ? '公式' : '白板';
                 item.disabled = !phoneOnline;
                 const isSel = phoneOnline && actualScene === 'board';
                 item.classList.toggle('is-active', isSel);
@@ -1901,12 +2103,13 @@
             }
             const enabled = phoneOnline && avail.has(v);
             item.disabled = !enabled;
-            // 模式按钮严格反映移动设备当前真实展示的场景，绝不出现“电脑显示导图但手机还在草稿/白板”的错位
+            // 模式按钮严格反映跨屏目标设备当前真实展示的场景，绝不出现“电脑显示导图但手机还在草稿/白板”的错位
             const isSel = phoneOnline && actualScene === v;
             item.classList.toggle('is-active', isSel);
             item.setAttribute('aria-pressed', String(isSel));
         });
 
+        renderExtendedDevicesList();
         updateExtendedBadge();
         window.SidecarHandwriting?.updateExtendUi?.();
     }
@@ -1918,19 +2121,39 @@
             id: 'extended',
             purpose: 'whiteboard',
             engine: () => '',
-            active: () => extendedActive || mirrorScene === 'mindmap',
+            active: () => extendedActive || mirrorScene === 'mindmap' || anyOnMindmap,
             change: (data, pairing) => {
                 const wasOnline = phoneOnline;
+                const prevTargetId = extendedTargetId;
                 phoneOnline = !!data.online;
+                if (Array.isArray(data.devices)) {
+                    connectedDevices = data.devices;
+                }
+                if (typeof data.extendedTarget === 'string') {
+                    extendedTargetId = data.extendedTarget;
+                }
+                if (typeof data.anyOnMindmap === 'boolean') {
+                    anyOnMindmap = data.anyOnMindmap;
+                }
+                if (typeof data.anyOnSidecar === 'boolean') {
+                    anyOnSidecar = data.anyOnSidecar;
+                }
                 if (typeof data.scene === 'string') {
                     serverScene = data.scene;
-                    const pendingMirrorSwitch = Boolean(mirrorSwitchingKind || mindmapDirtyForceHttp);
-                    if (serverScene !== 'mindmap' && !pendingMirrorSwitch) {
-                        mirrorScene = '';
-                    }
                 }
-                if (!phoneOnline && extendedActive && !virtualOnlyMode) {
-                    exitExtendedMode();
+                if (typeof data.extendedScene === 'string') {
+                    extendedScene = data.extendedScene;
+                } else if (typeof data.scene === 'string') {
+                    extendedScene = data.scene;
+                }
+                const pendingMirrorSwitch = Boolean(mirrorSwitchingKind || mindmapDirtyForceHttp);
+                if (!anyOnMindmap && serverScene !== 'mindmap' && !pendingMirrorSwitch) {
+                    mirrorScene = '';
+                }
+                if (extendedActive && !virtualOnlyMode) {
+                    if (!phoneOnline || (prevTargetId && !extendedTargetId && connectedDevices.length > 0)) {
+                        exitExtendedMode();
+                    }
                 }
                 if (phoneOnline && !wasOnline) {
                     if (mmPairPop) mmPairPop.hidden = true;
@@ -1941,11 +2164,15 @@
                         switchMobileView('mindmap');
                     }
                 }
-                // 响应移动副屏顶栏区域切换按钮（导图 / PDF / 草稿）
+                // 响应移动副屏顶栏区域切换按钮（多设备下仅切换发起请求的那个设备）
                 if (phoneOnline && Number.isInteger(data.mirrorViewReqSeq) &&
                     data.mirrorViewReqSeq !== handledMirrorReqSeq && data.mirrorViewRequest) {
                     handledMirrorReqSeq = data.mirrorViewReqSeq;
-                    switchMobileView(data.mirrorViewRequest, { userInitiated: true });
+                    const reqClient = isMultiDevice() ? (data.mirrorViewRequestClient || '') : '';
+                    switchMobileView(data.mirrorViewRequest, {
+                        userInitiated: !reqClient || reqClient === extendedTargetId,
+                        targetClient: reqClient
+                    });
                 }
                 renderMindmapPairing(pairing);
                 updateExtendedUI();
@@ -1969,16 +2196,25 @@
                 e.stopPropagation();
                 let v = item.dataset.extView;
                 if (!v || item.disabled) return;
-                if (v === 'board' && isFormulaPhoneOpen() && !isWhiteboardOpen()) v = 'formula';
-                switchMobileView(v, { userInitiated: true });
+                if (v === 'board' && !isMultiDevice() && isFormulaPhoneOpen() && !isWhiteboardOpen()) v = 'formula';
+                switchMobileView(v, {
+                    userInitiated: true,
+                    targetClient: isMultiDevice() ? extendedTargetId : '',
+                    targetScope: isMultiDevice() ? 'extended' : ''
+                });
             });
         });
         const mmPhoneBtn = document.getElementById('mindmap-phone-btn');
         if (mmPhoneBtn) {
             mmPhoneBtn.addEventListener('click', e => {
                 e.stopPropagation();
-                if (phoneOnline && serverScene !== 'mindmap') {
-                    switchMobileView('mindmap', { userInitiated: true });
+                const extSc = isMultiDevice() ? extendedScene : serverScene;
+                if (phoneOnline && extSc !== 'mindmap') {
+                    switchMobileView('mindmap', {
+                        userInitiated: true,
+                        targetClient: isMultiDevice() ? extendedTargetId : '',
+                        targetScope: isMultiDevice() ? 'extended' : ''
+                    });
                 } else {
                     toggleMindmapPairingPopover();
                 }
@@ -1992,7 +2228,7 @@
         // 监听护眼 / 隐藏批注，保持导图副屏同步更新
         for (const id of ['eye-protection-btn', 'toggle-visibility-btn']) {
             document.getElementById(id)?.addEventListener('click', () => {
-                if (serverScene === 'mindmap') scheduleMindmapPush(60);
+                if (anyOnMindmap || serverScene === 'mindmap') scheduleMindmapPush(60);
             });
         }
         // 在电脑键盘实时输入或移动编辑光标时，将变化同步流式推送到移动副屏
@@ -2000,9 +2236,9 @@
             if (!phoneOnline) return;
             const t = e.target;
             if (!t || t.nodeType !== 1) return;
-            if ((serverScene === 'mindmap' || mirrorScene === 'mindmap') && t.closest?.('#mindmap-panel')) {
+            if ((anyOnMindmap || serverScene === 'mindmap' || mirrorScene === 'mindmap') && t.closest?.('#mindmap-panel')) {
                 scheduleMindmapPush(65);
-            } else if (serverScene === 'sidecar' && extendedActive && t.closest?.('.page-wrapper')) {
+            } else if ((anyOnSidecar || serverScene === 'sidecar') && extendedActive && t.closest?.('.page-wrapper')) {
                 const p = Number(t.closest('.page-wrapper')?.dataset.pageNum) || currentActivePdfPage();
                 scheduleSidecarLivePush(p, 85);
             }
@@ -2036,6 +2272,7 @@
         isLockIntercepting,
         isHovering: el => Boolean(extendedActive && el && hoveredEl && (el === hoveredEl || el.contains?.(hoveredEl))),
         elementFromPoint: elementFromExtendedPoint,
+        setTargetDevice: setExtendedTargetDevice,
         getState: () => ({
             active: extendedActive,
             pointerLocked,
@@ -2045,13 +2282,19 @@
             cursor: lastEffectiveCursor,
             phoneOnline,
             serverScene,
+            extendedScene,
+            extendedTargetId,
+            devices: connectedDevices.slice(),
             viewPref,
             offscreen: vx < 0 || vx >= window.innerWidth || vy < 0 || vy >= window.innerHeight
         }),
         // 供端到端自动化测试稳定驱动同一套生产逻辑
         _testSetOnline: (online, scene) => {
             phoneOnline = !!online;
-            if (typeof scene === 'string') serverScene = scene;
+            if (typeof scene === 'string') {
+                serverScene = scene;
+                extendedScene = scene;
+            }
             updateExtendedUI();
         },
         _testEnter: (startX, startY) => {
@@ -2071,26 +2314,28 @@
             if (!phoneOnline) return;
             syncAvailableToServer(true);
             if (isMindmapAttachedOpen()) {
-                if (serverScene === 'mindmap') {
+                if (anyOnMindmap || serverScene === 'mindmap') {
                     scheduleMindmapPush(60);
                 } else if (viewPref === 'auto' && serverScene === 'board'
                     && !window.SidecarHandwriting?.isActive?.()
                     && !isFormulaPhoneOpen() && !isWhiteboardOpen()) {
                     switchMobileView('mindmap');
                 }
-            } else if (serverScene === 'mindmap' || mirrorScene === 'mindmap') {
-                switchMobileView(isSidecarVisible() ? 'sidecar' : 'board');
+            } else if (anyOnMindmap || serverScene === 'mindmap' || mirrorScene === 'mindmap') {
+                switchMobileView(isSidecarVisible() ? 'sidecar' : 'board', {
+                    targetScope: isMultiDevice() ? 'all' : ''
+                });
             }
         },
         notifyMindmapChanged: () => {
             if (!phoneOnline || !isMindmapAttachedOpen()) return;
-            if (serverScene === 'mindmap' || mirrorScene === 'mindmap') {
+            if (anyOnMindmap || serverScene === 'mindmap' || mirrorScene === 'mindmap') {
                 scheduleMindmapPush(55);
             }
         },
         notifyPdfLiveChange: pageNum => {
             if (!phoneOnline) return;
-            if (serverScene === 'sidecar' && extendedActive && !(typeof state !== 'undefined' && state.handDrag?.isDragging)) {
+            if ((anyOnSidecar || serverScene === 'sidecar') && extendedActive && !(typeof state !== 'undefined' && state.handDrag?.isDragging)) {
                 scheduleSidecarLivePush(pageNum || currentActivePdfPage(), 75);
             }
         },
@@ -2098,12 +2343,19 @@
         notifyBoardClosed,
         isNonSidecarScene,
         onSidecarExplicitActivate,
-        setViewPref: v => switchMobileView(v, { userInitiated: true }),
+        isMultiDevice,
+        setTargetDevice: setExtendedTargetDevice,
+        setViewPref: (v, opts = {}) => switchMobileView(v, { userInitiated: true, ...opts }),
         getViewPref: () => viewPref,
         openMindmapPairing: toggleMindmapPairingPopover,
         getState: () => ({
             phoneOnline,
             serverScene,
+            extendedScene,
+            extendedTargetId,
+            devices: connectedDevices.slice(),
+            anyOnMindmap,
+            anyOnSidecar,
             mirrorScene,
             viewPref,
             available: getAvailableViews()

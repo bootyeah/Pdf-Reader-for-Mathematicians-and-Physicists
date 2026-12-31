@@ -83,6 +83,18 @@
   @media (max-width:440px){
     #mirrorSwitch button{min-height:28px;padding:4px 6px;font-size:11px}
   }
+  #deviceRoleBadge{flex:none;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;
+    line-height:1.35;background:rgba(37,99,235,.22);color:#93c5fd;border:1px solid rgba(96,165,250,.45);
+    white-space:nowrap}
+  #deviceRoleBadge.is-writer{background:rgba(22,163,74,.2);color:#86efac;border-color:rgba(74,222,128,.4)}
+  #deviceRoleBadge[hidden]{display:none !important}
+  #identifyFlash{position:fixed;inset:0;z-index:9999;pointer-events:none;display:flex;
+    align-items:center;justify-content:center;border:6px solid rgba(59,130,246,.85);
+    background:rgba(59,130,246,.12);opacity:0;transition:opacity .2s ease}
+  #identifyFlash.show{opacity:1}
+  #identifyFlash .identify-pill{padding:12px 22px;border-radius:14px;background:rgba(15,23,42,.92);
+    color:#fff;font-size:18px;font-weight:700;box-shadow:0 12px 32px rgba(15,23,42,.45);
+    border:1px solid rgba(147,197,253,.55);text-align:center}
   #app.mirror-scene #colorPalette,
   #app.mirror-scene footer,
   #app.mirror-scene #palmGuardBtn,
@@ -482,6 +494,7 @@
   <header>
     <button id="dot" type="button" tabindex="-1" aria-label="连接中…" title="连接中…"></button>
     <span id="title">airtex</span>
+    <span id="deviceRoleBadge" hidden></span>
     <div id="mirrorSwitch" role="group" aria-label="副屏区域" hidden></div>
     <span id="status">连接中…</span>
     <button id="palmGuardBtn" type="button" aria-label="辅助防误触" title="辅助防误触：减少大面积触碰和多指误写，无法完全区分普通电容笔与手指" aria-pressed="false">
@@ -604,6 +617,7 @@
   </footer>
 </div>
 <div id="toast"></div>
+<div id="identifyFlash" aria-hidden="true"><div class="identify-pill" id="identifyLabel"></div></div>
 
 <script>
 (function () {
@@ -638,6 +652,67 @@
       return "c" + Date.now().toString(36);
     }
   })();
+  // 物理设备持久标识（刷新标签页后可自动续接跨屏目标绑定）
+  var DEVICE_ID = (function () {
+    try {
+      var k = "airtex_device_id";
+      var v = localStorage.getItem(k);
+      if (!v) {
+        v = "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        localStorage.setItem(k, v);
+      }
+      return v;
+    } catch (e) {
+      return CLIENT_ID;
+    }
+  })();
+  var FORM_FACTOR = isTablet ? "tablet" : (/Mobi|Android|iPhone|iPod/i.test(navigator.userAgent) ? "phone" : "desktop");
+  var DEVICE_NAME = (function () {
+    if (isIPad) return "iPad";
+    var ua = navigator.userAgent || "";
+    if (/iPhone/i.test(ua)) return "iPhone";
+    if (/Android/i.test(ua)) {
+      var m = ua.match(/Android[^;]*;\s*([^;)]+?)(?:\s+Build|\))/);
+      if (m && m[1]) {
+        var cleaned = m[1].replace(/\s*(Build\/.*|wv|Mobile)$/i, "").trim();
+        if (cleaned && cleaned !== "K") return cleaned;
+      }
+      return isTablet ? "Android 平板" : "Android";
+    }
+    if (isTablet) return "平板";
+    if (/Macintosh/i.test(ua)) return "Mac";
+    if (/Windows/i.test(ua)) return "Windows";
+    return "设备";
+  })();
+  var isExtendedTarget = true;
+  var peerCount = 1;
+  var deviceLabel = DEVICE_NAME;
+  var identifyTimer = 0;
+
+  function showIdentifyFlash(label, extTarget) {
+    var el = $("identifyFlash"), lbl = $("identifyLabel");
+    if (!el || !lbl) return;
+    lbl.textContent = (label || deviceLabel || DEVICE_NAME) + (extTarget ? " · 跨屏副屏" : " · 手写设备");
+    el.classList.add("show");
+    if (identifyTimer) clearTimeout(identifyTimer);
+    identifyTimer = setTimeout(function () {
+      identifyTimer = 0;
+      el.classList.remove("show");
+    }, 1600);
+  }
+
+  function updateDeviceRoleBadge() {
+    var badge = $("deviceRoleBadge");
+    if (!badge) return;
+    if (peerCount < 2) {
+      badge.hidden = true;
+      return;
+    }
+    badge.hidden = false;
+    badge.textContent = isExtendedTarget ? "跨屏" : "手写";
+    badge.classList.toggle("is-writer", !isExtendedTarget);
+    badge.title = (deviceLabel || DEVICE_NAME) + (isExtendedTarget ? "（跨屏鼠标目标设备）" : "（独立手写设备）");
+  }
 
   var canvas = $("board"), ctx = canvas.getContext("2d");
   var stage = $("stage");
@@ -1061,7 +1136,8 @@
       if (locked() || target < 1 || target > Math.max(sidecarPage, sidecarTotal || 1)) return;
       onUp({ type: "touchcancel", cancelable: false });
       saveLocalPage();
-      if (dirty) enqueueCurrentSnapshot();
+      if (useOpSync()) { if (opQueue.length) flushOpQueue(); }
+      else if (dirty) enqueueCurrentSnapshot();
       api("/api/sidecar_page", { page: target }, function (st) {
         if (st !== 200) toast("草稿纸切换失败，请重试");
       });
@@ -1077,12 +1153,18 @@
     view = pages[pageIndex].view || { x: 0, y: 0, scale: 0 };
     selection = null; selectionDrag = null; navigation = null; navigating = false;
     liveStrokeCancel();
+    remoteLiveStrokes.clear();
     drawing = null; lastPt = null; activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null; guardMouseDown = false;
     pageTouchBlocked = heldTouch;
     pendingRecognition = ""; lastLatex = ""; $("err").className = "";
     if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
     invalidateStaticCache();
-    dirty = true; fitDocToCanvas(); relayout(); redraw(); updatePages(); queueSync();
+    fitDocToCanvas(); relayout(); redraw(); updatePages();
+    if (useOpSync()) {
+      enqueueOp({ op: "replace", switchPage: true, doc: compactDoc() });
+    } else {
+      dirty = true; queueSync();
+    }
   }
   $("prevPageBtn").onclick = function () { turnPage(-1); };
   $("nextPageBtn").onclick = function () { turnPage(1); };
@@ -1090,6 +1172,208 @@
   var sending = false;
   var sending2 = false;
   var syncQueue = [];       // 切页/退出前尚未落盘的快照，严格按 updateId 串行补发
+  var opQueue = [];         // 多设备协同原子操作队列（按 opId 串行提交，支持离线重放合并）
+  var opSending = false;
+  var opRetryTimer = 0;
+  var serverOpSeq = 0;
+  var localStrokeSeq = 0;
+  function nextStrokeId() { return CLIENT_ID + ":" + (++localStrokeSeq); }
+  function ensureStrokeId(st) {
+    if (st && !st.id) st.id = nextStrokeId();
+    if (st && !st.author) st.author = CLIENT_ID;
+    return st;
+  }
+  function findStrokeIndexById(id) {
+    if (!id) return -1;
+    for (var i = doc.strokes.length - 1; i >= 0; i--) {
+      if (doc.strokes[i] && doc.strokes[i].id === id) return i;
+    }
+    return -1;
+  }
+  var remoteLiveStrokes = new Map(); // `${client}:${liveId}` -> 其它设备正在书写的实时笔迹
+  function pruneRemoteLiveStrokes(now) {
+    if (!remoteLiveStrokes.size) return;
+    now = now || Date.now();
+    remoteLiveStrokes.forEach(function (entry, k) {
+      if (now - entry.updatedAt > 30000) remoteLiveStrokes.delete(k);
+    });
+    while (remoteLiveStrokes.size > 32) {
+      var firstKey = remoteLiveStrokes.keys().next().value;
+      remoteLiveStrokes.delete(firstKey);
+    }
+  }
+  function getVisibleRemoteLiveStrokes() {
+    if (!remoteLiveStrokes.size || isMirrorScene()) return null;
+    pruneRemoteLiveStrokes();
+    if (!remoteLiveStrokes.size) return null;
+    var out = [];
+    var curSc = isSidecar() ? "sidecar" : "board";
+    var curPid = currentPageId();
+    remoteLiveStrokes.forEach(function (entry) {
+      if (!entry || !entry.p || !entry.p.length) return;
+      if (curSc === "sidecar") {
+        if (entry.scene !== "sidecar" || entry.sidecarPage !== sidecarPage) return;
+      } else {
+        if (entry.scene === "sidecar") return;
+        if (curPid && entry.pageId && entry.pageId !== curPid && peerCount < 2) return;
+      }
+      out.push(entry);
+    });
+    return out.length ? out : null;
+  }
+  function clearRemoteLiveByFilter(filter) {
+    if (!remoteLiveStrokes.size) return false;
+    filter = filter || {};
+    if (filter.all) { remoteLiveStrokes.clear(); return true; }
+    var removed = false;
+    var idSet = Array.isArray(filter.strokeIds) && filter.strokeIds.length ? new Set(filter.strokeIds) : null;
+    remoteLiveStrokes.forEach(function (entry, k) {
+      if (filter.client && entry.client !== filter.client) return;
+      if (idSet) {
+        if (entry.strokeId && idSet.has(entry.strokeId)) {
+          remoteLiveStrokes.delete(k);
+          removed = true;
+        }
+        return;
+      }
+      if (typeof filter.maxUpdateId === "number") {
+        var effUid = entry.commitUpdateId !== null ? entry.commitUpdateId : entry.updateId;
+        if (effUid !== null && effUid <= filter.maxUpdateId) {
+          remoteLiveStrokes.delete(k);
+          removed = true;
+        }
+        return;
+      }
+      if (filter.scene === "sidecar" && filter.sidecarPage > 0) {
+        if (entry.scene === "sidecar" && entry.sidecarPage === filter.sidecarPage) {
+          remoteLiveStrokes.delete(k); removed = true;
+        }
+      } else if (filter.scene === "board") {
+        if (entry.scene !== "sidecar") {
+          remoteLiveStrokes.delete(k); removed = true;
+        }
+      } else if (filter.pageId) {
+        if (!entry.pageId || entry.pageId === filter.pageId) {
+          remoteLiveStrokes.delete(k); removed = true;
+        }
+      }
+    });
+    return removed;
+  }
+  function applyRemoteLiveMsg(msg) {
+    if (!msg || isMirrorScene() || locked()) return;
+    var client = String(msg.client || "");
+    if (!client || client === CLIENT_ID) return;
+    var op = msg.op;
+    var rawPid = typeof msg.pageId === "string" ? msg.pageId : "";
+    var sc = msg.scene === "sidecar" || rawPid.indexOf("sidecar:") === 0 ? "sidecar" : "board";
+    var scPage = Number(msg.sidecarPage) || (rawPid.indexOf("sidecar:") === 0 ? Number(rawPid.split(":")[1]) || 0 : 0);
+    if (op === "clear_page") {
+      if (clearRemoteLiveByFilter({ client: client, scene: sc, sidecarPage: scPage, pageId: rawPid })) {
+        scheduleRedraw();
+      }
+      return;
+    }
+    var id = msg.id !== undefined && msg.id !== null ? String(msg.id) : "";
+    if (!id) return;
+    var key = client + ":" + id;
+    if (op === "cancel") {
+      if (remoteLiveStrokes.delete(key)) scheduleRedraw();
+      return;
+    }
+    var now = Date.now();
+    if (op === "start") {
+      if (!Array.isArray(msg.p) || !msg.p.length) return;
+      remoteLiveStrokes.set(key, {
+        key: key, id: id, strokeId: String(msg.strokeId || ""), client: client,
+        pageId: rawPid, scene: sc, sidecarPage: scPage,
+        k: msg.k === "eraser" ? "eraser" : "pen",
+        c: typeof msg.c === "string" && msg.c ? msg.c : "#111111",
+        w: Number(msg.w) || DEFAULT_PEN_WIDTH,
+        p: msg.p.map(function (pt) { return [pt[0], pt[1]]; }),
+        updateId: Number.isInteger(msg.updateId) ? msg.updateId : null,
+        committed: false, commitUpdateId: null, updatedAt: now
+      });
+      pruneRemoteLiveStrokes(now);
+      scheduleRedraw();
+      return;
+    }
+    if (op === "pts") {
+      var entry = remoteLiveStrokes.get(key);
+      if (!entry || !Array.isArray(msg.p) || !msg.p.length) return;
+      for (var i = 0; i < msg.p.length; i++) {
+        var pt = msg.p[i];
+        if (Array.isArray(pt) && pt.length >= 2) entry.p.push([pt[0], pt[1]]);
+      }
+      entry._bbox = null;
+      entry.updatedAt = now;
+      scheduleRedraw();
+      return;
+    }
+    if (op === "commit") {
+      var cUid = Number.isInteger(msg.updateId) ? msg.updateId : null;
+      var cSid = String(msg.strokeId || "");
+      if (cSid && findStrokeIndexById(cSid) >= 0) {
+        if (remoteLiveStrokes.delete(key)) scheduleRedraw();
+        return;
+      }
+      var cur = remoteLiveStrokes.get(key);
+      if (!cur && Array.isArray(msg.p) && msg.p.length) {
+        cur = {
+          key: key, id: id, strokeId: cSid, client: client,
+          pageId: rawPid, scene: sc, sidecarPage: scPage,
+          k: msg.k === "eraser" ? "eraser" : "pen",
+          c: typeof msg.c === "string" && msg.c ? msg.c : "#111111",
+          w: Number(msg.w) || DEFAULT_PEN_WIDTH,
+          p: [], updateId: cUid, committed: true, commitUpdateId: cUid, updatedAt: now
+        };
+        remoteLiveStrokes.set(key, cur);
+      }
+      if (!cur) return;
+      if (cSid && !cur.strokeId) cur.strokeId = cSid;
+      if (Array.isArray(msg.p) && msg.p.length) {
+        for (var j = 0; j < msg.p.length; j++) {
+          var cpt = msg.p[j];
+          if (Array.isArray(cpt) && cpt.length >= 2) cur.p.push([cpt[0], cpt[1]]);
+        }
+        cur._bbox = null;
+      }
+      cur.committed = true;
+      cur.commitUpdateId = cUid;
+      cur.updatedAt = now;
+      scheduleRedraw();
+    }
+  }
+  function loadInitialLiveStrokes(list) {
+    if (!Array.isArray(list) || !list.length) return;
+    var now = Date.now();
+    var added = false;
+    for (var i = 0; i < list.length; i++) {
+      var st = list[i];
+      if (!st || !st.id || !Array.isArray(st.p) || !st.p.length) continue;
+      var cl = String(st.client || "");
+      if (!cl || cl === CLIENT_ID) continue;
+      var sid = String(st.strokeId || "");
+      if (sid && findStrokeIndexById(sid) >= 0) continue;
+      var k = cl + ":" + st.id;
+      remoteLiveStrokes.set(k, {
+        key: k, id: String(st.id), strokeId: sid, client: cl,
+        pageId: String(st.pageId || ""),
+        scene: st.scene === "sidecar" ? "sidecar" : "board",
+        sidecarPage: Number(st.sidecarPage) || 0,
+        k: st.k === "eraser" ? "eraser" : "pen",
+        c: typeof st.c === "string" && st.c ? st.c : "#111111",
+        w: Number(st.w) || DEFAULT_PEN_WIDTH,
+        p: st.p.map(function (pt) { return [pt[0], pt[1]]; }),
+        updateId: Number.isInteger(st.updateId) ? st.updateId : null,
+        committed: !!st.committed,
+        commitUpdateId: Number.isInteger(st.commitUpdateId) ? st.commitUpdateId : null,
+        updatedAt: now
+      });
+      added = true;
+    }
+    if (added) scheduleRedraw();
+  }
 
   // 电脑端当前的输入模式：phone=手机手写（本页可写）；pc=鼠标手写（本页暂停）。
   // 两种模式在电脑上是两块不同的画布，所以这里必须真的停下来，
@@ -1151,6 +1435,7 @@
     if (activeLiveStroke.sentCount === 0) {
       msg = {
         type: "live", op: "start", id: activeLiveStroke.id,
+        strokeId: activeLiveStroke.strokeId || "",
         updateId: activeLiveStroke.updateId,
         pageId: activeLiveStroke.pageId, scene: activeLiveStroke.scene,
         sidecarPage: activeLiveStroke.sidecarPage,
@@ -1160,6 +1445,7 @@
     } else {
       msg = {
         type: "live", op: "pts", id: activeLiveStroke.id,
+        strokeId: activeLiveStroke.strokeId || "",
         updateId: activeLiveStroke.updateId,
         pageId: activeLiveStroke.pageId, scene: activeLiveStroke.scene,
         sidecarPage: activeLiveStroke.sidecarPage, p: chunk
@@ -1188,6 +1474,7 @@
     if (locked() || !stroke) return;
     activeLiveStroke = {
       id: ++liveStrokeSeq,
+      strokeId: stroke.id || "",
       updateId: editVersion + 1,
       pageId: currentPageId(),
       scene: serverScene,
@@ -1224,6 +1511,7 @@
     if (live.sentCount > 0) {
       var commitMsg = {
         type: "live", op: "commit", id: live.id,
+        strokeId: live.strokeId || stroke.id || "",
         pageId: live.pageId, scene: live.scene, sidecarPage: live.sidecarPage,
         updateId: commitUpdateId, p: chunk
       };
@@ -1234,6 +1522,7 @@
     } else if (chunk.length) {
       send({
         type: "live", op: "commit", id: live.id,
+        strokeId: live.strokeId || stroke.id || "",
         pageId: live.pageId, scene: live.scene, sidecarPage: live.sidecarPage,
         docSize: [live.docW, live.docH], k: live.k, c: live.c, w: live.w,
         updateId: commitUpdateId, p: chunk
@@ -1368,8 +1657,9 @@
       var s = doc.strokes[i];
       var tol = base + (s.w || 3);
       if (strokeHit(s, x, y, tol)) {
+        ensureStrokeId(s);
         expandEraseDirtyRect(s);
-        eraseUndo.push({ index: i, stroke: s });
+        eraseUndo.push({ index: i, id: s.id, stroke: s });
         doc.strokes.splice(i, 1);
         removed = true;
         break;                 // 一次只擦一笔，避免划一下全没了
@@ -1541,6 +1831,10 @@
 
   // 实时跟手增量绘制：与 strokePathOn 共享圆帽兜底，保证落笔书写过程同样无起笔缺角。
   function drawLiveStrokeStep(stroke) {
+    if (remoteLiveStrokes.size > 0) {
+      scheduleRedraw();
+      return;
+    }
     var p = stroke && stroke.p;
     var n = p ? p.length : 0;
     if (n < 2) return;
@@ -1789,11 +2083,15 @@
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.drawImage(staticCanvas, 0, 0);
       ctx.restore();
-      if (drawing) {
+      var visRemoteLive = getVisibleRemoteLiveStrokes();
+      if (drawing || visRemoteLive) {
         ctx.save();
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
-        strokePathOn(ctx, drawing);
+        if (visRemoteLive) {
+          for (var rli = 0; rli < visRemoteLive.length; rli++) strokePathOn(ctx, visRemoteLive[rli]);
+        }
+        if (drawing) strokePathOn(ctx, drawing);
         ctx.restore();
       }
     } else {
@@ -1819,12 +2117,17 @@
           strokePathOn(ctx, st);
         }
       }
+      var visRemoteLive2 = getVisibleRemoteLiveStrokes();
+      if (visRemoteLive2) {
+        for (var rli2 = 0; rli2 < visRemoteLive2.length; rli2++) strokePathOn(ctx, visRemoteLive2[rli2]);
+      }
       if (drawing) strokePathOn(ctx, drawing);
       ctx.restore();
     }
     drawSelection();
     drawRegionRecog();
-    var hideHint = !!(count || locked() || isSidecar() || isMirrorScene());
+    var hasRemoteLive = !!getVisibleRemoteLiveStrokes();
+    var hideHint = !!(count || hasRemoteLive || locked() || isSidecar() || isMirrorScene());
     if ($("hint").className !== (hideHint ? "hide" : "")) $("hint").className = hideHint ? "hide" : "";
     if (!inputDown || count === 0) updateButtons();
   }
@@ -1901,7 +2204,10 @@
       $("lock").className = "";
       setStatus("已连接", true);
       redraw();
-      if (dirty || syncQueue.length) syncNow();          // 暂停期间的本地修改在这里补发
+      if (dirty || syncQueue.length || opQueue.length) {
+        if (opQueue.length) flushOpQueue();
+        if (dirty || syncQueue.length) syncNow();          // 暂停期间的本地修改在这里补发
+      }
     }
     updateButtons();
     $("hint").className = (doc.strokes.length || locked()) ? "hide" : "";
@@ -1909,7 +2215,14 @@
 
   // ---------- 框选与撤销 ----------
   function penHistory() {
-    return doc.strokes.map(function (_, i) { return { kind: "add", index: i }; });
+    var out = [];
+    for (var i = 0; i < doc.strokes.length; i++) {
+      var st = doc.strokes[i];
+      if (!st) continue;
+      if (peerCount >= 2 && st.author && st.author !== CLIENT_ID) continue;
+      out.push({ kind: "add", index: i, id: ensureStrokeId(st).id });
+    }
+    return out;
   }
   function recordUndo(entry) {
     undo.push(entry); redo = [];
@@ -2070,11 +2383,22 @@
       }
       selection = indices.length ? { indices: indices, path: path, bounds: boundsOf(indices.map(function (i) { return doc.strokes[i]; }), 8 * dpr / scale) } : null;
     } else if (Math.abs(selectionDrag.dx) + Math.abs(selectionDrag.dy) > .001) {
-      recordUndo({ kind: "move", indices: selection.indices.slice(), dx: selectionDrag.dx, dy: selectionDrag.dy });
+      var movedDx = Math.round(selectionDrag.dx * 100) / 100;
+      var movedDy = Math.round(selectionDrag.dy * 100) / 100;
+      var movedIds = [];
+      selection.indices.forEach(function (idx) {
+        var st = doc.strokes[idx];
+        if (st) movedIds.push(ensureStrokeId(st).id);
+      });
+      recordUndo({ kind: "move", indices: selection.indices.slice(), ids: movedIds.slice(), dx: movedDx, dy: movedDy });
       selectionDrag = null;
       invalidateStaticCache();
       liveStrokeClearPage();
-      dirty = true; queueSync();
+      if (useOpSync() && movedIds.length) {
+        enqueueOp({ op: "move", ids: movedIds, dx: movedDx, dy: movedDy });
+      } else {
+        dirty = true; queueSync();
+      }
     } else if (selectionDrag.kind === "move") {
       invalidateStaticCache();
     }
@@ -2675,7 +2999,7 @@
       e.preventDefault();
       return;
     }
-    drawing = { k: "pen", c: penColor, w: penWidth, p: [xy] };
+    drawing = { id: nextStrokeId(), author: CLIENT_ID, k: "pen", c: penColor, w: penWidth, p: [xy] };
     lastPt = xy;
     liveStrokeStart(drawing);
     e.preventDefault();
@@ -2823,23 +3147,36 @@
       // 擦完一笔再同步一次，避免频繁上传
       if (erased) {
         erased = false;
-        recordUndo({ kind: "erase", removed: eraseUndo }); eraseUndo = [];
+        var erasedItems = eraseUndo.slice();
+        eraseUndo = [];
+        recordUndo({ kind: "erase", removed: erasedItems });
         liveStrokeClearPage();
-        dirty = true;
         redraw();
-        queueSync();
+        if (useOpSync()) {
+          var erasedIds = erasedItems.map(function (it) { return it.id || (it.stroke && it.stroke.id) || ""; }).filter(Boolean);
+          if (erasedIds.length) enqueueOp({ op: "delete", ids: erasedIds });
+        } else {
+          dirty = true;
+          queueSync();
+        }
       }
       if (e.cancelable) e.preventDefault();
       return;
     }
     if (!drawing) return;
     if (drawing.p.length) {
-      recordUndo({ kind: "add", index: doc.strokes.length });
-      doc.strokes.push(drawing);
-      dirty = true;
+      ensureStrokeId(drawing);
+      var committedStroke = drawing;
+      recordUndo({ kind: "add", index: doc.strokes.length, id: committedStroke.id });
+      doc.strokes.push(committedStroke);
       var commitUpdateId = editVersion + 1;
-      liveStrokeCommit(drawing, commitUpdateId);
-      queueSync();
+      liveStrokeCommit(committedStroke, commitUpdateId);
+      if (useOpSync()) {
+        enqueueOp({ op: "add", strokes: [compactStroke(committedStroke, doc.strokes.length - 1)] });
+      } else {
+        dirty = true;
+        queueSync();
+      }
     } else {
       liveStrokeCancel();
     }
@@ -2902,7 +3239,7 @@
       if (eraseAt(xy[0], xy[1])) { erased = true; redraw(); }
       drawing = null; e.preventDefault(); return;
     }
-    drawing = { k: "pen", c: penColor, w: penWidth, p: [xy] };
+    drawing = { id: nextStrokeId(), author: CLIENT_ID, k: "pen", c: penColor, w: penWidth, p: [xy] };
     lastPt = xy;
     liveStrokeStart(drawing);
     e.preventDefault();
@@ -3022,8 +3359,8 @@
 
   function wsUrl() {
     var proto = location.protocol === "https:" ? "wss:" : "ws:";
-    return proto + "//" + location.host + "/ws" +
-      (TOKEN ? "?t=" + encodeURIComponent(TOKEN) : "");
+    return proto + "//" + location.host + "/ws?_c=" + encodeURIComponent(CLIENT_ID) +
+      (TOKEN ? "&t=" + encodeURIComponent(TOKEN) : "");
   }
 
   function connect() {
@@ -3039,11 +3376,19 @@
       httpOnline = true;
       lastWsMessage = Date.now();
       setStatus(locked() ? "电脑鼠标手写中" : "已连接", true);
-      send({ type: "hello", client: CLIENT_ID, device: navigator.userAgent });
+      send({
+        type: "hello",
+        client: CLIENT_ID,
+        device: navigator.userAgent,
+        deviceName: DEVICE_NAME,
+        deviceId: DEVICE_ID,
+        formFactor: FORM_FACTOR
+      });
       if (drawing && activeLiveStroke && !locked()) {
         activeLiveStroke.sentCount = 0;
         liveStrokeFlush(true);
       }
+      if (opQueue.length && !locked()) flushOpQueue();
       if ((dirty || syncQueue.length) && !locked()) syncNow();
     };
     ws.onmessage = function (ev) {
@@ -3276,6 +3621,7 @@
         }
         doc = { w: msz[0], h: msz[1], infinite: true, strokes: [] };
         undo = []; redo = []; dirty = false;
+        remoteLiveStrokes.clear();
         selection = null; selectionDrag = null; navigation = null; navigating = false; mirrorPan = null;
         activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null;
         regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
@@ -3329,11 +3675,15 @@
         }
         var srcDoc = queuedForPage ? queuedForPage.doc
           : ((msg.doc && (!msg.pageId || msg.pageId === expectId)) ? msg.doc : null);
+        var nextScStrokes = srcDoc && Array.isArray(srcDoc.strokes) ? srcDoc.strokes.slice() : [];
+        nextScStrokes = replayPendingOpsOnStrokes(nextScStrokes, expectId, "sidecar");
         doc = {
           w: sz[0], h: sz[1], infinite: true,
-          strokes: srcDoc && Array.isArray(srcDoc.strokes) ? srcDoc.strokes.slice() : []
+          strokes: nextScStrokes
         };
-        undo = penHistory(); redo = []; dirty = false;
+        undo = penHistory(); redo = []; dirty = opQueue.length > 0;
+        remoteLiveStrokes.clear();
+        if (Array.isArray(msg.liveStrokes)) loadInitialLiveStrokes(msg.liveStrokes);
         selection = null; selectionDrag = null; navigation = null; navigating = false; mirrorPan = null;
         activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null;
         regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
@@ -3373,7 +3723,19 @@
       if (sidecarBgRetryTimer) { clearTimeout(sidecarBgRetryTimer); sidecarBgRetryTimer = 0; }
       if (mirrorRetryTimer) { clearTimeout(mirrorRetryTimer); mirrorRetryTimer = 0; }
       if (!pagesEnabled) $("app").classList.remove("whiteboard-pages");
-      if (savedBoardState) {
+      if (peerCount >= 2 && msg.doc && Array.isArray(msg.doc.strokes)) {
+        // 多设备下切回白板/公式时直接同步服务端权威画布并重放本地未落盘操作
+        if (pagesEnabled && pages[pageIndex] && msg.pageId) {
+          pages[pageIndex].id = msg.pageId;
+        }
+        var bStrokes = replayPendingOpsOnStrokes(msg.doc.strokes.slice(), msg.pageId || currentPageId(), "board");
+        doc = { w: msg.doc.w || 1000, h: msg.doc.h || 700, infinite: true, strokes: bStrokes };
+        if (pagesEnabled && pages[pageIndex]) pages[pageIndex].doc = doc;
+        undo = penHistory();
+        redo = [];
+        view = (savedBoardState && savedBoardState.view) || (pagesEnabled && pages[pageIndex] && pages[pageIndex].view) || { x: 0, y: 0, scale: 0 };
+        savedBoardState = null;
+      } else if (savedBoardState) {
         doc = savedBoardState.doc;
         undo = savedBoardState.undo;
         redo = savedBoardState.redo;
@@ -3385,7 +3747,9 @@
         redo = pages[pageIndex].redo || [];
         view = pages[pageIndex].view || { x: 0, y: 0, scale: 0 };
       }
-      dirty = false;
+      dirty = opQueue.length > 0;
+      remoteLiveStrokes.clear();
+      if (Array.isArray(msg.liveStrokes)) loadInitialLiveStrokes(msg.liveStrokes);
       selection = null; selectionDrag = null; navigation = null; navigating = false;
       activeTouchId = null; activeTouchIsStylus = false; activePenPointerId = null;
       regionRecogMode = false; regionDrag = null; pendingRegionDoc = null; updateRegionRecogUI();
@@ -3402,71 +3766,145 @@
     return false;
   }
 
-  // 只有「电脑端清空」「电脑端重启过」或「本地空白而电脑有内容」时才采纳
+  // 只有「电脑端清空」「电脑端重启过」「多设备权威同步」或「本地空白而电脑有内容」时才采纳
   // 服务端文档。其它情况一律保留手机本地笔迹 —— 这是修掉
   // 「写一笔下一秒被清空」的关键。
   function maybeAdoptServerDoc(msg) {
     if (isMirrorScene()) return false;
     var adopted = false;
     var paged = pagesEnabled || isSidecar();
+    var multiBoardSwitch = (peerCount >= 2 && !isSidecar() && pagesEnabled && msg.pageId && msg.pageId !== currentPageId() && msg.doc && Array.isArray(msg.doc.strokes));
+    if (multiBoardSwitch) {
+      // 多设备协同下另一台设备在白板翻页或创建权威页：同步切到同一页
+      if (pages[pageIndex]) pages[pageIndex].id = msg.pageId;
+      var swStrokes = replayPendingOpsOnStrokes(msg.doc.strokes.slice(), msg.pageId, "board");
+      doc = { w: msg.doc.w || doc.w, h: msg.doc.h || doc.h, infinite: true, strokes: swStrokes };
+      if (pages[pageIndex]) pages[pageIndex].doc = doc;
+      undo = penHistory(); redo = [];
+      remoteLiveStrokes.clear();
+      if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+      invalidateStaticCache();
+      relayout(); scheduleRedraw(); updatePages();
+      saveLocalPageDebounced(500);
+      return true;
+    }
     if (paged && msg.pageId && msg.pageId !== currentPageId()) return false;
-    // 1) 电脑端主动清空或置入后局部移除已识别笔迹：手机端同步采纳服务端剩余笔迹
+    // 1) 电脑端主动清空、另一台设备清空、或置入后局部移除已识别笔迹：采纳服务端剩余笔迹并重放未落盘新操作
     if (typeof msg.clearedSeq === "number" && msg.clearedSeq > serverCleared) {
-      var hasDoc = !!(msg.doc && Array.isArray(msg.doc.strokes));
-      var isExplicitClear = msg.cleared === true || msg.strokes === 0;
-      if (!hasDoc && !isExplicitClear) {
-        poll();
-        return adopted;
-      }
-      serverCleared = msg.clearedSeq;
-      var curPid = currentPageId();
-      for (var qi = syncQueue.length - 1; qi >= 0; qi--) {
-        if ((!curPid || syncQueue[qi].pageId === curPid) && (syncQueue[qi].clearedSeq || 0) < serverCleared) {
-          syncQueue.splice(qi, 1);
+      var curScCheck = isSidecar() ? "sidecar" : "board";
+      if (msg.clearedScene && msg.clearedScene !== curScCheck) {
+        serverCleared = msg.clearedSeq;
+      } else {
+        var hasDoc = !!(msg.doc && Array.isArray(msg.doc.strokes));
+        var isExplicitClear = msg.cleared === true || msg.strokes === 0;
+        if (!hasDoc && !isExplicitClear) {
+          poll();
+          return adopted;
+        }
+        serverCleared = msg.clearedSeq;
+        var curPid = currentPageId();
+        for (var qi = syncQueue.length - 1; qi >= 0; qi--) {
+          if ((!curPid || syncQueue[qi].pageId === curPid) && (syncQueue[qi].clearedSeq || 0) < serverCleared) {
+            syncQueue.splice(qi, 1);
+          }
+        }
+        var curSc = curScCheck;
+        var baseStrokes = hasDoc ? msg.doc.strokes.slice() : [];
+        var mergedAfterClear = replayPendingOpsOnStrokes(baseStrokes, curPid, curSc);
+        var nextDoc = {
+          w: (hasDoc && msg.doc.w) || doc.w,
+          h: (hasDoc && msg.doc.h) || doc.h,
+          infinite: true,
+          strokes: mergedAfterClear
+        };
+        if (doc.strokes.length || nextDoc.strokes.length || dirty || drawing || inputDown) {
+          if (!drawing) {
+            liveStrokeCancel();
+            lastPt = null;
+            pendingRecognition = ""; pendingRegionDoc = null;
+            adopt(nextDoc, true);
+          } else {
+            // 正在落笔时收到清空/局部置入：平滑替换底层 doc.strokes，不中断手头正在画的新一笔
+            doc = nextDoc;
+            if (pagesEnabled && !isSidecar() && pages[pageIndex]) pages[pageIndex].doc = doc;
+            undo = penHistory(); redo = [];
+            invalidateStaticCache();
+            scheduleRedraw();
+          }
+          remoteLiveStrokes.clear();
+          adopted = true;
         }
       }
-      var nextDoc = hasDoc
-        ? { w: msg.doc.w || doc.w, h: msg.doc.h || doc.h, infinite: true, strokes: msg.doc.strokes.slice() }
-        : { w: doc.w, h: doc.h, infinite: true, strokes: [] };
-      if (doc.strokes.length || nextDoc.strokes.length || dirty || drawing || inputDown) {
-        liveStrokeCancel();
-        drawing = null; lastPt = null; editVersion++;
-        pendingRecognition = ""; pendingRegionDoc = null;
-        adopt(nextDoc);
-        adopted = true;
-      }
     }
-    // 多页白板内容以手机本地记录为准；无界草稿本在本地空白且未改动时可接管电脑端已有笔迹。
-    if (pagesEnabled && !isSidecar()) return adopted;
-    if (!msg.doc) return adopted;
+    if (!msg.doc || !Array.isArray(msg.doc.strokes)) return adopted;
     // 电脑端鼠标手写中：服务端那份「手机画布」谁也没在写，不采纳、不回推，
     // 免得暂停期间把本地内容换掉或覆盖掉
     if (locked()) return adopted;
+    // 2) 多设备协同（含重连/HTTP轮询补帧）：若服务端 opSeq 或 rev 领先，合并服务端权威画布 + 本地未确认 opQueue
+    var peerUpdated = (
+      peerCount >= 2
+      && (msg.hello === true
+          || (typeof msg.opSeq === "number" && msg.opSeq > serverOpSeq)
+          || (typeof msg.rev === "number" && msg.rev > serverRev))
+    );
+    if (peerUpdated && !(inputDown && eraser && eraseUndo.length) && !(selectionDrag && selectionDrag.kind === "move")) {
+      var curPidM = currentPageId();
+      var curScM = isSidecar() ? "sidecar" : "board";
+      var mergedStrokes = replayPendingOpsOnStrokes(msg.doc.strokes.slice(), curPidM, curScM);
+      var sameStrokes = (mergedStrokes.length === doc.strokes.length);
+      if (sameStrokes) {
+        for (var si = 0; si < mergedStrokes.length; si++) {
+          var a = mergedStrokes[si], b = doc.strokes[si];
+          if (!a || !b || (a.id || "") !== (b.id || "") || (a.p ? a.p.length : 0) !== (b.p ? b.p.length : 0)) {
+            sameStrokes = false;
+            break;
+          }
+          if (a.p && a.p.length && (a.p[0][0] !== b.p[0][0] || a.p[0][1] !== b.p[0][1])) {
+            sameStrokes = false;
+            break;
+          }
+        }
+      }
+      if (sameStrokes) return adopted;
+      doc = { w: msg.doc.w || doc.w, h: msg.doc.h || doc.h, infinite: true, strokes: mergedStrokes };
+      if (pagesEnabled && !isSidecar() && pages[pageIndex]) pages[pageIndex].doc = doc;
+      if (!drawing) {
+        selection = null;
+      }
+      if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
+      invalidateStaticCache();
+      scheduleRedraw();
+      saveLocalPageDebounced(600);
+      return true;
+    }
+    // 单设备多页白板内容以手机本地记录为准；无界草稿本在本地空白且未改动时可接管电脑端已有笔迹。
+    if (pagesEnabled && !isSidecar()) return adopted;
     var sessionChanged = (serverSession !== null &&
                           msg.session && msg.session !== serverSession);
     var localN = doc.strokes ? doc.strokes.length : 0;
     var serverN = (msg.doc.strokes || []).length;
     if (serverN === 0) return adopted;               // 服务端空：不动本地
-    if (localN === 0 && !dirty && !drawing && !inputDown && !navigating) { // 不覆盖本地临时擦除或未确认的清空/撤销
+    if (localN === 0 && !dirty && !opQueue.length && !drawing && !inputDown && !navigating) { // 不覆盖本地临时擦除或未确认的清空/撤销
       adopt(msg.doc);
       return true;
     }
-    if (sessionChanged && !dirty && !drawing && !inputDown && !navigating) { // 电脑端重启过
+    if (sessionChanged && !dirty && !opQueue.length && !drawing && !inputDown && !navigating) { // 电脑端重启过
       adopt(msg.doc);
       return true;
     }
     return adopted;
   }
 
-  function adopt(newDoc) {
+  function adopt(newDoc, keepPendingFlag) {
     if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
     invalidateStaticCache();
     cancelPreview(); selection = null; navigation = null; navigating = false;
     pageTouchBlocked = touchActive;
     doc = newDoc;
+    if (pagesEnabled && !isSidecar() && pages[pageIndex]) pages[pageIndex].doc = doc;
     redo = [];
     undo = penHistory();
-    dirty = false;       // 采纳的是服务端那一版，本地没有待同步的修改了
+    dirty = keepPendingFlag ? (opQueue.length > 0) : false;
     if (isSidecar()) { if (!view.scale) fitSidecarView(); }
     else fitDocToCanvas();
     relayout();
@@ -3478,8 +3916,20 @@
     if (msg.protocol && PROTOCOL && msg.protocol !== PROTOCOL) {
       toast("网页版本过旧，请刷新页面");
     }
+    if (msg.type === "identify") {
+      showIdentifyFlash(msg.label, msg.isExtendedTarget);
+      return;
+    }
     if (msg.type === "pc_cursor") {
       applyPcCursorMsg(msg);
+      return;
+    }
+    if (msg.type === "live") {
+      applyRemoteLiveMsg(msg);
+      return;
+    }
+    if (msg.type === "op") {
+      applyRemoteOp(msg);
       return;
     }
     if (msg.type !== "state") {
@@ -3501,13 +3951,19 @@
       if (msg.seq < serverSeq) return;
       serverSeq = msg.seq;
     }
+    if (typeof msg.isExtendedTarget === "boolean") isExtendedTarget = msg.isExtendedTarget;
+    if (typeof msg.peerCount === "number") peerCount = msg.peerCount;
+    if (typeof msg.deviceLabel === "string" && msg.deviceLabel) deviceLabel = msg.deviceLabel;
+    updateDeviceRoleBadge();
     // 电脑端可能刚切换了输入模式
     if (msg.mode !== undefined) applyMode(msg.mode);
     var switchedScene = applySceneAndSidecar(msg);
     // 采纳服务端文档（受严格条件限制）
     if (!switchedScene) maybeAdoptServerDoc(msg);
+    if (Array.isArray(msg.liveStrokes)) loadInitialLiveStrokes(msg.liveStrokes);
     if (msg.session) serverSession = msg.session;
     if (typeof msg.rev === "number" && msg.rev > serverRev) serverRev = msg.rev;
+    if (typeof msg.opSeq === "number" && msg.opSeq > serverOpSeq) serverOpSeq = msg.opSeq;
     if (typeof msg.clearedSeq === "number" && (switchedScene || msg.clearedSeq <= serverCleared)) {
       serverCleared = msg.clearedSeq;
     }
@@ -3564,7 +4020,8 @@
     return out;
   }
 
-  var serverCapabilities = { incrementalUpdate: false, partialMerge: false };
+  var serverCapabilities = { incrementalUpdate: false, partialMerge: false, multiDevice: false, opSync: false };
+  function useOpSync() { return !!serverCapabilities.opSync; }
   var lastAckedPageId = "";
   var lastAckedRev = -1;
   var lastAckedCount = 0;
@@ -3582,7 +4039,229 @@
 
   function compactStroke(s, index) {
     var points = selectionDrag && selectionDrag.kind === "move" && selectionDrag.originalByIndex[index] || s.p;
-    return { k: s.k, c: s.c || "#111111", w: s.w, p: roundedStrokePoints(s, points) };
+    var out = { k: s.k, c: s.c || "#111111", w: s.w, p: roundedStrokePoints(s, points) };
+    if (s.id) out.id = s.id;
+    if (s.author) out.author = s.author;
+    return out;
+  }
+
+  // ---------- 多设备原子协同操作队列（/api/op）与远端操作应用 ----------
+  function replayPendingOpsOnStrokes(baseStrokes, targetPid, targetScene) {
+    var list = Array.isArray(baseStrokes) ? baseStrokes.slice() : [];
+    if (!opQueue.length) return list;
+    for (var qi = 0; qi < opQueue.length; qi++) {
+      var item = opQueue[qi];
+      if (!item || item.scene !== targetScene) continue;
+      if (targetPid && item.pageId && item.pageId !== targetPid) continue;
+      if (item.op === "clear") {
+        list = [];
+      } else if (item.op === "add" && Array.isArray(item.strokes)) {
+        var have = Object.create(null);
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] && list[i].id) have[list[i].id] = true;
+        }
+        for (var j = 0; j < item.strokes.length; j++) {
+          var st = item.strokes[j];
+          if (st && st.id && have[st.id]) continue;
+          if (st && st.id) have[st.id] = true;
+          list.push(st);
+        }
+      } else if (item.op === "delete" && Array.isArray(item.ids)) {
+        var del = Object.create(null);
+        for (var d = 0; d < item.ids.length; d++) del[item.ids[d]] = true;
+        list = list.filter(function (s) { return !(s && s.id && del[s.id]); });
+      } else if (item.op === "move" && Array.isArray(item.ids)) {
+        var mv = Object.create(null);
+        for (var m = 0; m < item.ids.length; m++) mv[item.ids[m]] = true;
+        var dx = Number(item.dx) || 0, dy = Number(item.dy) || 0;
+        list = list.map(function (s) {
+          if (!s || !s.id || !mv[s.id] || !Array.isArray(s.p)) return s;
+          return {
+            id: s.id, author: s.author, k: s.k, c: s.c, w: s.w,
+            p: s.p.map(function (pt) { return [Math.round((pt[0] + dx) * 100) / 100, Math.round((pt[1] + dy) * 100) / 100]; })
+          };
+        });
+      }
+    }
+    return list;
+  }
+
+  function enqueueOp(spec) {
+    if (!spec || !spec.op) return;
+    var opId = ++editVersion;
+    var sc = isSidecar() ? "sidecar" : "board";
+    var pid = (pagesEnabled || isSidecar()) ? currentPageId() : "";
+    var item = Object.assign({
+      client: CLIENT_ID,
+      opId: opId,
+      scene: sc,
+      pageId: pid,
+      sidecarPage: isSidecar() ? sidecarPage : 0,
+      docSize: [doc.w, doc.h],
+      clearedSeq: serverCleared
+    }, spec);
+    opQueue.push(item);
+    dirty = true;
+    saveLocalPageDebounced(450);
+    if (!locked()) flushOpQueue();
+  }
+
+  function flushOpQueue() {
+    if (opRetryTimer) { clearTimeout(opRetryTimer); opRetryTimer = 0; }
+    if (locked() || opSending || !opQueue.length) return;
+    opSending = true;
+    // 若队首连续多条同页 add 排队中（高速连续落笔），自动合并为单次请求进一步提速
+    var item = opQueue[0];
+    var batchCount = 1;
+    if (item.op === "add" && !item.restore) {
+      var mergedStrokes = (item.strokes || []).slice();
+      var lastOpId = item.opId;
+      while (batchCount < opQueue.length && batchCount < 16) {
+        var nxt = opQueue[batchCount];
+        if (!nxt || nxt.op !== "add" || nxt.restore || nxt.scene !== item.scene || nxt.pageId !== item.pageId) break;
+        if (Array.isArray(nxt.strokes)) mergedStrokes = mergedStrokes.concat(nxt.strokes);
+        lastOpId = nxt.opId;
+        batchCount++;
+      }
+      if (batchCount > 1) {
+        item = Object.assign({}, item, { strokes: mergedStrokes, opId: lastOpId });
+      }
+    }
+    api("/api/op", item, function (status, data) {
+      opSending = false;
+      if (status === 200 && data && data.ok) {
+        syncError = "";
+        if (typeof data.rev === "number" && data.rev > serverRev) serverRev = data.rev;
+        if (typeof data.opSeq === "number" && data.opSeq > serverOpSeq) serverOpSeq = data.opSeq;
+        if (typeof data.clearedSeq === "number" && data.clearedSeq > serverCleared) serverCleared = data.clearedSeq;
+        if (data.accepted === false && data.mode === "pc") {
+          handleMessage(Object.assign({ type: "state" }, data));
+        } else {
+          opQueue.splice(0, batchCount);
+          if (data.pageId && !isSidecar() && pagesEnabled && pages[pageIndex] && pages[pageIndex].id !== data.pageId && peerCount >= 2) {
+            pages[pageIndex].id = data.pageId;
+          }
+          if (!opQueue.length && !syncQueue.length) dirty = false;
+          if (!dirty && pendingRecognition === currentPageId() && pendingRecognition) {
+            var queuedRegion = pendingRegionDoc;
+            pendingRecognition = ""; pendingRegionDoc = null;
+            requestRecognition(queuedRegion);
+          }
+        }
+        setStatus(locked() ? "电脑鼠标手写中" : (dirty || opQueue.length || syncQueue.length) ? "正在同步…" : "已同步", true);
+        if (opQueue.length && !locked()) flushOpQueue();
+      } else if (status >= 400 && status < 500) {
+        opQueue.splice(0, batchCount);
+        syncError = data && data.error ? data.error : "同步失败";
+        setStatus(syncError, false);
+        if (opQueue.length && !locked()) flushOpQueue();
+      } else {
+        syncError = data && data.error ? data.error : "连接中断，笔迹保留，正在重试…";
+        setStatus(syncError, false);
+        if (!opRetryTimer && !locked()) {
+          opRetryTimer = setTimeout(function () { opRetryTimer = 0; flushOpQueue(); }, 1500);
+        }
+      }
+    });
+  }
+
+  function applyRemoteOp(msg) {
+    if (!msg || isMirrorScene()) return;
+    var sender = String(msg.client || "");
+    if (sender && sender === CLIENT_ID) return;
+    var curSc = isSidecar() ? "sidecar" : "board";
+    if (msg.scene && msg.scene !== curSc) return;
+    if (curSc === "sidecar" && msg.sidecarPage && msg.sidecarPage !== sidecarPage) return;
+    if (typeof msg.rev === "number" && msg.rev > serverRev) serverRev = msg.rev;
+    if (typeof msg.opSeq === "number" && msg.opSeq > serverOpSeq) serverOpSeq = msg.opSeq;
+    var op = msg.op;
+
+    if (op === "add" && Array.isArray(msg.strokes) && msg.strokes.length) {
+      var have = Object.create(null);
+      for (var i = 0; i < doc.strokes.length; i++) {
+        if (doc.strokes[i] && doc.strokes[i].id) have[doc.strokes[i].id] = true;
+      }
+      var addedIds = [];
+      var addedCount = 0;
+      for (var j = 0; j < msg.strokes.length; j++) {
+        var st = msg.strokes[j];
+        if (!st || !Array.isArray(st.p) || !st.p.length) continue;
+        if (st.id && have[st.id]) continue;
+        if (st.id) { have[st.id] = true; addedIds.push(st.id); }
+        doc.strokes.push(st);
+        addedCount++;
+      }
+      if (addedIds.length) clearRemoteLiveByFilter({ client: sender, strokeIds: addedIds });
+      if (typeof msg.opId === "number") clearRemoteLiveByFilter({ client: sender, maxUpdateId: msg.opId });
+      if (addedCount > 1) invalidateStaticCache();
+      if (addedCount > 0) {
+        scheduleRedraw();
+        saveLocalPageDebounced(600);
+      }
+      return;
+    }
+
+    if (op === "delete" && Array.isArray(msg.ids) && msg.ids.length) {
+      var delSet = Object.create(null);
+      for (var d = 0; d < msg.ids.length; d++) delSet[msg.ids[d]] = true;
+      var selectedIds = null;
+      if (selection && Array.isArray(selection.indices) && selection.indices.length) {
+        selectedIds = Object.create(null);
+        selection.indices.forEach(function (idx) {
+          if (doc.strokes[idx] && doc.strokes[idx].id) selectedIds[doc.strokes[idx].id] = true;
+        });
+      }
+      var beforeLen = doc.strokes.length;
+      doc.strokes = doc.strokes.filter(function (s) { return !(s && s.id && delSet[s.id]); });
+      if (doc.strokes.length !== beforeLen) {
+        if (pagesEnabled && !isSidecar() && pages[pageIndex]) pages[pageIndex].doc = doc;
+        if (selectedIds) {
+          var newIdx = [];
+          doc.strokes.forEach(function (s, idx) { if (s && s.id && selectedIds[s.id]) newIdx.push(idx); });
+          selection = newIdx.length
+            ? { indices: newIdx, path: selection.path, bounds: boundsOf(newIdx.map(function (idx) { return doc.strokes[idx]; }), 8 * dpr / scale) }
+            : null;
+          if (!selection) selectionDrag = null;
+        }
+        invalidateStaticCache();
+        scheduleRedraw();
+        saveLocalPageDebounced(600);
+      }
+      return;
+    }
+
+    if (op === "move" && Array.isArray(msg.ids) && msg.ids.length) {
+      var mvSet = Object.create(null);
+      for (var m = 0; m < msg.ids.length; m++) mvSet[msg.ids[m]] = true;
+      var dx = Number(msg.dx) || 0, dy = Number(msg.dy) || 0;
+      var movedAny = false;
+      for (var k = 0; k < doc.strokes.length; k++) {
+        var ms = doc.strokes[k];
+        if (!ms || !ms.id || !mvSet[ms.id] || !Array.isArray(ms.p)) continue;
+        ms.p = ms.p.map(function (pt) { return [Math.round((pt[0] + dx) * 100) / 100, Math.round((pt[1] + dy) * 100) / 100]; });
+        ms._bbox = null;
+        ms._rpSrc = null;
+        movedAny = true;
+      }
+      if (movedAny) {
+        invalidateStaticCache();
+        scheduleRedraw();
+        saveLocalPageDebounced(600);
+      }
+      return;
+    }
+
+    if (op === "clear") {
+      if (typeof msg.clearedSeq === "number" && msg.clearedSeq > serverCleared) serverCleared = msg.clearedSeq;
+      doc.strokes = [];
+      if (pagesEnabled && !isSidecar() && pages[pageIndex]) pages[pageIndex].doc = doc;
+      remoteLiveStrokes.clear();
+      selection = null; selectionDrag = null;
+      undo = []; redo = [];
+      invalidateStaticCache();
+      scheduleRedraw();
+      saveLocalPageDebounced(600);
+    }
   }
 
   function compactDoc() {
@@ -3802,7 +4481,7 @@
 
   // ---------- UI 状态 ----------
   function setStatus(text, online) {
-    if ((dirty || syncQueue.length) && !locked() && !busy) { text = syncError || '正在同步…'; online = !syncError && online; }
+    if ((dirty || syncQueue.length || opQueue.length) && !locked() && !busy) { text = syncError || '正在同步…'; online = !syncError && online; }
     $("status").textContent = text;
     $("dot").className = online ? "on" : "";
     updateToolsToggle();
@@ -3883,11 +4562,12 @@
     if (busy || locked()) return;
     if (!doc.strokes.length) return;
     if (regionDoc && (!regionDoc.strokes || !regionDoc.strokes.length)) return;
-    if ((pagesEnabled || isSidecar()) && dirty) {
+    if ((pagesEnabled || isSidecar()) && (dirty || opQueue.length)) {
       pendingRecognition = currentPageId();
       pendingRegionDoc = regionDoc || null;
       updateButtons();
-      syncNow();
+      if (opQueue.length) flushOpQueue();
+      else syncNow();
       return;
     }
     requestRecognition(regionDoc || null);
@@ -3948,23 +4628,94 @@
     if (busy || locked() || (!doc.strokes.length && !undo.length)) return;
     onUp({ type: "touchcancel", cancelable: false });
     selection = null;
-    var entry = undo.pop();
     if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
-    invalidateStaticCache();
-    if (!entry) { redo.push(doc.strokes.pop()); }
-    else if (entry.kind === "add") redo.push(doc.strokes.splice(entry.index, 1)[0]);
-    else if (entry.kind === "erase") {
-      for (var i = entry.removed.length - 1; i >= 0; i--) doc.strokes.splice(entry.removed[i].index, 0, entry.removed[i].stroke);
-    } else if (entry.kind === "move") {
-      entry.indices.forEach(function (index) {
-        doc.strokes[index].p = doc.strokes[index].p.map(function (p) { return [p[0] - entry.dx, p[1] - entry.dy]; });
-        doc.strokes[index]._bbox = null;
-      });
+    var opSpec = null;
+    var mutated = false;
+    while (undo.length) {
+      var entry = undo.pop();
+      if (entry.kind === "add") {
+        var idx = entry.id ? findStrokeIndexById(entry.id) : (entry.index >= 0 && entry.index < doc.strokes.length ? entry.index : -1);
+        if (idx < 0) continue; // 该笔已被他人擦除或置入，跳过继续撤销自己的上一笔
+        var removedSt = doc.strokes.splice(idx, 1)[0];
+        if (removedSt) {
+          redo.push(removedSt);
+          mutated = true;
+          if (removedSt.id) opSpec = { op: "delete", ids: [removedSt.id] };
+          break;
+        }
+      } else if (entry.kind === "erase") {
+        var restored = [];
+        var have = Object.create(null);
+        for (var h = 0; h < doc.strokes.length; h++) {
+          if (doc.strokes[h] && doc.strokes[h].id) have[doc.strokes[h].id] = true;
+        }
+        for (var i = entry.removed.length - 1; i >= 0; i--) {
+          var rec = entry.removed[i];
+          var st = rec && rec.stroke;
+          if (!st) continue;
+          ensureStrokeId(st);
+          if (have[st.id]) continue;
+          have[st.id] = true;
+          var insertAt = Math.max(0, Math.min(doc.strokes.length, rec.index));
+          doc.strokes.splice(insertAt, 0, st);
+          restored.push(compactStroke(st, insertAt));
+        }
+        if (restored.length) {
+          mutated = true;
+          opSpec = { op: "add", restore: true, strokes: restored };
+          break;
+        }
+      } else if (entry.kind === "move") {
+        var movedIds = [];
+        var targetIds = Array.isArray(entry.ids) && entry.ids.length ? entry.ids : null;
+        if (targetIds) {
+          for (var ti = 0; ti < targetIds.length; ti++) {
+            var mi = findStrokeIndexById(targetIds[ti]);
+            if (mi >= 0) {
+              doc.strokes[mi].p = doc.strokes[mi].p.map(function (p) { return [p[0] - entry.dx, p[1] - entry.dy]; });
+              doc.strokes[mi]._bbox = null;
+              doc.strokes[mi]._rpSrc = null;
+              movedIds.push(targetIds[ti]);
+            }
+          }
+        } else if (Array.isArray(entry.indices)) {
+          entry.indices.forEach(function (index) {
+            if (doc.strokes[index]) {
+              doc.strokes[index].p = doc.strokes[index].p.map(function (p) { return [p[0] - entry.dx, p[1] - entry.dy]; });
+              doc.strokes[index]._bbox = null;
+              doc.strokes[index]._rpSrc = null;
+              if (doc.strokes[index].id) movedIds.push(doc.strokes[index].id);
+            }
+          });
+        }
+        if (movedIds.length) {
+          mutated = true;
+          opSpec = { op: "move", ids: movedIds, dx: -entry.dx, dy: -entry.dy };
+          break;
+        }
+      }
     }
+    if (!mutated && peerCount < 2 && doc.strokes.length) {
+      var lastPop = doc.strokes.pop();
+      if (lastPop) {
+        redo.push(lastPop);
+        mutated = true;
+        if (lastPop.id) opSpec = { op: "delete", ids: [lastPop.id] };
+      }
+    }
+    if (!mutated) {
+      updateButtons();
+      return;
+    }
+    invalidateStaticCache();
     liveStrokeClearPage();
-    dirty = true;
     redraw();
-    queueSync();
+    if (useOpSync() && opSpec) {
+      enqueueOp(opSpec);
+    } else {
+      dirty = true;
+      queueSync();
+    }
   };
 
   $("clearBtn").onclick = $("fullscreenClearBtn").onclick = function () {
@@ -3977,14 +4728,19 @@
     doc.strokes = [];
     if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
     invalidateStaticCache();
+    remoteLiveStrokes.clear();
     redo = [];
     undo = [];
     liveStrokeClearPage();
-    dirty = true;
     lastLatex = "";
     $("err").className = "";
     redraw();
-    queueSync();
+    if (useOpSync()) {
+      enqueueOp({ op: "clear" });
+    } else {
+      dirty = true;
+      queueSync();
+    }
   };
 
   function updateEraserButtons() {
@@ -4216,12 +4972,18 @@
     get rev() { return serverRev; },
     get session() { return serverSession; },
     get client() { return CLIENT_ID; },
+    get deviceId() { return DEVICE_ID; },
+    get deviceLabel() { return deviceLabel; },
+    get isExtendedTarget() { return isExtendedTarget; },
+    get peerCount() { return peerCount; },
     get size() { return [doc.w, doc.h]; },
     get connected() { return !!(ws && wsReady); },
     get httpOnline() { return httpOnline; },
     get busy() { return busy; },
     get latex() { return lastLatex; },
-    get dirty() { return dirty || syncQueue.length > 0; },
+    get dirty() { return dirty || syncQueue.length > 0 || opQueue.length > 0; },
+    get opQueueLen() { return opQueue.length; },
+    get remoteLiveCount() { return remoteLiveStrokes.size; },
     get eraser() { return eraser; },
     get penWidth() { return penWidth; },
     get selecting() { return selecting; },
@@ -4273,8 +5035,11 @@
       cancelPreview(); selection = null; doc.strokes = []; undo = []; redo = [];
       if (typeof resetIncrementalAnchor === "function") resetIncrementalAnchor();
       invalidateStaticCache();
+      remoteLiveStrokes.clear();
       liveStrokeClearPage();
-      dirty = true; redraw(); queueSync();
+      redraw();
+      if (useOpSync()) enqueueOp({ op: "clear" });
+      else { dirty = true; queueSync(); }
     }
   };
 
@@ -4314,7 +5079,14 @@
     document.addEventListener("dblclick", function (e) { e.preventDefault(); });
 
     var helloPage = currentPageId(), helloEdit = editVersion;
-    api("/api/hello", { device: navigator.userAgent, client: CLIENT_ID, bgMode: "url" },
+    api("/api/hello", {
+      device: navigator.userAgent,
+      deviceName: DEVICE_NAME,
+      deviceId: DEVICE_ID,
+      formFactor: FORM_FACTOR,
+      client: CLIENT_ID,
+      bgMode: "url"
+    },
         function (status, data) {
       if (status === 200 && data) {
         if (data.protocol && PROTOCOL && data.protocol !== PROTOCOL) {
@@ -4323,21 +5095,36 @@
         if (data.capabilities && typeof data.capabilities === "object") {
           serverCapabilities.incrementalUpdate = !!data.capabilities.incrementalUpdate;
           serverCapabilities.partialMerge = !!data.capabilities.partialMerge;
+          serverCapabilities.multiDevice = !!data.capabilities.multiDevice;
+          serverCapabilities.opSync = !!data.capabilities.opSync;
         }
         if (data.mode !== undefined) applyMode(data.mode);
         if (data.session) serverSession = data.session;
         if (typeof data.rev === "number") serverRev = data.rev;
         var helloState = data.state || data;
+        if (typeof helloState.opSeq === "number") serverOpSeq = helloState.opSeq;
+        if (typeof helloState.isExtendedTarget === "boolean") isExtendedTarget = helloState.isExtendedTarget;
+        if (typeof helloState.peerCount === "number") peerCount = helloState.peerCount;
+        if (typeof helloState.deviceLabel === "string" && helloState.deviceLabel) deviceLabel = helloState.deviceLabel;
+        updateDeviceRoleBadge();
         if (typeof helloState.seq === "number") serverSeq = helloState.seq;
         var switchedOnHello = applySceneAndSidecar(helloState);
-        if (!switchedOnHello && pagesEnabled && restoredPages) maybeAdoptServerDoc(helloState);
-        if (typeof helloState.clearedSeq === "number") serverCleared = helloState.clearedSeq;
-        // 刷新页面后：本地为空而电脑上还有内容 -> 接过来继续写
-        if (!switchedOnHello && (!pagesEnabled || (!restoredPages && pages.length === 1 && currentPageId() === helloPage && editVersion === helloEdit)) && data.doc && (data.doc.strokes || []).length && !doc.strokes.length
-            && !locked()) {
-          if (pagesEnabled && data.state && data.state.pageId) pages[pageIndex].id = data.state.pageId;
-          adopt(data.doc);
+        if (!switchedOnHello && peerCount >= 2 && !isSidecar() && !isMirrorScene() && data.doc && Array.isArray(data.doc.strokes) && !locked()) {
+          // 多设备协同加入白板/公式页：直接接入服务端共享页与已有笔迹，绝不用旧本地草稿覆盖他人
+          if (pagesEnabled && pages[pageIndex] && helloState.pageId) pages[pageIndex].id = helloState.pageId;
+          adopt({ w: data.doc.w || doc.w, h: data.doc.h || doc.h, infinite: true, strokes: data.doc.strokes.slice() });
+        } else {
+          if (!switchedOnHello && pagesEnabled && restoredPages) maybeAdoptServerDoc(helloState);
+          if (typeof helloState.clearedSeq === "number") serverCleared = helloState.clearedSeq;
+          // 刷新页面后：本地为空而电脑上还有内容 -> 接过来继续写
+          if (!switchedOnHello && (!pagesEnabled || (!restoredPages && pages.length === 1 && currentPageId() === helloPage && editVersion === helloEdit)) && data.doc && (data.doc.strokes || []).length && !doc.strokes.length
+              && !locked()) {
+            if (pagesEnabled && data.state && data.state.pageId) pages[pageIndex].id = data.state.pageId;
+            adopt(data.doc);
+          }
         }
+        if (typeof helloState.clearedSeq === "number") serverCleared = helloState.clearedSeq;
+        if (Array.isArray(helloState.liveStrokes)) loadInitialLiveStrokes(helloState.liveStrokes);
         if (data.state) {
           if (data.state.session) serverSession = data.state.session;
           if (data.state.mode !== undefined) applyMode(data.state.mode);
@@ -4352,7 +5139,10 @@
         }
         httpOnline = true;
         setStatus(locked() ? "电脑鼠标手写中" : "已连接", true);
-        if (pagesEnabled && !isSidecar() && !isMirrorScene()) { dirty = true; queueSync(); }
+        if (pagesEnabled && !isSidecar() && !isMirrorScene() && peerCount < 2) {
+          if (useOpSync()) enqueueOp({ op: "replace", switchPage: true, doc: compactDoc() });
+          else { dirty = true; queueSync(); }
+        }
         if (!(ws && wsReady) && !polling) poll(false);
       } else if (status === 403) {
         httpOnline = false;
@@ -4376,7 +5166,8 @@
         // 暂停期间也要轮询：电脑端切回手机手写时得第一时间知道
         poll(false);
       }
-      if ((dirty || syncQueue.length) && !locked()) syncNow();
+      if (opQueue.length && !locked()) flushOpQueue();
+      if ((dirty || syncQueue.length) && !opQueue.length && !locked()) syncNow();
       if (ws && wsReady && now - lastWsMessage > 35000) ws.close();
       if (!ws && !wsUnsupported && (!wsBlocked || now - lastWsRetryAt >= 60000)) connect();
     }, 1500);
@@ -4385,11 +5176,35 @@
       setTimeout(scheduleFit, 250);
     });
     setInterval(function () { if (!document.hidden) send({ type: "ping", t: Date.now() }); }, 8000);
-    function resumeSync() { if (!document.hidden) { poll(true); if (dirty || syncQueue.length) syncNow(); if (!ws && !wsBlocked) connect(); } }
+    function resumeSync() { if (!document.hidden) { poll(true); if (opQueue.length) flushOpQueue(); if (dirty || syncQueue.length) syncNow(); if (!ws && !wsBlocked) connect(); } }
     window.addEventListener('online', resumeSync);
     document.addEventListener('visibilitychange', resumeSync);
+    window.addEventListener("pagehide", function (e) {
+      if (!e.persisted && navigator.sendBeacon) {
+        try {
+          var byeUrl = "/api/bye?_c=" + encodeURIComponent(CLIENT_ID) + (TOKEN ? "&t=" + encodeURIComponent(TOKEN) : "");
+          navigator.sendBeacon(byeUrl, new Blob([JSON.stringify({ client: CLIENT_ID })], { type: "application/json" }));
+        } catch (_) {}
+      }
+    });
     window.addEventListener("beforeunload", function () {
       if (saveLocalTimer) saveLocalPage();
+      if (useOpSync() && opQueue.length && !locked()) {
+        try {
+          if (navigator.sendBeacon) {
+            var opUrl = "/api/op?_c=" + encodeURIComponent(CLIENT_ID) + (TOKEN ? "&t=" + encodeURIComponent(TOKEN) : "");
+            for (var bi = 0; bi < opQueue.length && bi < 8; bi++) {
+              var opStr = JSON.stringify(opQueue[bi]);
+              if (opStr.length < 60000) {
+                navigator.sendBeacon(opUrl, new Blob([opStr], { type: "application/json" }));
+              }
+            }
+            return;
+          }
+        } catch (_) {}
+        flushOpQueue();
+        return;
+      }
       if ((dirty || syncQueue.length) && !locked()) {
         try {
           if (navigator.sendBeacon) {

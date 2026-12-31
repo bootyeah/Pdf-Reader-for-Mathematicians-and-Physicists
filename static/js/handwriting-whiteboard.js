@@ -350,14 +350,16 @@
             },
             change: (data, info) => {
                 const isBoardScene = !data.scene || data.scene === 'board';
-                if (isBoardScene && data.pageId !== undefined && data.pageId !== phonePageId) {
-                    phonePageId = data.pageId;
+                const incomingBoardDoc = isBoardScene ? data.doc : (data.boardDoc || null);
+                const incomingBoardPid = isBoardScene ? data.pageId : data.boardPageId;
+                if (incomingBoardPid !== undefined && incomingBoardPid !== phonePageId && !String(incomingBoardPid).startsWith('sidecar:')) {
+                    phonePageId = incomingBoardPid;
                     clearResult(); status();
                 }
                 if (data.online) connected = true;
                 if (data.online && !wasOnline) { wasOnline = true; pairing(false); }
                 else if (!data.online) { wasOnline = false; }
-                if (isBoardScene && data.doc && data.doc !== board) { board = data.doc; scheduleDraw(); }
+                if (incomingBoardDoc && incomingBoardDoc !== board) { board = incomingBoardDoc; scheduleDraw(); }
                 if (panel.hidden) {
                     // 白板隐藏时不执行无关 DOM 重排，展开时由 phone.start() 立即同步完整 UI
                     const myResultHidden = data.myResult !== undefined
@@ -381,7 +383,8 @@
                 const connEl = $('connection');
                 const connText = connEl?.querySelector('.wb-status-text');
                 if (connText) {
-                    const text = myRecognizing ? '正在识别…' : data.online ? '手机已连接' : connected ? '等待手机重连' : '等待手机扫码';
+                    const onlineLabel = (data.onlineCount >= 2) ? `已连 ${data.onlineCount} 台设备` : '手机已连接';
+                    const text = myRecognizing ? '正在识别…' : data.online ? onlineLabel : connected ? '等待手机重连' : '等待手机扫码';
                     if (connText.textContent !== text) connText.textContent = text;
                     if (connEl && connEl.title !== text) connEl.title = text;
                 }
@@ -465,7 +468,7 @@
             }
         };
         $('copy-image').onclick = copyBoardImage;
-        $('clear').onclick = () => { clearResult(); status(); phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phonePageId }); phone.action('clear'); };
+        $('clear').onclick = () => { clearResult(); status(); phone.clearLocalLiveStrokes?.({ scene: 'board', pageId: phonePageId }); phone.action('clear', { targetScene: 'board' }); };
         $('recognize').onclick = () => {
             if ($('recognize').disabled) return;
             if (wbRecognizing) {

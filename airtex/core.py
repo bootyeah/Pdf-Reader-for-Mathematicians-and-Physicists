@@ -353,6 +353,16 @@ def sanitize_strokes(strokes, max_strokes=50000, max_points=1000000, bounds=None
         color = st.get("c")
         if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             stroke["c"] = color.lower()
+        raw_id = st.get("id")
+        if isinstance(raw_id, str):
+            clean_id = raw_id.strip()[:64]
+            if clean_id:
+                stroke["id"] = clean_id
+        raw_author = st.get("author")
+        if isinstance(raw_author, str):
+            clean_author = raw_author.strip()[:48]
+            if clean_author:
+                stroke["author"] = clean_author
         out.append(stroke)
     return out
 

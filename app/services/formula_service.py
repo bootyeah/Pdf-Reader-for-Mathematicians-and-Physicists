@@ -487,7 +487,7 @@ def phone(body, deepseek=None):
     elif action == 'cancel_recognize':
         app.cancel_recognize()
     elif action == 'clear':
-        app.clear(from_pc=True)
+        app.clear(from_pc=True, target_scene=body.get('targetScene'))
     elif action == 'sidecar_sync':
         app.set_sidecar_state(
             active=bool(body.get('active', True)),
@@ -498,6 +498,8 @@ def phone(body, deepseek=None):
             bg_image=body.get('bgImage'),
             with_pdf=body.get('withPdf') is True,
             initial_doc=body.get('doc'),
+            target_client=str(body.get('targetClient') or ''),
+            target_scope=str(body.get('targetScope') or ''),
         )
     elif action == 'sidecar_clear':
         app.clear_sidecar_page(body.get('page'))
@@ -526,13 +528,22 @@ def phone(body, deepseek=None):
             total_pages=body.get('totalPages', 0),
             available=body.get('available') if isinstance(body.get('available'), list) else None,
             purpose=req_purpose,
+            target_client=str(body.get('targetClient') or ''),
+            target_scope=str(body.get('targetScope') or ''),
         )
     elif action == 'extended_state':
         app.set_extended_state(
             active=body.get('active') if 'active' in body else None,
             view=body.get('view'),
             available=body.get('available') if isinstance(body.get('available'), list) else None,
+            target_client=body.get('targetClient'),
         )
+    elif action == 'set_extended_target':
+        app.set_extended_target(str(body.get('targetClient') or ''))
+    elif action == 'set_client_view':
+        app.set_client_scene(str(body.get('targetClient') or ''), str(body.get('view') or ''))
+    elif action == 'identify_device':
+        app.identify_client(str(body.get('targetClient') or ''))
     elif action == 'pc_cursor':
         app.update_pc_cursor(body.get('cursor') if isinstance(body.get('cursor'), dict) else body)
     elif action != 'state':
@@ -541,6 +552,7 @@ def phone(body, deepseek=None):
         since_rev=body.get('rev'),
         since_bg_rev=app.sidecar_bg_rev,
         since_sidecar_seq=body.get('sidecarDocSeq'),
+        for_pc=True,
     )}
     pairing = _pairing(entry)
     if body.get('pairingRev') != pairing['pairingRev']:
