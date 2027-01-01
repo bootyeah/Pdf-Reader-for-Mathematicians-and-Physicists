@@ -183,9 +183,16 @@ function refreshDetachedArrows(knownMetrics = null) {
             const endPage = anno.end?.pageAnchor?.pageNum || pageNum;
             const annoMinPage = Math.min(pageNum, startPage, endPage);
             const annoMaxPage = Math.max(pageNum, startPage, endPage);
+            let localMinY = Math.min(start.y, end.y);
+            let localMaxY = Math.max(start.y, end.y);
+            if (anno.type === 'brace' && Number.isFinite(anno.depth) && typeof getDirectionalBraceGeometry === 'function') {
+                const geom = getDirectionalBraceGeometry(start.x, start.y, end.x, end.y, anno.depth * w);
+                localMinY = Math.min(localMinY, geom.minY);
+                localMaxY = Math.max(localMaxY, geom.maxY);
+            }
             return (annoMaxPage >= minRetainPage && annoMinPage <= maxRetainPage) || (
-                top + Math.max(start.y, end.y) + padding >= viewTop &&
-                top + Math.min(start.y, end.y) - padding <= viewBottom);
+                top + localMaxY + padding >= viewTop &&
+                top + localMinY - padding <= viewBottom);
         });
 
 
@@ -204,7 +211,7 @@ function refreshDetachedArrows(knownMetrics = null) {
         setPdfStyle(layer, 'top', top + 'px');
         setPdfStyle(layer, 'left', pdfPageLeft(pageNum) + 'px');
         const signature = `${w.toFixed(2)}|${h.toFixed(2)}|${state.scale}|` + visible.map(({ anno, start, end }) =>
-            `${anno.id}:${anno.type}:${anno.color || ''}:${anno.note || ''}:${anno.bubbleOffset?.x ?? 0},${anno.bubbleOffset?.y ?? 0}:${start.x.toFixed(1)},${start.y.toFixed(1)},${end.x.toFixed(1)},${end.y.toFixed(1)}:${anno.thickness || ''}:${anno.localX || ''}:${anno.lineOffset || ''}:${anno.angle ?? ''}`
+            `${anno.id}:${anno.type}:${anno.color || ''}:${anno.note || ''}:${anno.bubbleOffset?.x ?? 0},${anno.bubbleOffset?.y ?? 0}:${start.x.toFixed(1)},${start.y.toFixed(1)},${end.x.toFixed(1)},${end.y.toFixed(1)}:${anno.thickness || ''}:${anno.depth ?? ''}:${anno.localX || ''}:${anno.lineOffset || ''}:${anno.angle ?? ''}`
         ).join(';');
         if (signature === entry.signature) continue;
         layer.style.setProperty('--annotation-page-width', w + 'px');
@@ -214,6 +221,11 @@ function refreshDetachedArrows(knownMetrics = null) {
         for (const { anno, start, end } of visible) {
             minY = Math.min(minY, start.y, end.y);
             maxY = Math.max(maxY, start.y, end.y);
+            if (anno.type === 'brace' && Number.isFinite(anno.depth) && typeof getDirectionalBraceGeometry === 'function') {
+                const geom = getDirectionalBraceGeometry(start.x, start.y, end.x, end.y, anno.depth * w);
+                minY = Math.min(minY, geom.minY);
+                maxY = Math.max(maxY, geom.maxY);
+            }
             appendAnnotationNodes(anno, pageNum, fragment, w, h, state.scale);
         }
         // 纵向覆盖整支箭头，右侧仍服从原有侧翼开关。

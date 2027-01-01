@@ -43,6 +43,45 @@
             }
         }
 
+        function getDirectionalBraceGeometry(x1, y1, x2, y2, depth) {
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            const len = Math.hypot(dx, dy);
+            if (len < 1e-6) {
+                return {
+                    len: 0, ux: 0, uy: 0, nx: 0, ny: 0,
+                    peak: { x: x1, y: y1 },
+                    minX: x1, maxX: x1, minY: y1, maxY: y1
+                };
+            }
+            const ux = dx / len;
+            const uy = dy / len;
+            const nx = -uy;
+            const ny = ux;
+            const halfD = depth / 2;
+            const peak = { x: (x1 + x2) / 2 + depth * nx, y: (y1 + y2) / 2 + depth * ny };
+            const xs = [x1, x2, x1 + halfD * nx, x2 + halfD * nx, peak.x];
+            const ys = [y1, y2, y1 + halfD * ny, y2 + halfD * ny, peak.y];
+            return {
+                len, ux, uy, nx, ny, peak,
+                minX: Math.min(...xs), maxX: Math.max(...xs),
+                minY: Math.min(...ys), maxY: Math.max(...ys)
+            };
+        }
+
+        function getDirectionalBracePath(x1, y1, x2, y2, depth) {
+            const geom = getDirectionalBraceGeometry(x1, y1, x2, y2, depth);
+            if (geom.len < 1e-6) return "";
+            const { len, ux, uy, nx, ny } = geom;
+            const halfD = depth / 2;
+            const p = (u, v) => `${x1 + u * ux + v * nx} ${y1 + u * uy + v * ny}`;
+            return `M ${p(0, 0)} ` +
+                   `Q ${p(0, halfD)} ${p(len / 4, halfD)} ` +
+                   `Q ${p(len / 2, halfD)} ${p(len / 2, depth)} ` +
+                   `Q ${p(len / 2, halfD)} ${p(3 * len / 4, halfD)} ` +
+                   `Q ${p(len, halfD)} ${p(len, 0)}`;
+        }
+
         function getImpliesPath(x1, y1, x2, y2, scale = 1, bidirectional = false) {
             const dx = x2 - x1;
             const dy = y2 - y1;

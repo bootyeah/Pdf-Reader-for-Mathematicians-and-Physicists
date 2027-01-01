@@ -1465,6 +1465,7 @@
             clearTimeout(state.zoomEndTimer);
             state.isZooming = false;
             window.resetPdfHandDrag?.({ resume: false });
+            if (typeof cancelActiveDrawing === 'function') cancelActiveDrawing();
             state.drawingArrow.tempSvgLine?.remove();
             state.drawingArrow = { isDrawing: false, pageNum: 0, pageWrapper: null };
             state.draggingText = { isDragging: false, isPressed: false };

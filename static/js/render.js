@@ -1643,7 +1643,7 @@
             }
             if (list.length) annotationPages.add(pageNum); else annotationPages.delete(pageNum);
             const annoContentKey = `${state.loadToken}|${list.length}|` + list.map(a =>
-                `${a.id}:${a.type}:${a.x ?? ''}:${a.y ?? ''}:${a.width ?? ''}:${a.height ?? ''}:${a.fontSizeScale ?? ''}:${a.size ?? ''}:${a.color ?? ''}:${a.imgH ?? ''}:${a.bubbleOffset?.x ?? ''},${a.bubbleOffset?.y ?? ''}:${a.start?.x ?? ''},${a.start?.y ?? ''},${a.end?.x ?? ''},${a.end?.y ?? ''}:${a.angle ?? ''}:${a.thickness ?? ''}:${a.text ?? ''}\x1f${a.note ?? ''}`
+                `${a.id}:${a.type}:${a.x ?? ''}:${a.y ?? ''}:${a.width ?? ''}:${a.height ?? ''}:${a.fontSizeScale ?? ''}:${a.size ?? ''}:${a.color ?? ''}:${a.imgH ?? ''}:${a.bubbleOffset?.x ?? ''},${a.bubbleOffset?.y ?? ''}:${a.start?.x ?? ''},${a.start?.y ?? ''},${a.end?.x ?? ''},${a.end?.y ?? ''}:${a.angle ?? ''}:${a.thickness ?? ''}:${a.depth ?? ''}:${a.text ?? ''}\x1f${a.note ?? ''}`
             ).join('\x1e');
             if (view.lastSidecarAnnoKey !== annoContentKey) {
                 view.lastSidecarAnnoKey = annoContentKey;
@@ -1790,6 +1790,15 @@
                             ax = absX / w;
                             ay = absY / h;
                         }
+                    }
+                    else if (anno.type === 'brace' && Number.isFinite(anno.depth)) {
+                        const sx = arrow ? arrow.start.x : anno.start.x * w;
+                        const sy = arrow ? arrow.start.y : anno.start.y * h;
+                        const ex = arrow ? arrow.end.x : anno.end.x * w;
+                        const ey = arrow ? arrow.end.y : anno.end.y * h;
+                        const geom = getDirectionalBraceGeometry(sx, sy, ex, ey, anno.depth * w);
+                        ax = geom.peak.x / w;
+                        ay = geom.peak.y / h;
                     }
                     else if (['arrow', 'brace', 'line', 'rect', 'implies', 'equivalence', 'highlight-block'].includes(anno.type)) { 
                         ax = arrow ? arrow.end.x / w : anno.end.x;
@@ -2059,7 +2068,9 @@
                         const { x: x1, y: y1 } = arrow ? arrow.start : { x: anno.start.x * w, y: anno.start.y * h };
                         const { x: x2, y: y2 } = arrow ? arrow.end : { x: anno.end.x * w, y: anno.end.y * h };
                         const path = document.createElementNS(svgNS, "path");
-                        path.setAttribute("d", getBracePath(x1, y1, x2, y2));
+                        path.setAttribute("d", Number.isFinite(anno.depth)
+                            ? getDirectionalBracePath(x1, y1, x2, y2, anno.depth * w)
+                            : getBracePath(x1, y1, x2, y2));
                         path.setAttribute("stroke", color); 
                         path.setAttribute("fill", "none"); 
                         path.setAttribute("stroke-width", strokeWidth);

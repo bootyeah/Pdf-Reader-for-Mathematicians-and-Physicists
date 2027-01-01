@@ -2,11 +2,101 @@
         let pendingWheelZoomSteps = 0;
         let wheelPoint = null;
 
+        const DIRECTIONAL_SNAP_TOOLS = new Set([
+            'highlight-block',
+            'line',
+            'free-parenthesis',
+            'arrow',
+            'implies',
+            'equivalence',
+            'brace'
+        ]);
+        const MULTI_PHASE_DRAWING_TOOLS = new Set([
+            'highlight-block',
+            'free-parenthesis',
+            'brace'
+        ]);
+        let isCtrlKeyPressed = false;
+        let hasDrawingWindowWheelGuard = false;
+
         function cancelPendingWheelZoom() {
             if (wheelZoomRafId) cancelAnimationFrame(wheelZoomRafId);
             wheelZoomRafId = 0;
             pendingWheelZoomSteps = 0;
             wheelPoint = null;
+        }
+
+        function isActiveDirectionalDrawing() {
+            return Boolean(
+                state.drawingArrow?.isDrawing &&
+                DIRECTIONAL_SNAP_TOOLS.has(state.drawingArrow.type)
+            );
+        }
+
+        function applyDirectionalAxisSnap(startX, startY, currentX, currentY, snapEnabled) {
+            if (!snapEnabled) return { x: currentX, y: currentY };
+            const dx = currentX - startX;
+            const dy = currentY - startY;
+            if (Math.abs(dx) >= Math.abs(dy)) {
+                return { x: currentX, y: startY };
+            }
+            return { x: startX, y: currentY };
+        }
+
+        function applyStandaloneContainerWheelScroll(e) {
+            const container = els.container;
+            if (!container) return;
+            if (e.deltaX !== 0 && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+                const hScrollChild = e.target?.closest?.('.katex-display, pre, code');
+                if (hScrollChild && hScrollChild.scrollWidth > hScrollChild.clientWidth) {
+                    const scalePx = e.deltaMode === 1 ? 34 : (e.deltaMode === 2 ? hScrollChild.clientWidth * 0.85 : 1);
+                    hScrollChild.scrollLeft += e.deltaX * scalePx;
+                    return;
+                }
+                const absDelta = Math.abs(e.deltaX);
+                if (absDelta < 5) return;
+                container.scrollLeft += e.deltaX * 1.5;
+                return;
+            }
+            const scalePxY = e.deltaMode === 1
+                ? 34
+                : (e.deltaMode === 2 ? (container.clientHeight || window.innerHeight) * 0.85 : 1);
+            const scalePxX = e.deltaMode === 1
+                ? 34
+                : (e.deltaMode === 2 ? (container.clientWidth || window.innerWidth) * 0.85 : 1);
+            if (e.shiftKey && !e.deltaX && e.deltaY) {
+                container.scrollLeft += e.deltaY * scalePxY;
+                return;
+            }
+            if (e.deltaY) container.scrollTop += e.deltaY * scalePxY;
+            if (e.deltaX) container.scrollLeft += e.deltaX * scalePxX;
+        }
+
+        function onDrawingWindowWheelGuard(e) {
+            if (!isActiveDirectionalDrawing()) {
+                detachDrawingWindowWheelGuard();
+                return;
+            }
+            if (!e.ctrlKey || e.defaultPrevented) return;
+            e.preventDefault();
+            cancelPendingWheelZoom();
+            isCtrlKeyPressed = true;
+            applyStandaloneContainerWheelScroll(e);
+            if (Number.isFinite(state.drawingArrow.lastClientX) && Number.isFinite(state.drawingArrow.lastClientY)) {
+                updateActiveDrawingPreview(state.drawingArrow.lastClientX, state.drawingArrow.lastClientY, isCtrlKeyPressed);
+            }
+        }
+
+        function attachDrawingWindowWheelGuard() {
+            if (hasDrawingWindowWheelGuard) return;
+            hasDrawingWindowWheelGuard = true;
+            window.addEventListener('wheel', onDrawingWindowWheelGuard, { passive: false });
+        }
+
+        function detachDrawingWindowWheelGuard() {
+            if (!hasDrawingWindowWheelGuard) return;
+            hasDrawingWindowWheelGuard = false;
+            window.removeEventListener('wheel', onDrawingWindowWheelGuard, { passive: false });
         }
 
         function computeWheelZoomNextScale(currentScale, stepUnits) {
@@ -32,6 +122,20 @@
         (els.container || window).addEventListener('wheel', (e) => {
             if (e.ctrlKey) { 
                 e.preventDefault(); 
+                if (isActiveDirectionalDrawing()) {
+                    // 绘制可选方向批注期间按住 Ctrl 仅用于水平/竖直吸附，屏蔽缩放并执行单独滚轮滚动
+                    cancelPendingWheelZoom();
+                    isCtrlKeyPressed = true;
+                    if (e.clientX || e.clientY) {
+                        state.drawingArrow.lastClientX = e.clientX;
+                        state.drawingArrow.lastClientY = e.clientY;
+                    }
+                    applyStandaloneContainerWheelScroll(e);
+                    if (Number.isFinite(state.drawingArrow.lastClientX) && Number.isFinite(state.drawingArrow.lastClientY)) {
+                        updateActiveDrawingPreview(state.drawingArrow.lastClientX, state.drawingArrow.lastClientY, isCtrlKeyPressed);
+                    }
+                    return;
+                }
                 if (!e.deltaY) return;
                 let units;
                 if (e.deltaMode === 1) {
@@ -67,14 +171,27 @@
             }
         }, { passive: false });
 
-        function cancelActiveDrawing() {
-            if (!state.drawingArrow?.isDrawing) return;
+        function resetActiveDrawingState() {
             document.getElementById('temp-drawing-svg')?.remove();
             state.drawingArrow.isDrawing = false;
+            state.drawingArrow.phase = undefined;
+            state.drawingArrow.type = undefined;
             state.drawingArrow.pageWrapper = null;
             state.drawingArrow.tempSvgLine = null;
             state.drawingArrow.endX = undefined;
             state.drawingArrow.endY = undefined;
+            state.drawingArrow.thickness = undefined;
+            state.drawingArrow.depth = undefined;
+            state.drawingArrow.finalLocalX = undefined;
+            state.drawingArrow.finalLineOffset = undefined;
+            state.drawingArrow.lastClientX = undefined;
+            state.drawingArrow.lastClientY = undefined;
+            detachDrawingWindowWheelGuard();
+        }
+
+        function cancelActiveDrawing() {
+            if (!state.drawingArrow?.isDrawing) return;
+            resetActiveDrawingState();
         }
 
         function projectFreeParenthesisLocal(drawingArrow, currentX, currentY) {
@@ -88,6 +205,200 @@
             return { localX, localY, h, yOffset, lineOffset: yOffset / h };
         }
 
+        function updateActiveDrawingPreview(clientX, clientY, ctrlKey) {
+            if (!['arrow', 'brace', 'line', 'rect', 'implies', 'equivalence', 'highlight-block', 'free-parenthesis'].includes(state.currentTool)) return;
+            if (!state.drawingArrow.isDrawing || !state.drawingArrow.pageWrapper || !state.drawingArrow.tempSvgLine) return;
+
+            const rect = state.drawingArrow.pageWrapper.getBoundingClientRect();
+            state.drawingArrow.lastClientX = clientX;
+            state.drawingArrow.lastClientY = clientY;
+            let currentX = clientX - rect.left;
+            let currentY = clientY - rect.top;
+
+            const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
+            if (currentX > rect.width * sidecarMin && typeof toggleSidecar === 'function') {
+                toggleSidecar(true, true);
+            }
+
+            // 💡 【阶段一】按住 Ctrl 启用水平/竖直吸附；不按 Ctrl 时所有方向批注均完全自由绘制
+            if (DIRECTIONAL_SNAP_TOOLS.has(state.drawingArrow.type) && state.drawingArrow.phase === 1) {
+                const snapped = applyDirectionalAxisSnap(
+                    state.drawingArrow.startX,
+                    state.drawingArrow.startY,
+                    currentX,
+                    currentY,
+                    Boolean(ctrlKey)
+                );
+                currentX = snapped.x;
+                currentY = snapped.y;
+            }
+
+            // 🚀 【核心隔离区】：自由高亮块的专属逻辑流 (支持带圆角的旋转矩形)
+            if (state.drawingArrow.type === 'highlight-block') {
+                window.ExtendedScreen?.notifyPdfLiveChange?.(state.drawingArrow.pageNum);
+                if (state.drawingArrow.phase === 1) {
+                    state.drawingArrow.endX = currentX;
+                    state.drawingArrow.endY = currentY;
+                    
+                    // 运用三角函数计算两点距离与绝对旋转角度
+                    const dx = currentX - state.drawingArrow.startX;
+                    const dy = currentY - state.drawingArrow.startY;
+                    const length = Math.hypot(dx, dy);
+                    const angle = Math.atan2(dy, dx) * (180 / Math.PI);
+                    
+                    state.drawingArrow.tempSvgLine.setAttribute("width", length);
+                    // 将矩形原点锁定在起始处，并旋转
+                    state.drawingArrow.tempSvgLine.setAttribute("transform", `translate(${state.drawingArrow.startX}, ${state.drawingArrow.startY}) rotate(${angle})`);
+                } else if (state.drawingArrow.phase === 2) {
+                    const x1 = state.drawingArrow.startX, y1 = state.drawingArrow.startY;
+                    const x2 = state.drawingArrow.endX, y2 = state.drawingArrow.endY;
+                    // 点到直线的垂直距离
+                    const num = Math.abs((y2 - y1)*currentX - (x2 - x1)*currentY + x2*y1 - y2*x1);
+                    const den = Math.hypot(y2 - y1, x2 - x1);
+                    const distance = den === 0 ? 0 : num / den;
+                    
+                    state.drawingArrow.thickness = Math.max(6, distance * 2); 
+                    state.drawingArrow.tempSvgLine.setAttribute("height", state.drawingArrow.thickness);
+                    // 保持轴线绝对居中
+                    state.drawingArrow.tempSvgLine.setAttribute("y", -state.drawingArrow.thickness / 2); 
+                }
+                return; // 🛑 独立闭环，拦截后续常规图形代码
+            }
+
+            // 🚀 【核心隔离区】：任意方向大括号的专属逻辑流 (阶段一定方向与跨度，阶段二定朝向与弧度深度)
+            if (state.drawingArrow.type === 'brace') {
+                window.ExtendedScreen?.notifyPdfLiveChange?.(state.drawingArrow.pageNum);
+                if (state.drawingArrow.phase === 1) {
+                    state.drawingArrow.endX = currentX;
+                    state.drawingArrow.endY = currentY;
+                    state.drawingArrow.tempSvgLine.setAttribute(
+                        "d",
+                        `M ${state.drawingArrow.startX} ${state.drawingArrow.startY} L ${currentX} ${currentY}`
+                    );
+                } else if (state.drawingArrow.phase === 2) {
+                    const x1 = state.drawingArrow.startX, y1 = state.drawingArrow.startY;
+                    const x2 = state.drawingArrow.endX, y2 = state.drawingArrow.endY;
+                    const dx = x2 - x1, dy = y2 - y1;
+                    const len = Math.hypot(dx, dy);
+                    if (len > 0) {
+                        const nx = -dy / len;
+                        const ny = dx / len;
+                        const signedDist = (currentX - x1) * nx + (currentY - y1) * ny;
+                        const minDepth = 6 * state.scale;
+                        const prevSign = (state.drawingArrow.depth || 0) < 0 ? -1 : 1;
+                        const sign = Math.abs(signedDist) < 1e-6 ? prevSign : (signedDist < 0 ? -1 : 1);
+                        state.drawingArrow.depth = sign * Math.max(minDepth, Math.abs(signedDist));
+                        state.drawingArrow.tempSvgLine.setAttribute(
+                            "d",
+                            getDirectionalBracePath(x1, y1, x2, y2, state.drawingArrow.depth)
+                        );
+                    }
+                }
+                return; // 🛑 独立闭环，拦截后续常规图形代码
+            }
+
+            // 🚀 【核心隔离区】：三段式自由跨行括号专属逻辑流
+            if (state.drawingArrow.type === 'free-parenthesis') {
+                const g = state.drawingArrow.tempSvgLine;
+                const leftP = g.querySelector('.fp-left');
+                const rightP = g.querySelector('.fp-right');
+                const baseL = g.querySelector('.fp-base');
+                const assistL = g.querySelector('.fp-assist');
+                
+                const dx = currentX - state.drawingArrow.startX;
+                const dy = currentY - state.drawingArrow.startY;
+
+                if (state.drawingArrow.phase === 1) {
+                    // Phase 1: 确定方向轴
+                    state.drawingArrow.endX = currentX;
+                    state.drawingArrow.endY = currentY;
+                    const angle = Math.atan2(dy, dx) * (180 / Math.PI);
+                    const length = Math.hypot(dx, dy);
+                    
+                    g.setAttribute("transform", `translate(${state.drawingArrow.startX}, ${state.drawingArrow.startY}) rotate(${angle})`);
+                    baseL.setAttribute("x2", length); baseL.setAttribute("y2", 0);
+                } 
+                else if (state.drawingArrow.phase === 2) {
+                    // Phase 2: 确定高度 (点到直线距离)
+                    const x1 = state.drawingArrow.startX, y1 = state.drawingArrow.startY;
+                    const x2 = state.drawingArrow.endX, y2 = state.drawingArrow.endY;
+                    const num = Math.abs((y2 - y1)*currentX - (x2 - x1)*currentY + x2*y1 - y2*x1);
+                    const den = Math.hypot(y2 - y1, x2 - x1);
+                    state.drawingArrow.thickness = Math.max(12, den === 0 ? 0 : num / den);
+                    
+                    const h = state.drawingArrow.thickness;
+                    const { tipOffset, ctrlOffset } = getFreeParenthesisMetrics(state.scale);
+                    leftP.setAttribute("d", `M ${tipOffset} 0 Q ${-ctrlOffset} ${h/2} ${tipOffset} ${h}`);
+                    // 辅助线移到下方暗示行高
+                    baseL.setAttribute("y1", h); baseL.setAttribute("y2", h);
+                } 
+                else if (state.drawingArrow.phase === 3) {
+                    // Phase 3: 右括号自由跟随鼠标吸附（不再做阶梯量子划分，自由平滑移动）
+                    const { localX, h, yOffset, lineOffset } = projectFreeParenthesisLocal(state.drawingArrow, currentX, currentY);
+                    const { tipOffset, ctrlOffset } = getFreeParenthesisMetrics(state.scale);
+                    
+                    state.drawingArrow.finalLocalX = localX;
+                    state.drawingArrow.finalLineOffset = lineOffset;
+                    
+                    // 右括号：X轴平滑，Y轴自由平滑无阶梯跳跃
+                    rightP.setAttribute("d", `M ${localX - tipOffset} ${yOffset} Q ${localX + ctrlOffset} ${yOffset + h/2} ${localX - tipOffset} ${yOffset + h}`);
+                    
+                    // 视觉连线指示左右括号对应
+                    assistL.setAttribute("x1", tipOffset); assistL.setAttribute("y1", h/2);
+                    assistL.setAttribute("x2", localX - tipOffset); assistL.setAttribute("y2", yOffset + h/2);
+                }
+                return; // 🛑 独立闭环，拦截后续常规图形代码
+            }
+
+            state.drawingArrow.endX = currentX;
+            state.drawingArrow.endY = currentY;
+
+            if (state.drawingArrow.type === 'arrow' || state.drawingArrow.type === 'line') {
+                state.drawingArrow.tempSvgLine.setAttribute("x2", currentX);
+                state.drawingArrow.tempSvgLine.setAttribute("y2", currentY);
+            } else if (state.drawingArrow.type === 'rect') {
+                const minX = Math.min(state.drawingArrow.startX, currentX);
+                const minY = Math.min(state.drawingArrow.startY, currentY);
+                const w = Math.abs(currentX - state.drawingArrow.startX);
+                const h = Math.abs(currentY - state.drawingArrow.startY);
+                state.drawingArrow.tempSvgLine.setAttribute("x", minX);
+                state.drawingArrow.tempSvgLine.setAttribute("y", minY);
+                state.drawingArrow.tempSvgLine.setAttribute("width", w);
+                state.drawingArrow.tempSvgLine.setAttribute("height", h);
+            } else if (['implies', 'equivalence'].includes(state.drawingArrow.type)) {
+                state.drawingArrow.tempSvgLine.setAttribute("d", getImpliesPath(state.drawingArrow.startX, state.drawingArrow.startY, currentX, currentY, state.scale, state.drawingArrow.type === 'equivalence'));
+            }
+        }
+
+        function syncCtrlSnapState(nextPressed) {
+            const normalized = Boolean(nextPressed);
+            if (isCtrlKeyPressed === normalized) return;
+            isCtrlKeyPressed = normalized;
+            if (
+                state.drawingArrow?.isDrawing &&
+                state.drawingArrow.phase === 1 &&
+                DIRECTIONAL_SNAP_TOOLS.has(state.drawingArrow.type) &&
+                Number.isFinite(state.drawingArrow.lastClientX) &&
+                Number.isFinite(state.drawingArrow.lastClientY)
+            ) {
+                updateActiveDrawingPreview(state.drawingArrow.lastClientX, state.drawingArrow.lastClientY, isCtrlKeyPressed);
+            }
+        }
+
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Control' || e.ctrlKey) {
+                syncCtrlSnapState(true);
+            }
+        });
+        window.addEventListener('keyup', (e) => {
+            if (e.key === 'Control') {
+                syncCtrlSnapState(Boolean(e.ctrlKey));
+            }
+        });
+        window.addEventListener('blur', () => {
+            syncCtrlSnapState(false);
+        });
+
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && state.drawingArrow?.isDrawing) {
                 cancelActiveDrawing();
@@ -97,9 +408,10 @@
         document.addEventListener('mousedown', (e) => {
             if (e.button !== 0) return;
             if (e.target.closest('header') || e.target.closest('#note-modal')) return;
+            isCtrlKeyPressed = Boolean(e.ctrlKey);
 
-            // 🚀 【阶段二/三：多阶段复杂图形拦截器 (自由高亮块 & 自由跨行括号)】
-            if (['free-parenthesis', 'highlight-block'].includes(state.currentTool) && state.drawingArrow.isDrawing) {
+            // 🚀 【阶段二/三：多阶段复杂图形拦截器 (自由高亮块 & 自由跨行括号 & 任意方向大括号)】
+            if (MULTI_PHASE_DRAWING_TOOLS.has(state.currentTool) && state.drawingArrow.isDrawing && state.drawingArrow.type === state.currentTool) {
                 if (!e.target.closest('.page-wrapper') && !e.target.closest('#viewer-container')) return;
                 window.blurReaderFocusWithin?.();
                 e.preventDefault();
@@ -107,21 +419,48 @@
                 const rect = state.drawingArrow.pageWrapper.getBoundingClientRect();
                 
                 if (state.currentTool === 'highlight-block' && state.drawingArrow.phase === 2) {
+                    const targetPage = state.drawingArrow.pageNum;
+                    const start = { x: state.drawingArrow.startX / rect.width, y: state.drawingArrow.startY / rect.height };
+                    const end = { x: state.drawingArrow.endX / rect.width, y: state.drawingArrow.endY / rect.height };
+                    const thickness = state.drawingArrow.thickness / rect.width;
                     document.getElementById('temp-drawing-svg')?.remove();
                     performAction(() => {
-                        addAnnotation(state.drawingArrow.pageNum, {
+                        addAnnotation(targetPage, {
                             id: nextAnnotationId(),
                             type: 'highlight-block',
                             color: state.currentColor,
-                            start: { x: state.drawingArrow.startX / rect.width, y: state.drawingArrow.startY / rect.height },
-                            end: { x: state.drawingArrow.endX / rect.width, y: state.drawingArrow.endY / rect.height },
-                            thickness: state.drawingArrow.thickness / rect.width, // 依据容器宽度计算相对比例
+                            start,
+                            end,
+                            thickness, // 依据容器宽度计算相对比例
                             note: '', text: '[自由高亮块]', timestamp: new Date().toLocaleString()
                         });
-                    }, [state.drawingArrow.pageNum]);
-                    state.drawingArrow.isDrawing = false;
-                    state.drawingArrow.pageWrapper = null;
+                    }, [targetPage]);
+                    if (typeof queuePdfWindowRefresh === 'function') queuePdfWindowRefresh();
+                    resetActiveDrawingState();
                     return; // 拦截结束，直接退出
+                }
+
+                if (state.currentTool === 'brace' && state.drawingArrow.phase === 2) {
+                    const targetPage = state.drawingArrow.pageNum;
+                    const start = { x: state.drawingArrow.startX / rect.width, y: state.drawingArrow.startY / rect.height };
+                    const end = { x: state.drawingArrow.endX / rect.width, y: state.drawingArrow.endY / rect.height };
+                    const finalDepth = Number.isFinite(state.drawingArrow.depth) ? state.drawingArrow.depth : 12 * state.scale;
+                    const depth = finalDepth / rect.width;
+                    document.getElementById('temp-drawing-svg')?.remove();
+                    performAction(() => {
+                        addAnnotation(targetPage, {
+                            id: nextAnnotationId(),
+                            type: 'brace',
+                            color: state.currentColor,
+                            start,
+                            end,
+                            depth,
+                            note: '', text: '[大括号]', timestamp: new Date().toLocaleString()
+                        });
+                    }, [targetPage]);
+                    if (typeof queuePdfWindowRefresh === 'function') queuePdfWindowRefresh();
+                    resetActiveDrawingState();
+                    return;
                 }
 
                 if (state.currentTool === 'free-parenthesis') {
@@ -156,29 +495,33 @@
                         return; 
                     } else if (state.drawingArrow.phase === 3) {
                         // 阶段3点击：定型并保存
+                        const targetPage = state.drawingArrow.pageNum;
                         const currentX = e.clientX - rect.left;
                         const currentY = e.clientY - rect.top;
                         const { localX, lineOffset } = projectFreeParenthesisLocal(state.drawingArrow, currentX, currentY);
 
                         const finalLocalX = state.drawingArrow.finalLocalX !== undefined ? state.drawingArrow.finalLocalX : localX;
                         const finalLineOffset = state.drawingArrow.finalLineOffset !== undefined ? state.drawingArrow.finalLineOffset : lineOffset;
+                        const start = { x: state.drawingArrow.startX / rect.width, y: state.drawingArrow.startY / rect.height };
+                        const end = { x: state.drawingArrow.endX / rect.width, y: state.drawingArrow.endY / rect.height };
+                        const thickness = state.drawingArrow.thickness / rect.height;
 
                         document.getElementById('temp-drawing-svg')?.remove();
                         performAction(() => {
-                            addAnnotation(state.drawingArrow.pageNum, {
+                            addAnnotation(targetPage, {
                                 id: nextAnnotationId(),
                                 type: 'free-parenthesis',
                                 color: state.currentColor,
-                                start: { x: state.drawingArrow.startX / rect.width, y: state.drawingArrow.startY / rect.height },
-                                end: { x: state.drawingArrow.endX / rect.width, y: state.drawingArrow.endY / rect.height },
-                                thickness: state.drawingArrow.thickness / rect.height, 
+                                start,
+                                end,
+                                thickness, 
                                 localX: finalLocalX / rect.width,
                                 lineOffset: finalLineOffset,
                                 note: '', text: '[自由括号]', timestamp: new Date().toLocaleString()
                             });
-                        }, [state.drawingArrow.pageNum]);
-                        state.drawingArrow.isDrawing = false;
-                        state.drawingArrow.pageWrapper = null;
+                        }, [targetPage]);
+                        if (typeof queuePdfWindowRefresh === 'function') queuePdfWindowRefresh();
+                        resetActiveDrawingState();
                         return; 
                     }
                 }
@@ -256,10 +599,12 @@
                     shape.setAttribute("opacity", "0.5");
                 } else {
                     shape = document.createElementNS(svgNS, "path");
-                    shape.setAttribute("d", getBracePath(state.drawingArrow.startX, state.drawingArrow.startY, state.drawingArrow.startX, state.drawingArrow.startY));
+                    shape.setAttribute("d", `M ${state.drawingArrow.startX} ${state.drawingArrow.startY} L ${state.drawingArrow.startX} ${state.drawingArrow.startY}`);
                     shape.setAttribute("fill", "none");
                     shape.setAttribute("stroke", state.currentColor); 
                     shape.setAttribute("stroke-width", "2"); 
+                    shape.setAttribute("stroke-linecap", "round");
+                    shape.setAttribute("stroke-linejoin", "round");
                     shape.setAttribute("opacity", "0.5");
                 }
                 
@@ -269,139 +614,16 @@
                 state.drawingArrow.type = state.currentTool; 
                 state.drawingArrow.lastClientX = e.clientX;
                 state.drawingArrow.lastClientY = e.clientY;
+                if (DIRECTIONAL_SNAP_TOOLS.has(state.drawingArrow.type)) {
+                    attachDrawingWindowWheelGuard();
+                }
             }
         });
 
         document.addEventListener('mousemove', (e) => {
+            isCtrlKeyPressed = Boolean(e.ctrlKey);
             if (['arrow', 'brace', 'line', 'rect', 'implies', 'equivalence', 'highlight-block', 'free-parenthesis'].includes(state.currentTool) && state.drawingArrow.isDrawing) {
-                const rect = state.drawingArrow.pageWrapper.getBoundingClientRect();
-                if (state.drawingArrow.tempSvgLine) {
-                    state.drawingArrow.lastClientX = e.clientX;
-                    state.drawingArrow.lastClientY = e.clientY;
-                    let currentX = e.clientX - rect.left;
-                    let currentY = e.clientY - rect.top;
-
-                    const sidecarMin = typeof SIDECAR_X_MIN === 'number' ? SIDECAR_X_MIN : 0.98;
-                    if (currentX > rect.width * sidecarMin && typeof toggleSidecar === 'function') {
-                        toggleSidecar(true, true);
-                    }
-
-                    // 💡 【阶段一】直线的智能正交吸附 (支持高亮块的定轴阶段)
-                    if (state.drawingArrow.type === 'line' || (state.drawingArrow.type === 'highlight-block' && state.drawingArrow.phase === 1)) {
-                        const dx = currentX - state.drawingArrow.startX;
-                        const dy = currentY - state.drawingArrow.startY;
-                        const angle = Math.atan2(Math.abs(dy), Math.abs(dx));
-                        const threshold = 0.05; 
-                        if (angle < threshold) currentY = state.drawingArrow.startY; 
-                        else if (Math.abs(angle - Math.PI/2) < threshold) currentX = state.drawingArrow.startX; 
-                    }
-
-                    // 🚀 【核心隔离区】：自由高亮块的专属逻辑流 (支持带圆角的旋转矩形)
-                    if (state.drawingArrow.type === 'highlight-block') {
-                        window.ExtendedScreen?.notifyPdfLiveChange?.(state.drawingArrow.pageNum);
-                        if (state.drawingArrow.phase === 1) {
-                            state.drawingArrow.endX = currentX;
-                            state.drawingArrow.endY = currentY;
-                            
-                            // 运用三角函数计算两点距离与绝对旋转角度
-                            const dx = currentX - state.drawingArrow.startX;
-                            const dy = currentY - state.drawingArrow.startY;
-                            const length = Math.hypot(dx, dy);
-                            const angle = Math.atan2(dy, dx) * (180 / Math.PI);
-                            
-                            state.drawingArrow.tempSvgLine.setAttribute("width", length);
-                            // 将矩形原点锁定在起始处，并旋转
-                            state.drawingArrow.tempSvgLine.setAttribute("transform", `translate(${state.drawingArrow.startX}, ${state.drawingArrow.startY}) rotate(${angle})`);
-                        } else if (state.drawingArrow.phase === 2) {
-                            const x1 = state.drawingArrow.startX, y1 = state.drawingArrow.startY;
-                            const x2 = state.drawingArrow.endX, y2 = state.drawingArrow.endY;
-                            // 点到直线的垂直距离
-                            const num = Math.abs((y2 - y1)*currentX - (x2 - x1)*currentY + x2*y1 - y2*x1);
-                            const den = Math.hypot(y2 - y1, x2 - x1);
-                            const distance = den === 0 ? 0 : num / den;
-                            
-                            state.drawingArrow.thickness = Math.max(6, distance * 2); 
-                            state.drawingArrow.tempSvgLine.setAttribute("height", state.drawingArrow.thickness);
-                            // 保持轴线绝对居中
-                            state.drawingArrow.tempSvgLine.setAttribute("y", -state.drawingArrow.thickness / 2); 
-                        }
-                        return; // 🛑 独立闭环，拦截后续常规图形代码
-                    }
-
-                    // 🚀 【核心隔离区】：三段式自由跨行括号专属逻辑流
-                    if (state.drawingArrow.type === 'free-parenthesis') {
-                        const g = state.drawingArrow.tempSvgLine;
-                        const leftP = g.querySelector('.fp-left');
-                        const rightP = g.querySelector('.fp-right');
-                        const baseL = g.querySelector('.fp-base');
-                        const assistL = g.querySelector('.fp-assist');
-                        
-                        const dx = currentX - state.drawingArrow.startX;
-                        const dy = currentY - state.drawingArrow.startY;
-
-                        if (state.drawingArrow.phase === 1) {
-                            // Phase 1: 确定方向轴
-                            state.drawingArrow.endX = currentX;
-                            state.drawingArrow.endY = currentY;
-                            const angle = Math.atan2(dy, dx) * (180 / Math.PI);
-                            const length = Math.hypot(dx, dy);
-                            
-                            g.setAttribute("transform", `translate(${state.drawingArrow.startX}, ${state.drawingArrow.startY}) rotate(${angle})`);
-                            baseL.setAttribute("x2", length); baseL.setAttribute("y2", 0);
-                        } 
-                        else if (state.drawingArrow.phase === 2) {
-                            // Phase 2: 确定高度 (点到直线距离)
-                            const x1 = state.drawingArrow.startX, y1 = state.drawingArrow.startY;
-                            const x2 = state.drawingArrow.endX, y2 = state.drawingArrow.endY;
-                            const num = Math.abs((y2 - y1)*currentX - (x2 - x1)*currentY + x2*y1 - y2*x1);
-                            const den = Math.hypot(y2 - y1, x2 - x1);
-                            state.drawingArrow.thickness = Math.max(12, den === 0 ? 0 : num / den);
-                            
-                            const h = state.drawingArrow.thickness;
-                            const { tipOffset, ctrlOffset } = getFreeParenthesisMetrics(state.scale);
-                            leftP.setAttribute("d", `M ${tipOffset} 0 Q ${-ctrlOffset} ${h/2} ${tipOffset} ${h}`);
-                            // 辅助线移到下方暗示行高
-                            baseL.setAttribute("y1", h); baseL.setAttribute("y2", h);
-                        } 
-                        else if (state.drawingArrow.phase === 3) {
-                            // Phase 3: 右括号自由跟随鼠标吸附（不再做阶梯量子划分，自由平滑移动）
-                            const { localX, h, yOffset, lineOffset } = projectFreeParenthesisLocal(state.drawingArrow, currentX, currentY);
-                            const { tipOffset, ctrlOffset } = getFreeParenthesisMetrics(state.scale);
-                            
-                            state.drawingArrow.finalLocalX = localX;
-                            state.drawingArrow.finalLineOffset = lineOffset;
-                            
-                            // 右括号：X轴平滑，Y轴自由平滑无阶梯跳跃
-                            rightP.setAttribute("d", `M ${localX - tipOffset} ${yOffset} Q ${localX + ctrlOffset} ${yOffset + h/2} ${localX - tipOffset} ${yOffset + h}`);
-                            
-                            // 视觉连线指示左右括号对应
-                            assistL.setAttribute("x1", tipOffset); assistL.setAttribute("y1", h/2);
-                            assistL.setAttribute("x2", localX - tipOffset); assistL.setAttribute("y2", yOffset + h/2);
-                        }
-                        return; // 🛑 独立闭环，拦截后续常规图形代码
-                    }
-
-                    state.drawingArrow.endX = currentX;
-                    state.drawingArrow.endY = currentY;
-
-                    if (state.drawingArrow.type === 'arrow' || state.drawingArrow.type === 'line') {
-                        state.drawingArrow.tempSvgLine.setAttribute("x2", currentX);
-                        state.drawingArrow.tempSvgLine.setAttribute("y2", currentY);
-                    } else if (state.drawingArrow.type === 'rect') {
-                        const minX = Math.min(state.drawingArrow.startX, currentX);
-                        const minY = Math.min(state.drawingArrow.startY, currentY);
-                        const w = Math.abs(currentX - state.drawingArrow.startX);
-                        const h = Math.abs(currentY - state.drawingArrow.startY);
-                        state.drawingArrow.tempSvgLine.setAttribute("x", minX);
-                        state.drawingArrow.tempSvgLine.setAttribute("y", minY);
-                        state.drawingArrow.tempSvgLine.setAttribute("width", w);
-                        state.drawingArrow.tempSvgLine.setAttribute("height", h);
-                    } else if (['implies', 'equivalence'].includes(state.drawingArrow.type)) {
-                        state.drawingArrow.tempSvgLine.setAttribute("d", getImpliesPath(state.drawingArrow.startX, state.drawingArrow.startY, currentX, currentY, state.scale, state.drawingArrow.type === 'equivalence'));
-                    } else {
-                        state.drawingArrow.tempSvgLine.setAttribute("d", getBracePath(state.drawingArrow.startX, state.drawingArrow.startY, currentX, currentY));
-                    }
-                }
+                updateActiveDrawingPreview(e.clientX, e.clientY, e.ctrlKey);
             }
              
             if (state.draggingBubble && state.draggingBubble.isPressed) {
@@ -486,7 +708,7 @@
 
         els.container.addEventListener('scroll', () => {
             if (state.drawingArrow?.isDrawing && Number.isFinite(state.drawingArrow.lastClientX) && Number.isFinite(state.drawingArrow.lastClientY)) {
-                document.dispatchEvent(new MouseEvent('mousemove', { clientX: state.drawingArrow.lastClientX, clientY: state.drawingArrow.lastClientY }));
+                updateActiveDrawingPreview(state.drawingArrow.lastClientX, state.drawingArrow.lastClientY, isCtrlKeyPressed);
             }
         }, { passive: true });
         document.addEventListener('mouseup', (e) => {
@@ -559,68 +781,115 @@
 
             // 🚀 【绘图松手核心处理】
             if (e.button !== 0) return;
+            isCtrlKeyPressed = Boolean(e.ctrlKey);
             if (['arrow', 'brace', 'line', 'rect', 'implies', 'equivalence', 'highlight-block', 'free-parenthesis'].includes(state.currentTool) && state.drawingArrow.isDrawing) {
                 
                 // 🛑 拦截 1：阶段一向阶段二跃迁时的安全断口
-                if ((state.drawingArrow.type === 'highlight-block' || state.drawingArrow.type === 'free-parenthesis') && state.drawingArrow.phase === 1) {
+                if (MULTI_PHASE_DRAWING_TOOLS.has(state.drawingArrow.type) && state.drawingArrow.phase === 1) {
                     const rect = state.drawingArrow.pageWrapper.getBoundingClientRect();
-                    const endX = state.drawingArrow.endX !== undefined ? state.drawingArrow.endX : e.clientX - rect.left;
-                    const endY = state.drawingArrow.endY !== undefined ? state.drawingArrow.endY : e.clientY - rect.top;
+                    let endX = state.drawingArrow.endX;
+                    let endY = state.drawingArrow.endY;
+                    if (endX === undefined || endY === undefined) {
+                        const snapped = applyDirectionalAxisSnap(
+                            state.drawingArrow.startX,
+                            state.drawingArrow.startY,
+                            e.clientX - rect.left,
+                            e.clientY - rect.top,
+                            Boolean(e.ctrlKey)
+                        );
+                        endX = snapped.x;
+                        endY = snapped.y;
+                        state.drawingArrow.endX = endX;
+                        state.drawingArrow.endY = endY;
+                    }
                     
                     // 防误触：如果原地点击，直接退出
                     if (Math.hypot(endX - state.drawingArrow.startX, endY - state.drawingArrow.startY) < 5) {
-                        document.getElementById('temp-drawing-svg')?.remove();
-                        state.drawingArrow.isDrawing = false;
+                        resetActiveDrawingState();
                     } else {
                         // 🚀 跃迁至阶段二
                         state.drawingArrow.phase = 2; 
-                        // 自由括号的默认厚度（行高）可以稍微设大一点，高亮块较小
-                        state.drawingArrow.thickness = state.drawingArrow.type === 'free-parenthesis' ? 24 * state.scale : 10; 
+                        if (state.drawingArrow.type === 'free-parenthesis') {
+                            state.drawingArrow.thickness = 24 * state.scale;
+                        } else if (state.drawingArrow.type === 'highlight-block') {
+                            state.drawingArrow.thickness = 10;
+                        } else if (state.drawingArrow.type === 'brace') {
+                            state.drawingArrow.depth = 12 * state.scale;
+                            state.drawingArrow.tempSvgLine?.setAttribute(
+                                "d",
+                                getDirectionalBracePath(
+                                    state.drawingArrow.startX,
+                                    state.drawingArrow.startY,
+                                    endX,
+                                    endY,
+                                    state.drawingArrow.depth
+                                )
+                            );
+                        }
                     }
                     return; // 强制拦截！不能走到下面的保存逻辑中去
                 }
 
-                // 🛑 拦截 2：防止事件穿透！(解决你括号消失的关键)
+                // 🛑 拦截 2：防止事件穿透！(解决多阶段工具在阶段 2/3 松手消失的问题)
                 // 如果多阶段工具处于阶段 2 或 3，松开鼠标时绝对什么都不做！
                 // 因为阶段 2 和 3 的跃迁是由按下(mousedown)触发的，不能让随后的松开(mouseup)去销毁图形！
-                if ((state.drawingArrow.type === 'highlight-block' || state.drawingArrow.type === 'free-parenthesis') && state.drawingArrow.phase > 1) {
+                if (MULTI_PHASE_DRAWING_TOOLS.has(state.drawingArrow.type) && state.drawingArrow.phase > 1) {
                     return; 
                 }
 
-                // --- 只有常规的【单阶段图形】(如直线、普通矩形) 才会走到下面瞬间定型保存 ---
+                // --- 只有常规的【单阶段图形】(如直线、箭头、普通矩形) 才会走到下面瞬间定型保存 ---
                 const rect = state.drawingArrow.pageWrapper.getBoundingClientRect();
-                const endX = state.drawingArrow.endX !== undefined ? state.drawingArrow.endX : e.clientX - rect.left;
-                const endY = state.drawingArrow.endY !== undefined ? state.drawingArrow.endY : e.clientY - rect.top;
+                let endX = state.drawingArrow.endX;
+                let endY = state.drawingArrow.endY;
+                if (endX === undefined || endY === undefined) {
+                    const rawEndX = e.clientX - rect.left;
+                    const rawEndY = e.clientY - rect.top;
+                    if (DIRECTIONAL_SNAP_TOOLS.has(state.drawingArrow.type)) {
+                        const snapped = applyDirectionalAxisSnap(
+                            state.drawingArrow.startX,
+                            state.drawingArrow.startY,
+                            rawEndX,
+                            rawEndY,
+                            Boolean(e.ctrlKey)
+                        );
+                        endX = snapped.x;
+                        endY = snapped.y;
+                    } else {
+                        endX = rawEndX;
+                        endY = rawEndY;
+                    }
+                }
+                const targetPage = state.drawingArrow.pageNum;
+                const drawType = state.drawingArrow.type;
+                const startX = state.drawingArrow.startX;
+                const startY = state.drawingArrow.startY;
                 document.getElementById('temp-drawing-svg')?.remove();
 
-                if (Math.hypot(endX - state.drawingArrow.startX, endY - state.drawingArrow.startY) > 5) {
+                if (Math.hypot(endX - startX, endY - startY) > 5) {
                     
                     let textLabel = '[标注]';
-                    if (state.drawingArrow.type === 'arrow') textLabel = '[箭头]';
-                    if (state.drawingArrow.type === 'implies') textLabel = '[推出箭头]';
-                    if (state.drawingArrow.type === 'equivalence') textLabel = '[等价箭头]';
-                    if (state.drawingArrow.type === 'brace') textLabel = '[大括号]';
-                    if (state.drawingArrow.type === 'line') textLabel = '[直线]';
-                    if (state.drawingArrow.type === 'rect') textLabel = '[矩形框]';
+                    if (drawType === 'arrow') textLabel = '[箭头]';
+                    if (drawType === 'implies') textLabel = '[推出箭头]';
+                    if (drawType === 'equivalence') textLabel = '[等价箭头]';
+                    if (drawType === 'brace') textLabel = '[大括号]';
+                    if (drawType === 'line') textLabel = '[直线]';
+                    if (drawType === 'rect') textLabel = '[矩形框]';
 
                     performAction(() => {
-                        addAnnotation(state.drawingArrow.pageNum, {
+                        addAnnotation(targetPage, {
                             id: nextAnnotationId(),
-                            type: state.drawingArrow.type,
+                            type: drawType,
                             color: state.currentColor,
-                            start: { x: state.drawingArrow.startX / rect.width, y: state.drawingArrow.startY / rect.height },
+                            start: { x: startX / rect.width, y: startY / rect.height },
                             end: { x: endX / rect.width, y: endY / rect.height },
                             note: '', text: textLabel, timestamp: new Date().toLocaleString()
                         });
-                    }, [state.drawingArrow.pageNum]);
+                    }, [targetPage]);
                 }
                 
                 // 只有常规图形才会在这里结束生命周期
                 if (typeof queuePdfWindowRefresh === 'function') queuePdfWindowRefresh();
-                state.drawingArrow.isDrawing = false;
-                state.drawingArrow.pageWrapper = null;
-                state.drawingArrow.endX = undefined;
-                state.drawingArrow.endY = undefined;
+                resetActiveDrawingState();
                 return;
             }
 

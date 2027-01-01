@@ -1214,6 +1214,12 @@
                             const th = anno.thickness * w;
                             hlX -= th / 2; hlY -= th / 2;
                             hlW += th; hlH += th;
+                        } else if (anno.type === 'brace' && Number.isFinite(anno.depth)) {
+                            const geom = getDirectionalBraceGeometry(x1, y1, x2, y2, anno.depth * w);
+                            hlX = geom.minX;
+                            hlY = geom.minY;
+                            hlW = Math.max(geom.maxX - geom.minX, 24);
+                            hlH = Math.max(geom.maxY - geom.minY, 24);
                         } else if (anno.type === 'free-parenthesis') {
                             // 估算跨行括号的空间包围盒
                             const th = anno.thickness * h;
