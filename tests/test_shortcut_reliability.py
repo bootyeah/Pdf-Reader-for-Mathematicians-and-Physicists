@@ -176,11 +176,13 @@ async function makePdf(label, idHex, pages = 2) {
             window.__dispatchImeKey(document.body, 'KeyD');
             const chatClosed = document.getElementById('ds-chat-panel')?.style.display === 'none';
 
-            // Minus toolbar collapse
+            // Minus toolbar collapse (default 3-step cycle: collapse toolbar -> hide page HUD -> restore all)
             window.__dispatchImeKey(document.body, 'Minus');
             const tbCollapsed = document.body.classList.contains('toolbar-collapsed');
             window.__dispatchImeKey(document.body, 'Minus');
-            const tbRestored = !document.body.classList.contains('toolbar-collapsed');
+            const hudHidden = document.body.classList.contains('page-hud-hidden');
+            window.__dispatchImeKey(document.body, 'Minus');
+            const tbRestored = !document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden');
 
             // V whiteboard collapse & P companion collapse under IME 229
             HandwritingWhiteboard.show();
@@ -216,7 +218,7 @@ async function makePdf(label, idHex, pages = 2) {
                 mmOpen, mmClosed,
                 sidecarOpen, sidecarClosed,
                 chatOpen, chatClosed,
-                tbCollapsed, tbRestored,
+                tbCollapsed, hudHidden, tbRestored,
                 wbCollapsed, cpCollapsed,
                 undoCalled, redoCalled, searchOpened
             };
@@ -226,7 +228,7 @@ async function makePdf(label, idHex, pages = 2) {
             mmOpen: true, mmClosed: true,
             sidecarOpen: true, sidecarClosed: true,
             chatOpen: true, chatClosed: true,
-            tbCollapsed: true, tbRestored: true,
+            tbCollapsed: true, hudHidden: true, tbRestored: true,
             wbCollapsed: true, cpCollapsed: true,
             undoCalled: 1, redoCalled: 1, searchOpened: true
         }, 'All global shortcuts must work under residual IME keyCode=229 and CapsLock Ctrl combos');

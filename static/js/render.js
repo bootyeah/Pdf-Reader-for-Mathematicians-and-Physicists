@@ -2347,17 +2347,17 @@
             backquoteFullscreenToggle.setAttribute('aria-pressed', String(enterOnly));
             backquoteFullscreenToggle.title = enterOnly
                 ? '· 键：仅进入全屏；点击松开后在全屏下按 · 键可退出全屏'
-                : '· 键：进入/退出全屏；点击按下恢复仅进入全屏';
+                : '· 键：进入/退出全屏；点击按下后仅进入全屏';
             if (e.detail > 0) backquoteFullscreenToggle.blur();
         });
 
-        // Esc 下方的反引号/波浪号物理键（数字 1 左侧 · 键）：默认按下时仅进入全屏；松开切换钮后在全屏下再按可退出全屏。
+        // Esc 下方的反引号/波浪号物理键（数字 1 左侧 · 键）：默认松开时进入/退出全屏；按下切换钮后仅进入全屏。
         window.addEventListener('keydown', e => {
             if (e.code !== 'Backquote' || e.repeat || e.defaultPrevented ||
                 e.ctrlKey || e.metaKey || e.altKey) return;
             if (window.isReaderModalOrOverlayBlockingKeys?.()) return;
             if (window.isReaderTypingEvent?.(e)) return;
-            const enterOnly = backquoteFullscreenToggle?.getAttribute('aria-pressed') !== 'false';
+            const enterOnly = backquoteFullscreenToggle?.getAttribute('aria-pressed') === 'true';
             if (document.fullscreenElement) {
                 if (enterOnly) return;
                 e.preventDefault();

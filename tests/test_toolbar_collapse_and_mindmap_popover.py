@@ -287,48 +287,47 @@ window.addEventListener('load', () => {
             assert(header.offsetHeight === initialExpandedHeight,
                 'Restored header height must match initial ' + initialExpandedHeight + 'px, got ' + header.offsetHeight);
 
-            // (d) Keyboard shortcut: '-_' (Minus key right of 0) toggles toolbar collapse/expand
+            // (d) Keyboard shortcut: '-_' (Minus key right of 0) defaults to 3-step cycle
             document.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', bubbles: true, cancelable: true }));
             void header.offsetHeight;
             assert(document.body.classList.contains('toolbar-collapsed') && header.offsetHeight === 12,
                 'Pressing Minus (-) key must collapse toolbar');
 
-            // Typing '-' inside an input must NOT toggle toolbar
+            // Typing '-' inside an input must NOT advance cycle
             const searchInput = document.getElementById('search-input');
             searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', bubbles: true, cancelable: true }));
-            assert(document.body.classList.contains('toolbar-collapsed'),
+            assert(document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden'),
                 'Typing Minus (-) inside an input must not toggle toolbar');
 
-            // Pressing Ctrl + '-' (zoom out) must NOT toggle toolbar
+            // Pressing Ctrl + '-' (zoom out) must NOT advance cycle
             document.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', ctrlKey: true, bubbles: true, cancelable: true }));
-            assert(document.body.classList.contains('toolbar-collapsed'),
+            assert(document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden'),
                 'Pressing Ctrl + Minus must not toggle toolbar');
 
-            // Pressing Shift + Minus ('_') expands toolbar back
+            // Pressing Shift + Minus ('_') advances to step 2 (hides page HUD), then next Minus restores both
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: '_', code: 'Minus', shiftKey: true, bubbles: true, cancelable: true }));
+            assert(document.body.classList.contains('toolbar-collapsed') && document.body.classList.contains('page-hud-hidden'),
+                'Pressing Shift + Minus (_) in default unpressed mode must hide page HUD');
             document.dispatchEvent(new KeyboardEvent('keydown', { key: '_', code: 'Minus', shiftKey: true, bubbles: true, cancelable: true }));
             void header.offsetHeight;
-            assert(!document.body.classList.contains('toolbar-collapsed') && header.offsetHeight === initialExpandedHeight,
-                'Pressing Shift + Minus (_) key must expand toolbar back');
+            assert(!document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden') && header.offsetHeight === initialExpandedHeight,
+                '3rd Minus (_) key in default unpressed mode must expand toolbar and restore page HUD');
 
-            // (e) Minus collapse mode toggle above #toggle-toolbar-btn: style parity + 3-step HUD cycle
+            // (e) Minus collapse mode toggle above #toggle-toolbar-btn: default unpressed + style parity + 3-step/2-step cycles
             const minusToggle = document.getElementById('minus-collapse-toggle');
             const spaceToggle = document.getElementById('space-save-toggle');
             const pageHud = document.getElementById('page-hud');
             assert(minusToggle !== null && spaceToggle !== null && pageHud !== null,
                 '#minus-collapse-toggle, #space-save-toggle, and #page-hud must exist');
-            assert(minusToggle.getAttribute('aria-pressed') === 'true',
-                '#minus-collapse-toggle must default to pressed (aria-pressed="true")');
+            assert(minusToggle.getAttribute('aria-pressed') === 'false',
+                '#minus-collapse-toggle must default to unpressed (aria-pressed="false")');
 
             const mcRect = minusToggle.getBoundingClientRect();
             const spRect = spaceToggle.getBoundingClientRect();
             const tbRect = toggleBtn.getBoundingClientRect();
             const hdrRect = header.getBoundingClientRect();
-            const mcCs = getComputedStyle(minusToggle);
-            const spCs = getComputedStyle(spaceToggle);
             assert(Math.abs(mcRect.width - spRect.width) <= 0.5 && Math.abs(mcRect.height - spRect.height) <= 0.5,
                 `#minus-collapse-toggle size (${mcRect.width}x${mcRect.height}) must match #space-save-toggle (${spRect.width}x${spRect.height})`);
-            assert(mcCs.backgroundColor === spCs.backgroundColor && mcCs.color === spCs.color && mcCs.borderColor === spCs.borderColor,
-                '#minus-collapse-toggle pressed colors must match #space-save-toggle');
             const mcCx = mcRect.left + mcRect.width / 2;
             const tbCx = tbRect.left + tbRect.width / 2;
             assert(Math.abs(mcCx - tbCx) <= 1,
@@ -338,31 +337,11 @@ window.addEventListener('load', () => {
             assert(Math.abs(mcRect.top - spRect.top) <= 1.5,
                 `#minus-collapse-toggle top (${mcRect.top}) must align with #space-save-toggle top (${spRect.top})`);
 
-            // Simulate visible #page-hud as when a PDF is loaded
-            const prevHudTransition = pageHud.style.transition;
-            pageHud.style.transition = 'none';
-            pageHud.classList.remove('opacity-0', 'pointer-events-none');
-            pageHud.classList.add('opacity-100', 'pointer-events-auto');
-            void pageHud.offsetHeight;
-
-            // Default pressed state: 2-step cycle never hides #page-hud
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', bubbles: true, cancelable: true }));
-            void header.offsetHeight;
-            assert(document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden'),
-                'Pressed mode 1st Minus collapses toolbar only');
-            assert(getComputedStyle(minusToggle).display === 'none',
-                '#minus-collapse-toggle must hide when toolbar is collapsed');
-            assert(getComputedStyle(pageHud).opacity === '1' && getComputedStyle(pageHud).visibility === 'visible',
-                'Pressed mode must keep #page-hud visible');
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', bubbles: true, cancelable: true }));
-            void header.offsetHeight;
-            assert(!document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden'),
-                'Pressed mode 2nd Minus immediately restores toolbar');
-
-            // Unpress #minus-collapse-toggle and check unpressed style parity with #space-save-toggle
-            minusToggle.click();
-            assert(minusToggle.getAttribute('aria-pressed') === 'false',
-                'Clicking #minus-collapse-toggle must release it (aria-pressed="false")');
+            // Check unpressed style parity with #space-save-toggle (disable transition for immediate computed colors)
+            const prevMinusTrans = minusToggle.style.transition;
+            const prevSpaceTrans = spaceToggle.style.transition;
+            minusToggle.style.transition = 'none';
+            spaceToggle.style.transition = 'none';
             spaceToggle.click();
             const mcOffCs = getComputedStyle(minusToggle);
             const spOffCs = getComputedStyle(spaceToggle);
@@ -370,11 +349,20 @@ window.addEventListener('load', () => {
                 '#minus-collapse-toggle unpressed colors must match #space-save-toggle');
             spaceToggle.click();
 
-            // Unpressed mode: 3-step cycle (1: collapse toolbar -> 2: also hide #page-hud -> 3: restore all)
+            // Simulate visible #page-hud as when a PDF is loaded
+            const prevHudTransition = pageHud.style.transition;
+            pageHud.style.transition = 'none';
+            pageHud.classList.remove('opacity-0', 'pointer-events-none');
+            pageHud.classList.add('opacity-100', 'pointer-events-auto');
+            void pageHud.offsetHeight;
+
+            // Default unpressed mode: 3-step cycle (1: collapse toolbar -> 2: also hide #page-hud -> 3: restore all)
             document.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', bubbles: true, cancelable: true }));
             void header.offsetHeight;
             assert(document.body.classList.contains('toolbar-collapsed') && header.offsetHeight === 12,
                 'Unpressed mode 1st Minus must collapse toolbar');
+            assert(getComputedStyle(minusToggle).display === 'none',
+                '#minus-collapse-toggle must hide when toolbar is collapsed');
             assert(!document.body.classList.contains('page-hud-hidden') && !state.pageHudHidden,
                 'Unpressed mode 1st Minus must keep #page-hud visible');
             assert(getComputedStyle(pageHud).opacity === '1' && getComputedStyle(pageHud).visibility === 'visible',
@@ -419,10 +407,34 @@ window.addEventListener('load', () => {
             assert(!document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden'),
                 'Clicking #toggle-toolbar-btn in step 2 must expand toolbar and restore #page-hud');
 
-            // Restore pressed default and initial #page-hud classes
+            // Press #minus-collapse-toggle and check pressed style parity + 2-step toolbar-only cycle
             minusToggle.click();
             assert(minusToggle.getAttribute('aria-pressed') === 'true',
-                'Clicking #minus-collapse-toggle again must restore pressed state');
+                'Clicking #minus-collapse-toggle must press it (aria-pressed="true")');
+            const mcCs = getComputedStyle(minusToggle);
+            const spCs = getComputedStyle(spaceToggle);
+            assert(mcCs.backgroundColor === spCs.backgroundColor && mcCs.color === spCs.color && mcCs.borderColor === spCs.borderColor,
+                '#minus-collapse-toggle pressed colors must match #space-save-toggle');
+
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', bubbles: true, cancelable: true }));
+            void header.offsetHeight;
+            assert(document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden'),
+                'Pressed mode 1st Minus collapses toolbar only');
+            assert(getComputedStyle(minusToggle).display === 'none',
+                '#minus-collapse-toggle must hide when toolbar is collapsed');
+            assert(getComputedStyle(pageHud).opacity === '1' && getComputedStyle(pageHud).visibility === 'visible',
+                'Pressed mode must keep #page-hud visible');
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: '-', code: 'Minus', bubbles: true, cancelable: true }));
+            void header.offsetHeight;
+            assert(!document.body.classList.contains('toolbar-collapsed') && !document.body.classList.contains('page-hud-hidden'),
+                'Pressed mode 2nd Minus immediately restores toolbar');
+
+            // Restore unpressed default and initial #page-hud classes
+            minusToggle.click();
+            assert(minusToggle.getAttribute('aria-pressed') === 'false',
+                'Clicking #minus-collapse-toggle again must restore unpressed default state');
+            minusToggle.style.transition = prevMinusTrans;
+            spaceToggle.style.transition = prevSpaceTrans;
             pageHud.classList.remove('opacity-100', 'pointer-events-auto');
             pageHud.classList.add('opacity-0', 'pointer-events-none');
             pageHud.style.transition = prevHudTransition;

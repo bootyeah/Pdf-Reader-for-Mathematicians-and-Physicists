@@ -1479,7 +1479,7 @@
         }
 
         function handleMinusCollapseShortcut() {
-            const toolbarOnly = els.minusCollapseToggle?.getAttribute('aria-pressed') !== 'false';
+            const toolbarOnly = els.minusCollapseToggle?.getAttribute('aria-pressed') === 'true';
             if (toolbarOnly) {
                 if (state.pageHudHidden) setPageHudHidden(false);
                 toggleToolbarCollapsed();
@@ -1510,7 +1510,7 @@
                 els.minusCollapseToggle.setAttribute('aria-pressed', String(toolbarOnly));
                 els.minusCollapseToggle.title = toolbarOnly
                     ? '- 键：折叠/展开工具栏；点击松开后按 - 键依次折叠工具栏、收起页码浮窗、全部恢复'
-                    : '- 键：三段循环（折叠工具栏 → 收起页码浮窗 → 全部恢复）；点击按下恢复仅折叠工具栏';
+                    : '- 键：三段循环（折叠工具栏 → 收起页码浮窗 → 全部恢复）；点击按下后仅折叠工具栏';
                 if (toolbarOnly && state.pageHudHidden) {
                     setPageHudHidden(false);
                 }
