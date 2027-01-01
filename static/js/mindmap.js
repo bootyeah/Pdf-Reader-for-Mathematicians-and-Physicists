@@ -2071,7 +2071,8 @@
         if (!bodyEl) return;
 
         // 已在编辑同一节点（例如“单击已选中节点进入编辑”后紧跟 dblclick）：仅聚焦，不重建编辑器
-        const existing = bodyEl.querySelector('.mm-inline-editor');
+        const existing = bodyEl.querySelector('.mm-inline-editor')
+            || (editingNodeId === nodeId ? document.querySelector('.mm-offscreen-editor-dock .mm-inline-editor') : null);
         if (existing) {
             existing.focus({ preventScroll: true });
             return;
@@ -2080,6 +2081,11 @@
         const data = peekMindMapData();
         const node = findNodeInTree(data, nodeId);
         if (!node) return;
+
+        // 若此前存在跨屏浮动导图编辑框，先安全结束
+        if (activeNodeEditorSession && activeNodeEditorSession.nodeId !== nodeId) {
+            activeNodeEditorSession.finish(true, false);
+        }
 
         const editLoadToken = state.loadToken;
         editingNodeId = nodeId;
@@ -2090,6 +2096,17 @@
         cardEl.draggable = false;
         cardEl.classList.add('is-editing');
 
+        // 判断目标导图卡片是否位于主屏可视区外（例如跨屏模式下导图贴附在左侧副屏）
+        const cardRect = cardEl.getBoundingClientRect();
+        const isOffLeft = cardRect.right <= 20 || (cardRect.left < -16 && cardRect.right < 120);
+        const isOffRight = cardRect.left >= window.innerWidth - 20 || (cardRect.right > window.innerWidth + 16 && cardRect.left > window.innerWidth - 120);
+        const isOffVert = cardRect.bottom <= 20 || cardRect.top >= window.innerHeight - 20;
+        const useOffscreenDock = (isOffLeft || isOffRight || isOffVert)
+            && typeof window.LatexLivePreview?.computeOffscreenDockLayout === 'function';
+        const dockSide = isOffLeft
+            ? 'left'
+            : (isOffRight ? 'right' : ((cardRect.left + cardRect.right) / 2 <= window.innerWidth / 2 ? 'left' : 'right'));
+
         bodyEl.innerHTML = '';
         const editorContainer = document.createElement('div');
         editorContainer.className = 'mm-editor-container';
@@ -2098,16 +2115,165 @@
         textarea.className = 'mm-inline-editor';
         textarea.value = node.text || '';
         textarea.placeholder = '输入内容，支持 LaTeX 公式、TikZ 绘图与速录快捷键（如 mk, dm, beg, @a, fr...）';
-        editorContainer.appendChild(textarea);
 
         const hint = document.createElement('div');
         hint.className = 'mm-editor-hint';
         hint.innerHTML = '<span>Shift+Enter 保存 · Enter 换行 · Esc 取消</span>';
         hint.title = 'Tab：跳到下一个公式占位 / 无占位时添加子节点\nShift+Enter / Ctrl+Enter 保存退出；Enter 换行；Ctrl+B 加粗、Ctrl+I 斜体、"- "/"* " 分点、"# " 标题；支持 LaTeX 公式、TikZ 绘图与速录（mk, dm, beg, fr...）';
-        editorContainer.appendChild(hint);
 
-        bodyEl.appendChild(editorContainer);
-        const closeLivePreview = window.LatexLivePreview.open(textarea, cardEl);
+        let editorDock = null;
+        let mirrorProxyEl = null;
+        let onDockWindowResize = null;
+        let dockDragCleanup = null;
+        const syncOffscreenMirror = () => {
+            if (!mirrorProxyEl || !mirrorProxyEl.isConnected) return;
+            const val = textarea.value || '';
+            const pos = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : val.length;
+            mirrorProxyEl.replaceChildren();
+            mirrorProxyEl.appendChild(document.createTextNode(val.slice(0, pos)));
+            const caret = document.createElement('span');
+            caret.className = 'mm-mirror-caret';
+            mirrorProxyEl.appendChild(caret);
+            mirrorProxyEl.appendChild(document.createTextNode(val.slice(pos)));
+            window.ExtendedScreen?.notifyMindmapChanged?.('typing');
+        };
+
+        if (useOffscreenDock) {
+            // 在屏外卡片内保留轻量化实时镜像文本与光标，确保移动副屏依然同步显示正在输入的内容
+            mirrorProxyEl = document.createElement('div');
+            mirrorProxyEl.className = 'mm-inline-mirror-editor mm-inline-mirror-proxy';
+            bodyEl.appendChild(mirrorProxyEl);
+
+            const anchorY = (cardRect.top + cardRect.bottom) / 2;
+            const layout = window.LatexLivePreview.computeOffscreenDockLayout({
+                side: dockSide,
+                anchorY,
+                editorHeight: 240,
+                editorWidth: 320,
+                withPreview: true
+            });
+            editorDock = document.createElement('section');
+            editorDock.className = 'mm-offscreen-editor-dock';
+            editorDock.dataset.offscreenDock = dockSide;
+            editorDock.dataset.offscreenAnchorY = String(Math.round(anchorY));
+            editorDock.dataset.offscreenPreviewHeight = String(layout.previewHeight);
+            editorDock.setAttribute('aria-label', '编辑思维导图节点');
+            editorDock.style.left = `${layout.left}px`;
+            editorDock.style.top = `${layout.editorTop}px`;
+            editorDock.style.width = `${layout.width}px`;
+            editorDock.style.height = `${layout.editorHeight}px`;
+
+            const dockHeader = document.createElement('div');
+            dockHeader.className = 'mm-offscreen-editor-header';
+            dockHeader.innerHTML = `
+                <span class="mm-offscreen-editor-title"><i class="ph ph-git-branch" aria-hidden="true"></i><span>编辑导图节点</span></span>
+                <div class="mm-offscreen-editor-actions">
+                    <button type="button" class="mm-offscreen-btn mm-offscreen-cancel" title="取消编辑 (Esc)">取消</button>
+                    <button type="button" class="mm-offscreen-btn mm-offscreen-save" title="保存节点 (Shift+Enter)">保存</button>
+                </div>
+            `;
+            const dockBody = document.createElement('div');
+            dockBody.className = 'mm-offscreen-editor-body';
+            editorContainer.appendChild(textarea);
+            editorContainer.appendChild(hint);
+            dockBody.appendChild(editorContainer);
+            editorDock.append(dockHeader, dockBody);
+            document.body.appendChild(editorDock);
+
+            // 阻止事件穿透到底层 PDF，并在点空白/标题/按钮时不先触发 textarea blur
+            for (const evName of ['pointerdown', 'click', 'dblclick', 'wheel', 'contextmenu']) {
+                editorDock.addEventListener(evName, ev => ev.stopPropagation());
+            }
+            editorDock.addEventListener('mousedown', ev => {
+                ev.stopPropagation();
+                if (!ev.target.closest('textarea')) ev.preventDefault();
+            });
+            dockHeader.querySelector('.mm-offscreen-cancel')?.addEventListener('click', ev => {
+                ev.stopPropagation();
+                finish(false, true);
+            });
+            dockHeader.querySelector('.mm-offscreen-save')?.addEventListener('click', ev => {
+                ev.stopPropagation();
+                finish(true, true);
+            });
+
+            // 支持拖动标题栏微调主屏编辑框位置
+            let dockDragging = false, dockDragId = null, dStartX = 0, dStartY = 0, dInitL = 0, dInitT = 0;
+            const stopDockDrag = ev => {
+                if (!dockDragging) return;
+                if (ev && ev.pointerId !== undefined && dockDragId !== null && ev.pointerId !== dockDragId) return;
+                dockDragging = false;
+                dockDragId = null;
+                dockHeader.style.cursor = 'move';
+            };
+            const onDockHeaderDown = ev => {
+                if (ev.button !== 0 || ev.target.closest('button')) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                dockDragging = true;
+                dockDragId = ev.pointerId;
+                dStartX = ev.clientX;
+                dStartY = ev.clientY;
+                const dr = editorDock.getBoundingClientRect();
+                dInitL = dr.left;
+                dInitT = dr.top;
+                dockHeader.style.cursor = 'grabbing';
+                try { dockHeader.setPointerCapture(ev.pointerId); } catch (_) {}
+            };
+            const onDockHeaderMove = ev => {
+                if (!dockDragging || (dockDragId !== null && ev.pointerId !== dockDragId)) return;
+                if (!(ev.buttons & 1)) { stopDockDrag(ev); return; }
+                const dx = ev.clientX - dStartX;
+                const dy = ev.clientY - dStartY;
+                if (Math.hypot(dx, dy) > 2 && editorDock.dataset.offscreenDock) {
+                    delete editorDock.dataset.offscreenDock;
+                    delete editorDock.dataset.offscreenPreviewHeight;
+                }
+                const dr = editorDock.getBoundingClientRect();
+                const nl = Math.max(8, Math.min(window.innerWidth - dr.width - 8, dInitL + dx));
+                const nt = Math.max(8, Math.min(window.innerHeight - dr.height - 8, dInitT + dy));
+                editorDock.style.left = `${nl}px`;
+                editorDock.style.top = `${nt}px`;
+            };
+            dockHeader.addEventListener('pointerdown', onDockHeaderDown);
+            dockHeader.addEventListener('pointermove', onDockHeaderMove);
+            dockHeader.addEventListener('pointerup', stopDockDrag);
+            dockHeader.addEventListener('pointercancel', stopDockDrag);
+            window.addEventListener('blur', stopDockDrag);
+            dockDragCleanup = () => window.removeEventListener('blur', stopDockDrag);
+
+            onDockWindowResize = () => {
+                if (!editorDock || !editorDock.isConnected) return;
+                const curSide = editorDock.dataset.offscreenDock || '';
+                if (!curSide) {
+                    const dr = editorDock.getBoundingClientRect();
+                    editorDock.style.left = `${Math.max(8, Math.min(dr.left, window.innerWidth - dr.width - 8))}px`;
+                    editorDock.style.top = `${Math.max(8, Math.min(dr.top, window.innerHeight - dr.height - 8))}px`;
+                    return;
+                }
+                const dr = editorDock.getBoundingClientRect();
+                const nextLayout = window.LatexLivePreview.computeOffscreenDockLayout({
+                    side: curSide,
+                    anchorY: Number(editorDock.dataset.offscreenAnchorY),
+                    editorHeight: dr.height || 240,
+                    editorWidth: dr.width || 320,
+                    withPreview: true
+                });
+                editorDock.dataset.offscreenPreviewHeight = String(nextLayout.previewHeight);
+                editorDock.style.left = `${nextLayout.left}px`;
+                editorDock.style.top = `${nextLayout.editorTop}px`;
+                editorDock.style.width = `${nextLayout.width}px`;
+                editorDock.style.height = `${nextLayout.editorHeight}px`;
+            };
+            window.addEventListener('resize', onDockWindowResize);
+            syncOffscreenMirror();
+        } else {
+            editorContainer.appendChild(textarea);
+            editorContainer.appendChild(hint);
+            bodyEl.appendChild(editorContainer);
+        }
+
+        const closeLivePreview = window.LatexLivePreview.open(textarea, editorDock || cardEl);
 
         // 挂载与阅读器文本块共用的量子速录快捷键引擎 (QuantumSnippetEngine + LATEX_SNIPPETS)
         let snippetEngine = null;
@@ -2118,9 +2284,13 @@
             });
         }
 
-        // 自适应高度并按帧合并更新贝塞尔连接线（高度未变时不重算全图连线）
+        // 自适应高度并按帧合并更新贝塞尔连接线（高度未变时不重算全图连线）；主屏浮动编辑框内部使用独立滚动，不做无限增高
         let lastAutoHeight = 0;
         const autoHeight = () => {
+            if (useOffscreenDock) {
+                syncOffscreenMirror();
+                return;
+            }
             textarea.style.height = 'auto';
             const nextHeight = Math.max(48, textarea.scrollHeight);
             textarea.style.height = nextHeight + 'px';
@@ -2131,6 +2301,11 @@
         };
         autoHeight();
         textarea.addEventListener('input', autoHeight);
+        if (useOffscreenDock) {
+            for (const evName of ['keyup', 'mouseup', 'click', 'select']) {
+                textarea.addEventListener(evName, syncOffscreenMirror);
+            }
+        }
         window.AnnotationMarkdown?.bindFormatShortcuts?.(textarea, {
             onAfterFormat: () => {
                 requestAnimationFrame(autoHeight);
@@ -2148,6 +2323,7 @@
             const len = textarea.value.length;
             textarea.setSelectionRange(len, len);
         }
+        if (useOffscreenDock) syncOffscreenMirror();
 
         let committed = false;
         // 结束编辑：就地刷新该节点内容，不整树重建
@@ -2158,6 +2334,18 @@
                 activeNodeEditorSession = null;
             }
             closeLivePreview();
+            if (onDockWindowResize) {
+                window.removeEventListener('resize', onDockWindowResize);
+                onDockWindowResize = null;
+            }
+            if (dockDragCleanup) {
+                dockDragCleanup();
+                dockDragCleanup = null;
+            }
+            if (editorDock) {
+                editorDock.remove();
+                editorDock = null;
+            }
             if (editingNodeId === nodeId) editingNodeId = null;
 
             if (state.loadToken !== editLoadToken) {
@@ -3896,7 +4084,7 @@
             window.addEventListener('mousedown', (e) => {
                 suppressPanClick = false;
                 const panel = getEls().panel;
-                if (!panel || panel.contains(e.target) || e.target?.closest?.('.latex-live-preview')) return;
+                if (!panel || panel.contains(e.target) || e.target?.closest?.('.latex-live-preview, .mm-offscreen-editor-dock, #note-typo-popover')) return;
                 if (mergingSourceNodeId) {
                     stopInteractiveMergeMode();
                 }
@@ -3907,7 +4095,7 @@
                     closeDockTray();
                 }
                 const ae = document.activeElement;
-                if (ae && panel.contains(ae)) {
+                if (ae && (panel.contains(ae) || ae.closest?.('.mm-offscreen-editor-dock'))) {
                     ae.blur?.();
                 }
             }, { capture: true });

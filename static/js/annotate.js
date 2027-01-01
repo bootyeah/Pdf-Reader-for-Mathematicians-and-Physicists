@@ -407,7 +407,7 @@
 
         document.addEventListener('mousedown', (e) => {
             if (e.button !== 0) return;
-            if (e.target.closest('header') || e.target.closest('#note-modal')) return;
+            if (e.target.closest('header') || e.target.closest('#note-modal') || e.target.closest('.mm-offscreen-editor-dock') || e.target.closest('.latex-live-preview')) return;
             isCtrlKeyPressed = Boolean(e.ctrlKey);
 
             // 🚀 【阶段二/三：多阶段复杂图形拦截器 (自由高亮块 & 自由跨行括号 & 任意方向大括号)】

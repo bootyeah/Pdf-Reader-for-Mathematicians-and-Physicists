@@ -662,6 +662,11 @@ dragHeader.addEventListener('pointermove', (e) => {
     if (!isDragging || (noteDragPointerId !== null && e.pointerId !== noteDragPointerId)) return;
     if (!(e.buttons & 1)) { stopNoteHeaderDrag(e); return; }
     noteModalDragged = true;
+    if (els.noteModal.dataset.offscreenDock) {
+        delete els.noteModal.dataset.offscreenDock;
+        delete els.noteModal.dataset.offscreenPreviewHeight;
+        els.noteModal.classList.remove('is-offscreen-docked');
+    }
     const r = els.noteModal.getBoundingClientRect();
     const nextLeft = Math.max(8, Math.min(window.innerWidth - r.width - 8, initialLeft + e.clientX - startX));
     const nextTop = Math.max(8, Math.min(window.innerHeight - r.height - 8, initialTop + e.clientY - startY));
@@ -728,6 +733,24 @@ window.addEventListener('blur', () => stopNoteHeaderDrag());
 })();
 const syncNoteModalViewport = () => {
     if (!els.noteModal || els.noteModal.classList.contains('hidden')) return;
+    const dockSide = els.noteModal.dataset?.offscreenDock || '';
+    if ((dockSide === 'left' || dockSide === 'right') && typeof window.LatexLivePreview?.computeOffscreenDockLayout === 'function') {
+        const r = els.noteModal.getBoundingClientRect();
+        const anchorY = Number(els.noteModal.dataset.offscreenAnchorY);
+        const layout = window.LatexLivePreview.computeOffscreenDockLayout({
+            side: dockSide,
+            anchorY: Number.isFinite(anchorY) ? anchorY : r.top,
+            editorHeight: r.height || 260,
+            editorWidth: r.width || 320,
+            withPreview: Boolean(state.isEditingNote)
+        });
+        els.noteModal.dataset.offscreenPreviewHeight = String(layout.previewHeight || 0);
+        els.noteModal.style.width = `${layout.width}px`;
+        els.noteModal.style.height = `${layout.editorHeight}px`;
+        els.noteModal.style.left = `${layout.left}px`;
+        els.noteModal.style.top = `${layout.editorTop}px`;
+        return;
+    }
     if (!window.FloatingWindowLayers?.hasViewportBase(els.noteModal)) return;
     window.FloatingWindowLayers.syncViewportBottom(els.noteModal);
     const r = els.noteModal.getBoundingClientRect();

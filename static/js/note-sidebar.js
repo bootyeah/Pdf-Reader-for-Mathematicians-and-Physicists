@@ -206,28 +206,70 @@
 
             const defaultW = 320; // 加大后的默认宽度
             const defaultH = 260; // 加大后的默认高度
+            const willEditInitially = !(anno.note && !forceEditMode);
 
-            // 核心：每次打开，强行覆盖拉伸状态，恢复成默认大小！
-            els.noteModal.style.width = `${defaultW}px`;
-            els.noteModal.style.height = `${defaultH}px`;
+            // 识别跨屏/屏外触发方向（无论主屏在 PDF 点右侧草稿本，还是主屏在草稿本点左侧 PDF，统一在主屏对应侧停靠）
+            let offscreenSide = '';
+            if (clientX >= window.innerWidth - 2) {
+                offscreenSide = 'right';
+            } else if (clientX <= 2) {
+                offscreenSide = 'left';
+            } else if (window.ExtendedCursor?.isActive?.()) {
+                const extSt = window.ExtendedCursor.getState?.();
+                if (extSt?.offscreen) {
+                    offscreenSide = extSt.vx >= window.innerWidth ? 'right' : (extSt.vx < 0 ? 'left' : '');
+                }
+            }
 
-            // 用新尺寸计算防止溢出屏幕的边界
-            let left = clientX + 20, top = clientY;
-            if (left + defaultW > window.innerWidth) left = clientX - defaultW - 20;
-            if (top + defaultH > window.innerHeight) top = window.innerHeight - defaultH - 10;
-            
-            els.noteModal.style.left = `${Math.max(10, left)}px`;
-            els.noteModal.style.top = `${Math.max(10, top)}px`;
+            if (offscreenSide && typeof window.LatexLivePreview?.computeOffscreenDockLayout === 'function') {
+                const layout = window.LatexLivePreview.computeOffscreenDockLayout({
+                    side: offscreenSide,
+                    anchorY: clientY,
+                    editorHeight: defaultH,
+                    editorWidth: defaultW,
+                    withPreview: willEditInitially
+                });
+                els.noteModal.dataset.offscreenDock = offscreenSide;
+                els.noteModal.dataset.offscreenAnchorY = String(Math.round(clientY));
+                els.noteModal.dataset.offscreenPreviewHeight = String(layout.previewHeight || 0);
+                els.noteModal.classList.add('is-offscreen-docked');
+                els.noteModal.style.width = `${layout.width}px`;
+                els.noteModal.style.height = `${layout.editorHeight}px`;
+                els.noteModal.style.left = `${layout.left}px`;
+                els.noteModal.style.top = `${layout.editorTop}px`;
+            } else {
+                delete els.noteModal.dataset.offscreenDock;
+                delete els.noteModal.dataset.offscreenAnchorY;
+                delete els.noteModal.dataset.offscreenPreviewHeight;
+                els.noteModal.classList.remove('is-offscreen-docked');
+
+                // 核心：每次打开，强行覆盖拉伸状态，恢复成默认大小！
+                els.noteModal.style.width = `${defaultW}px`;
+                els.noteModal.style.height = `${defaultH}px`;
+
+                // 用新尺寸计算防止溢出屏幕四个边界
+                const toolbarBottom = typeof window.getReaderHeaderHeight === 'function'
+                    ? window.getReaderHeaderHeight()
+                    : (document.getElementById('main-toolbar')?.getBoundingClientRect().bottom || 56);
+                const minTop = Math.max(10, Math.ceil(toolbarBottom) + 6);
+                let left = clientX + 20, top = clientY;
+                if (left + defaultW > window.innerWidth - 10) left = clientX - defaultW - 20;
+                left = Math.max(10, Math.min(left, window.innerWidth - defaultW - 10));
+                top = Math.max(minTop, Math.min(top, window.innerHeight - defaultH - 10));
+
+                els.noteModal.style.left = `${left}px`;
+                els.noteModal.style.top = `${top}px`;
+            }
             window.FloatingWindowLayers?.clearViewportBase(els.noteModal);
 
-            if (anno.note && !forceEditMode) {
+            if (!willEditInitially) {
                 setNoteMode('preview');
                 renderNotePreview(anno.note, anno, pageNum);
             } else {
                 setNoteMode('edit');
                 setTimeout(() => {
                     if (!els.noteModal.classList.contains('hidden') && state.isEditingNote) {
-                        els.noteInput.focus();
+                        els.noteInput.focus({ preventScroll: true });
                     }
                 }, 50);
             }
@@ -295,6 +337,9 @@
             }, [state.activePageNum]);
 
             state.originalAnnoSnapshot = null; // 保存成功后清空快照
+            if (state.activePageNum) {
+                window.ExtendedScreen?.notifyPdfLiveChange?.(state.activePageNum);
+            }
             setNoteMode('preview');
 
             return currentAnno;
@@ -323,6 +368,28 @@
                 if (selectAllBtn) selectAllBtn.classList.remove('hidden'); 
                 state.isEditingNote = true;
                 window.TypoChecker?.syncMode?.(true, activeAnno?.type === 'text');
+                const dockSide = els.noteModal.dataset?.offscreenDock || '';
+                if ((dockSide === 'left' || dockSide === 'right') && typeof window.LatexLivePreview?.computeOffscreenDockLayout === 'function') {
+                    const curRect = els.noteModal.getBoundingClientRect();
+                    const metrics = window.LatexLivePreview.getSafeViewportMetrics();
+                    const aboveRoom = curRect.top - metrics.gap - metrics.safeTop;
+                    const expectedPreviewH = Number(els.noteModal.dataset.offscreenPreviewHeight) || 0;
+                    if (expectedPreviewH < 100 || aboveRoom < 110) {
+                        const anchorY = Number(els.noteModal.dataset.offscreenAnchorY);
+                        const layout = window.LatexLivePreview.computeOffscreenDockLayout({
+                            side: dockSide,
+                            anchorY: Number.isFinite(anchorY) ? anchorY : curRect.top,
+                            editorHeight: curRect.height || 260,
+                            editorWidth: curRect.width || 320,
+                            withPreview: true
+                        });
+                        els.noteModal.dataset.offscreenPreviewHeight = String(layout.previewHeight);
+                        els.noteModal.style.width = `${layout.width}px`;
+                        els.noteModal.style.height = `${layout.editorHeight}px`;
+                        els.noteModal.style.left = `${layout.left}px`;
+                        els.noteModal.style.top = `${layout.editorTop}px`;
+                    }
+                }
                 closeNoteLivePreview = window.LatexLivePreview.open(els.noteInput, els.noteModal, {
                     // 预览右键改了光标后，立即把正文文本块上的红光标同步过去。
                     onCaretMove: () => {
@@ -746,6 +813,7 @@
                     }
                     phantomMemo = { div: textDiv, annotationId: targetId, pageNum: targetPage, version: textAnnotationRenderVersion, cursor: cursorPos, text: newText, injectedHtml: nextHtml };
                     scheduleVirtualCursorSync();
+                    window.ExtendedScreen?.notifyPdfLiveChange?.(targetPage);
                 }
             }, delay); 
         });

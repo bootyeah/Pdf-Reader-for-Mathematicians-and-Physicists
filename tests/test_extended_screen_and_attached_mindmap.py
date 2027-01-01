@@ -912,6 +912,294 @@ class ExtendedScreenAndAttachedMindmapTest(unittest.TestCase):
             mob_ctx.close()
             pc_ctx.close()
 
+    def test_03_offscreen_stacked_editors_all_scenarios_and_cursor_feel(self):
+        """验证全场景跨屏停靠（预览框在上 + 文本编辑框在下）、跨屏鼠标编辑框选字及 HiDPI 鼠标手感校准。"""
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800}, device_scale_factor=1.5)
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        try:
+            page.goto(self.server.url, wait_until="domcontentloaded")
+            page.wait_for_function("() => typeof loadPDFFromFile === 'function' && !!window.MindMap && !!window.ExtendedCursor", timeout=10000)
+            page.evaluate("""async (b64) => {
+                localStorage.removeItem('reader_mindmap_attached');
+                sessionStorage.removeItem('reader_ext_cursor_scale_v1');
+                const bin = atob(b64);
+                const arr = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                await loadPDFFromFile(new File([arr], 'dock-test.pdf', { type: 'application/pdf' }));
+            }""", self.pdf_b64)
+            page.wait_for_selector("#page-wrapper-1", timeout=10000)
+            page.wait_for_function("() => state.pageDimensions && state.pageDimensions.length === 3")
+
+            # 1. 准备场景：展开右侧草稿本 + 左侧贴附导图，并在草稿区（x>1）与 PDF 正文区（x<1）各放文本块和批注
+            page.evaluate("""() => {
+                toggleSidecar(true, true);
+                updateZoom(1.45);
+                window.stampTextAnnotation(1, { text: '草稿区公式 $\\\\theta_0 = 0$ 与 MA(1) 重点笔记', x: 1.25, y: 0.28, notifySidecar: false });
+                window.stampTextAnnotation(1, { text: 'PDF 正文区定理 $\\\\alpha + \\\\beta = 1$', x: 0.25, y: 0.28, notifySidecar: false });
+                state.annotations[1].push({
+                    id: 'sidecar-arrow-note',
+                    type: 'arrow',
+                    color: '#2563eb',
+                    start: { x: 1.18, y: 0.45 },
+                    end: { x: 1.48, y: 0.45 },
+                    note: '草稿区已有附注 $x^2$',
+                    text: '[箭头]'
+                });
+                renderAnnotations(1, true);
+                window.ExtendedCursor._testSetOnline(true, 'sidecar');
+            }""")
+            page.wait_for_timeout(180)
+
+            # 2. 场景 A：PC 在 PDF 页面，副屏在右侧草稿本 -> 点击草稿区文本块（offRight）
+            page.evaluate("() => { document.getElementById('viewer-container').scrollLeft = 0; }")
+            page.wait_for_timeout(80)
+            sidecar_pt = page.evaluate("""() => {
+                const divs = [...document.querySelectorAll('#page-wrapper-1 .text-annotation')];
+                const target = divs.find(d => d.textContent.includes('草稿区公式'));
+                const r = target.getBoundingClientRect();
+                return { cx: (r.left + r.right) / 2, cy: (r.top + r.bottom) / 2, vw: window.innerWidth };
+            }""")
+            self.assertGreater(sidecar_pt["cx"], sidecar_pt["vw"], f"草稿区文本块应在主屏右边缘外: {sidecar_pt}")
+
+            page.evaluate("""([x, y]) => {
+                window.ExtendedCursor._testEnter(600, 320);
+                window.ExtendedCursor._testMoveTo(x, y);
+                window.ExtendedCursor._testDown(0);
+                window.ExtendedCursor._testUp(0);
+            }""", [sidecar_pt["cx"], sidecar_pt["cy"]])
+            page.wait_for_selector("#note-modal:not(.hidden)", timeout=3000)
+            page.wait_for_selector(".latex-live-preview .katex", timeout=3000)
+            page.wait_for_timeout(120)
+
+            dock_right = page.evaluate("""() => {
+                const pv = document.querySelector('.latex-live-preview').getBoundingClientRect();
+                const ed = document.getElementById('note-modal').getBoundingClientRect();
+                const tb = document.getElementById('main-toolbar').getBoundingClientRect();
+                return {
+                    pv, ed, tbBottom: tb.bottom,
+                    vw: window.innerWidth, vh: window.innerHeight,
+                    dockSide: document.getElementById('note-modal').dataset.offscreenDock,
+                    pvOffClass: document.querySelector('.latex-live-preview').classList.contains('is-offscreen-preview')
+                };
+            }""")
+            self.assertEqual(dock_right["dockSide"], "right")
+            self.assertTrue(dock_right["pvOffClass"])
+            # 预览框与编辑框均完整位于主屏右侧可视区内，且编辑框紧接在预览框下方
+            self.assertGreaterEqual(dock_right["pv"]["left"], 8.0)
+            self.assertLessEqual(dock_right["pv"]["right"], dock_right["vw"] + 1.0)
+            self.assertGreaterEqual(dock_right["pv"]["top"], dock_right["tbBottom"] - 1.0)
+            self.assertGreaterEqual(dock_right["ed"]["left"], 8.0)
+            self.assertLessEqual(dock_right["ed"]["right"], dock_right["vw"] + 1.0)
+            self.assertLessEqual(dock_right["ed"]["bottom"], dock_right["vh"] + 1.0)
+            self.assertGreaterEqual(dock_right["ed"]["top"], dock_right["pv"]["bottom"] + 6.0,
+                                    f"文本编辑框应位于预览框正下方: {dock_right}")
+            self.assertLessEqual(abs(dock_right["ed"]["left"] - dock_right["pv"]["left"]), 2.5)
+            self.assertLessEqual(abs(dock_right["ed"]["width"] - dock_right["pv"]["width"]), 2.5)
+            page.screenshot(path=str(self.out_dir / "pc-offscreen-sidecar-text-dock.png"))
+
+            # 在跨屏鼠标激活状态下，直接移动虚拟鼠标到主屏 #note-input 内点击定位光标、拖选并输入保存！
+            edit_res = page.evaluate("""() => {
+                const ta = document.getElementById('note-input');
+                const r = ta.getBoundingClientRect();
+                // 点在第一行开头附近定位光标
+                window.ExtendedCursor._testMoveTo(r.left + 14, r.top + 14);
+                window.ExtendedCursor._testDown(0);
+                window.ExtendedCursor._testUp(0);
+                const caretStart = ta.selectionStart;
+                // 在编辑框内拖拽划选一段文字
+                window.ExtendedCursor._testMoveTo(r.left + 14, r.top + 14);
+                window.ExtendedCursor._testDown(0);
+                window.ExtendedCursor._testMoveTo(r.left + 88, r.top + 14);
+                window.ExtendedCursor._testUp(0);
+                return {
+                    active: document.activeElement === ta,
+                    caretStart,
+                    selStart: ta.selectionStart,
+                    selEnd: ta.selectionEnd
+                };
+            }""")
+            self.assertTrue(edit_res["active"], f"虚拟鼠标点击后应聚焦到主屏文本编辑框: {edit_res}")
+            self.assertLess(edit_res["caretStart"], 6, f"虚拟鼠标点开头应精准落位光标: {edit_res}")
+            self.assertGreater(edit_res["selEnd"], edit_res["selStart"], f"虚拟鼠标在编辑框内拖动应能划选文本: {edit_res}")
+
+            page.keyboard.type("已修改")
+            # 点击保存按钮提交修改
+            page.evaluate("""() => {
+                const r = document.getElementById('save-note-btn').getBoundingClientRect();
+                window.ExtendedCursor._testMoveTo((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                window.ExtendedCursor._testDown(0);
+                window.ExtendedCursor._testUp(0);
+            }""")
+            page.wait_for_timeout(80)
+            saved_sidecar_text = page.evaluate("""() => {
+                return (state.annotations[1] || []).find(a => a.type === 'text' && a.x > 1)?.text || '';
+            }""")
+            self.assertIn("已修改", saved_sidecar_text)
+            page.evaluate("() => document.getElementById('close-note-btn').click()")
+
+            # 2b. 场景 A2：点击右侧草稿区已有附注的箭头（先以预览态弹出在主屏右边缘内，再点编辑切出上方预览框）
+            page.evaluate("""() => {
+                const a = (state.annotations[1] || []).find(item => item.id === 'sidecar-arrow-note');
+                openNoteModal(a, 1, window.innerWidth + 240, 320, false);
+            }""")
+            page.wait_for_selector("#note-modal:not(.hidden)", timeout=3000)
+            preview_only_box = page.evaluate("() => document.getElementById('note-modal').getBoundingClientRect().toJSON()")
+            self.assertLessEqual(preview_only_box["right"], 1280.0, f"已有附注在预览态也不得飞出屏幕右边缘: {preview_only_box}")
+            page.evaluate("""() => {
+                const r = document.getElementById('toggle-edit-btn').getBoundingClientRect();
+                window.ExtendedCursor._testMoveTo((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                window.ExtendedCursor._testDown(0);
+                window.ExtendedCursor._testUp(0);
+            }""")
+            page.wait_for_selector(".latex-live-preview .katex", timeout=3000)
+            page.wait_for_timeout(80)
+            arrow_edit_geom = page.evaluate("""() => ({
+                pv: document.querySelector('.latex-live-preview').getBoundingClientRect().toJSON(),
+                ed: document.getElementById('note-modal').getBoundingClientRect().toJSON()
+            })""")
+            self.assertGreaterEqual(arrow_edit_geom["ed"]["top"], arrow_edit_geom["pv"]["bottom"] + 6.0,
+                                    f"从预览态切到编辑态后编辑框应位于预览框正下方: {arrow_edit_geom}")
+            page.evaluate("() => document.getElementById('close-note-btn').click()")
+
+            # 3. 场景 B：PC 滚动到草稿本区域，点左侧屏幕外 PDF 正文区的文本块（offLeft）-> 统一在主屏左侧停靠（预览在上、编辑在下，且避让侧栏）
+            page.evaluate("""() => {
+                const v = document.getElementById('viewer-container');
+                v.scrollLeft = v.scrollWidth;
+            }""")
+            page.wait_for_timeout(120)
+            pdf_pt = page.evaluate("""() => {
+                const divs = [...document.querySelectorAll('#page-wrapper-1 .text-annotation')];
+                const target = divs.find(d => d.textContent.includes('PDF 正文区定理'));
+                const r = target.getBoundingClientRect();
+                return { cx: (r.left + r.right) / 2, cy: (r.top + r.bottom) / 2 };
+            }""")
+            self.assertLess(pdf_pt["cx"], 0, f"滚到草稿区后 PDF 文本块应位于主屏左侧之外: {pdf_pt}")
+            page.evaluate("""([x, y]) => {
+                window.ExtendedCursor._testMoveTo(x, y);
+                window.ExtendedCursor._testDown(0);
+                window.ExtendedCursor._testUp(0);
+            }""", [pdf_pt["cx"], pdf_pt["cy"]])
+            page.wait_for_selector("#note-modal:not(.hidden)", timeout=3000)
+            page.wait_for_selector(".latex-live-preview .katex", timeout=3000)
+            page.wait_for_timeout(120)
+            dock_left = page.evaluate("""() => {
+                const pv = document.querySelector('.latex-live-preview').getBoundingClientRect();
+                const ed = document.getElementById('note-modal').getBoundingClientRect();
+                const sb = document.getElementById('sidebar').getBoundingClientRect();
+                return {
+                    pv, ed, sbRight: sb.right,
+                    dockSide: document.getElementById('note-modal').dataset.offscreenDock
+                };
+            }""")
+            self.assertEqual(dock_left["dockSide"], "left")
+            self.assertGreaterEqual(dock_left["pv"]["left"], dock_left["sbRight"] + 4.0,
+                                    f"左侧停靠预览框应避让侧边栏: {dock_left}")
+            self.assertGreaterEqual(dock_left["ed"]["top"], dock_left["pv"]["bottom"] + 6.0,
+                                    f"左侧停靠编辑框应位于预览框正下方: {dock_left}")
+            self.assertLessEqual(abs(dock_left["ed"]["left"] - dock_left["pv"]["left"]), 2.5)
+            page.screenshot(path=str(self.out_dir / "pc-offscreen-pdf-from-sidecar-dock.png"))
+            page.evaluate("() => document.getElementById('close-note-btn').click()")
+
+            # 4. 场景 C：左侧贴附思维导图落在屏幕外（offLeft）-> 双击导图节点，主屏左侧出现「预览框 + 下方导图编辑框」且可鼠标直接点击保存
+            page.evaluate("""() => {
+                window.MindMap.toggle(true);
+                window.MindMap.setAttachedMode(true, { skipScroll: true });
+                const v = document.getElementById('viewer-container');
+                const mr = document.getElementById('mindmap-panel').getBoundingClientRect();
+                v.scrollLeft = Math.max(0, v.scrollLeft + mr.right - 90);
+            }""")
+            page.wait_for_timeout(150)
+            mm_card = page.evaluate("""() => {
+                const c = document.querySelector('#mindmap-panel .mm-card');
+                const r = c.getBoundingClientRect();
+                return { id: c.dataset.id, cx: (r.left + r.right) / 2, cy: (r.top + r.bottom) / 2 };
+            }""")
+            self.assertLess(mm_card["cx"], 0)
+            page.evaluate("""([x, y]) => {
+                window.ExtendedCursor._testMoveTo(x, y);
+                window.ExtendedCursor._testDown(0); window.ExtendedCursor._testUp(0);
+                window.ExtendedCursor._testDown(0); window.ExtendedCursor._testUp(0);
+            }""", [mm_card["cx"], mm_card["cy"]])
+            page.wait_for_selector(".mm-offscreen-editor-dock .mm-inline-editor", timeout=3000)
+            page.wait_for_selector(".latex-live-preview", timeout=3000)
+            page.wait_for_timeout(120)
+
+            mm_dock = page.evaluate("""() => {
+                const pv = document.querySelector('.latex-live-preview').getBoundingClientRect();
+                const dock = document.querySelector('.mm-offscreen-editor-dock').getBoundingClientRect();
+                const sb = document.getElementById('sidebar').getBoundingClientRect();
+                return { pv, dock, sbRight: sb.right, vw: window.innerWidth, vh: window.innerHeight };
+            }""")
+            self.assertGreaterEqual(mm_dock["pv"]["left"], mm_dock["sbRight"] + 4.0)
+            self.assertGreaterEqual(mm_dock["dock"]["top"], mm_dock["pv"]["bottom"] + 6.0,
+                                    f"导图主屏编辑框应位于预览框正下方: {mm_dock}")
+            self.assertLessEqual(abs(mm_dock["dock"]["left"] - mm_dock["pv"]["left"]), 2.5)
+            self.assertLessEqual(mm_dock["dock"]["bottom"], mm_dock["vh"] + 1.0)
+            page.locator(".mm-offscreen-editor-dock .mm-inline-editor").fill(r"主屏停靠编辑导图 $\sum_{i=1}^{n} x_i$")
+            page.wait_for_selector(".latex-live-preview .katex", timeout=3000)
+            page.evaluate("() => document.getElementById('eye-protection-btn').click()")
+            page.wait_for_timeout(100)
+            page.screenshot(path=str(self.out_dir / "pc-offscreen-mindmap-eye-dock.png"))
+            page.evaluate("() => document.getElementById('eye-protection-btn').click()")
+            # 用跨屏虚拟鼠标直接点击导图编辑框右上角「保存」按钮
+            page.evaluate("""() => {
+                const btn = document.querySelector('.mm-offscreen-editor-dock .mm-offscreen-save');
+                const r = btn.getBoundingClientRect();
+                window.ExtendedCursor._testMoveTo((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                window.ExtendedCursor._testDown(0);
+                window.ExtendedCursor._testUp(0);
+            }""")
+            page.wait_for_function("() => !document.querySelector('.mm-offscreen-editor-dock') && !document.querySelector('.latex-live-preview')", timeout=3000)
+            self.assertTrue(page.evaluate("() => document.querySelector('#mindmap-tree-root').textContent.includes('主屏停靠编辑导图')"))
+
+            # 5. 场景 D：正常屏幕内编辑回归验证（预览框仍在编辑框左右侧，不误入纵列停靠）
+            page.evaluate("() => window.ExtendedCursor.exit()")
+            page.evaluate("""() => {
+                const a = (state.annotations[1] || []).find(item => item.type === 'text' && item.x < 1);
+                openNoteModal(a, 1, 360, 220, true);
+            }""")
+            page.wait_for_selector(".latex-live-preview", timeout=3000)
+            page.wait_for_timeout(80)
+            normal_geom = page.evaluate("""() => ({
+                dockAttr: document.getElementById('note-modal').dataset.offscreenDock || '',
+                ed: document.getElementById('note-modal').getBoundingClientRect().toJSON(),
+                pv: document.querySelector('.latex-live-preview').getBoundingClientRect().toJSON()
+            })""")
+            self.assertEqual(normal_geom["dockAttr"], "")
+            self.assertGreaterEqual(normal_geom["pv"]["left"], normal_geom["ed"]["right"] - 1.0,
+                                    f"普通屏内编辑预览框应保持在编辑框右侧: {normal_geom}")
+            page.click("#close-note-btn")
+
+            # 6. 跨屏鼠标手感验证：1.5x HiDPI 下纯纵向与小幅慢移累积校准 + 物理像素网格对齐
+            calib_check = page.evaluate("""() => {
+                // 模拟未锁定时 150% DPI 下的纯纵向慢速移动（每步 2px CSS / 3px 物理 movementY）
+                const gate = window.__extendedCursorGate;
+                let cy = 200;
+                for (let i = 0; i < 10; i++) {
+                    cy += 2;
+                    gate({
+                        type: 'mousemove', isTrusted: true,
+                        clientX: 400, clientY: cy, movementX: 0, movementY: 3
+                    });
+                }
+                const scaleAfterVertical = window.ExtendedCursor.getState().movementScale;
+                // 验证跨屏开启后虚拟光标坐标与物理像素网格对齐（dpr=1.5）
+                window.ExtendedCursor._testEnter(400, 300);
+                window.ExtendedCursor._testMoveTo(410.33, 305.27);
+                const transform = document.getElementById('extended-virtual-cursor').style.transform;
+                window.ExtendedCursor.exit();
+                return { scaleAfterVertical, transform, dpr: window.devicePixelRatio };
+            }""")
+            self.assertAlmostEqual(calib_check["scaleAfterVertical"], 1.0 / 1.5, delta=0.02,
+                                   msg=f"1.5x HiDPI 下纯纵向小幅移动也应精确校准为 1/1.5: {calib_check}")
+            self.assertIn("translate3d(", calib_check["transform"])
+
+            self.assertEqual(errors, [], f"页面出现未捕获错误: {errors}")
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

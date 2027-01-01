@@ -2,6 +2,77 @@
 (() => {
     let active = null;
 
+    function getSafeViewportMetrics() {
+        const margin = 10;
+        const gap = 10;
+        const toolbarBottom = typeof window.getReaderHeaderHeight === 'function'
+            ? window.getReaderHeaderHeight()
+            : (document.getElementById('main-toolbar')?.getBoundingClientRect().bottom || 56);
+        const safeTop = Math.max(margin, Math.ceil(toolbarBottom) + 8);
+        const sidebarEl = document.getElementById('sidebar');
+        const sr = (sidebarEl && !sidebarEl.classList.contains('hidden')) ? sidebarEl.getBoundingClientRect() : null;
+        const defaultWidth = Math.min(320, Math.max(240, window.innerWidth - margin * 2));
+        const leftEdgeMin = (sr && sr.width > 20 && sr.right < window.innerWidth - defaultWidth - 20)
+            ? Math.ceil(sr.right) + 10
+            : (margin + 4);
+        const availH = Math.max(240, window.innerHeight - safeTop - margin);
+        return { margin, gap, safeTop, leftEdgeMin, availH, defaultWidth };
+    }
+
+    // 统一计算跨屏/屏外编辑时「预览框在上 + 文本编辑框在下」的停靠几何，保证全尺寸视口零遮挡、不越界。
+    function computeOffscreenDockLayout({
+        side = 'right',
+        anchorY = null,
+        editorHeight = 260,
+        editorWidth = 320,
+        withPreview = true
+    } = {}) {
+        const m = getSafeViewportMetrics();
+        const width = Math.min(
+            Math.max(260, Number(editorWidth) || m.defaultWidth),
+            Math.max(240, window.innerWidth - m.margin * 2)
+        );
+        const left = side === 'left'
+            ? Math.min(m.leftEdgeMin, window.innerWidth - width - m.margin)
+            : Math.max(m.margin, window.innerWidth - width - m.margin - 4);
+        const safeAnchorY = Number.isFinite(anchorY) ? anchorY : (m.safeTop + m.availH * 0.45);
+
+        if (!withPreview) {
+            const h = Math.min(Math.max(180, Number(editorHeight) || 260), m.availH);
+            const top = Math.max(
+                m.safeTop,
+                Math.min(Math.round(safeAnchorY - h * 0.35), window.innerHeight - m.margin - h)
+            );
+            return {
+                side, left, width,
+                previewTop: top, previewHeight: 0,
+                editorTop: top, editorHeight: h,
+                gap: m.gap, safeTop: m.safeTop
+            };
+        }
+
+        const desiredEditorH = Math.max(170, Number(editorHeight) || 260);
+        const maxEditorH = Math.max(165, Math.min(desiredEditorH, Math.round((m.availH - m.gap) * 0.52)));
+        const previewH = Math.min(300, Math.max(120, m.availH - m.gap - maxEditorH));
+        const finalEditorH = Math.min(maxEditorH, Math.max(150, m.availH - m.gap - previewH));
+        const totalH = previewH + m.gap + finalEditorH;
+        const pairTop = Math.max(
+            m.safeTop,
+            Math.min(Math.round(safeAnchorY - previewH * 0.55), window.innerHeight - m.margin - totalH)
+        );
+        return {
+            side,
+            left,
+            width,
+            previewTop: pairTop,
+            previewHeight: previewH,
+            editorTop: pairTop + previewH + m.gap,
+            editorHeight: finalEditorH,
+            gap: m.gap,
+            safeTop: m.safeTop
+        };
+    }
+
     function open(input, anchor, { onCaretMove = null } = {}) {
         active?.();
         const panel = document.createElement('aside');
@@ -177,16 +248,38 @@
                     ? window.getReaderHeaderHeight()
                     : (document.getElementById('main-toolbar')?.getBoundingClientRect().bottom || 56);
                 const safeTop = Math.max(margin, Math.ceil(toolbarBottom) + 8);
-                const width = Math.min(320, innerWidth - margin * 2);
+                const dockSide = anchor.dataset?.offscreenDock || '';
+                const isStackedDock = dockSide === 'left' || dockSide === 'right';
+                let width = Math.min(320, innerWidth - margin * 2);
                 const height = Math.min(Math.max(rect.height, 180), 400, Math.max(120, innerHeight - safeTop - margin));
                 const sideTop = Math.max(safeTop, Math.min(rect.top, innerHeight - height - margin));
                 const offLeft = rect.right <= margin + 12;
                 const offRight = rect.left >= innerWidth - margin - 12;
-                panel.classList.toggle('is-offscreen-preview', offLeft || offRight);
+                panel.classList.toggle('is-offscreen-preview', isStackedDock || offLeft || offRight);
 
                 let placement = null;
-                if (offLeft || offRight) {
-                    // 副屏编辑（贴附导图或无界草稿本落在电脑屏幕外）时，预览框稳固锚定在主屏对应侧边缘，绝不被顶部工具栏或侧栏遮挡
+                if (isStackedDock) {
+                    // 跨屏/屏外编辑统一纵列停靠：预览框稳固锚定在编辑框正上方，编辑框紧随其下；
+                    // 若编辑框因公式面板展开过高导致上方空间不足，自动退避至内侧而不重叠。
+                    const aboveSpace = Math.floor(rect.top - gap - safeTop);
+                    if (aboveSpace >= 100) {
+                        const anchorW = anchor.offsetWidth || Math.round(rect.width);
+                        width = Math.min(Math.max(260, Math.round(anchorW)), innerWidth - margin * 2);
+                        const preferredH = Number(anchor.dataset?.offscreenPreviewHeight) || 300;
+                        const maxHeight = Math.min(preferredH, aboveSpace);
+                        const left = Math.max(margin, Math.min(rect.left, innerWidth - width - margin));
+                        placement = { left, top: rect.top - gap - maxHeight, maxHeight };
+                    } else {
+                        const innerSideLeft = dockSide === 'right'
+                            ? (rect.left - width - gap)
+                            : (rect.right + gap);
+                        const left = (innerSideLeft >= margin && innerSideLeft + width <= innerWidth - margin)
+                            ? innerSideLeft
+                            : Math.max(margin, Math.min(rect.left, innerWidth - width - margin));
+                        placement = { left, top: sideTop, maxHeight: height };
+                    }
+                } else if (offLeft || offRight) {
+                    // 兜底：若有其他调用方仍传入落在屏外的锚点，预览框稳固锚定在主屏对应侧边缘
                     let left;
                     if (offLeft) {
                         const sidebarEl = document.getElementById('sidebar');
@@ -291,7 +384,7 @@
         window.addEventListener('scroll', onWindowScroll, { capture: true, passive: true });
         resizeObserver?.observe(anchor);
         if (input !== anchor) resizeObserver?.observe(input);
-        mutationObserver?.observe(anchor, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+        mutationObserver?.observe(anchor, { attributes: true, attributeFilter: ['style', 'class', 'hidden', 'data-offscreen-dock', 'data-offscreen-preview-height'] });
         if (anchor.parentElement && anchor.parentElement !== document.body && anchor.parentElement !== document.documentElement) {
             mutationObserver?.observe(anchor.parentElement, { childList: true });
         }
@@ -309,5 +402,5 @@
         return close;
     }
 
-    window.LatexLivePreview = { open };
+    window.LatexLivePreview = { open, computeOffscreenDockLayout, getSafeViewportMetrics };
 })();

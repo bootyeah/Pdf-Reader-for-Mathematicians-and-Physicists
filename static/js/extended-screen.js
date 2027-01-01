@@ -10,7 +10,7 @@
     const KIND_SIDECAR = 2;
 
     const CURSOR_SHAPES = {
-        default: { hx: 3, hy: 2, svg: '<svg viewBox="0 0 24 24"><path d="M4 2.5 L4 19.5 L8.6 15.1 L11.7 21.5 L14.1 20.3 L11 14 L17.3 14 Z" fill="#111827" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/></svg>' },
+        default: { hx: 4, hy: 2.5, svg: '<svg viewBox="0 0 24 24"><path d="M4 2.5 L4 19.5 L8.6 15.1 L11.7 21.5 L14.1 20.3 L11 14 L17.3 14 Z" fill="#111827" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/></svg>' },
         pointer: { hx: 8, hy: 2, svg: '<svg viewBox="0 0 24 24"><path d="M8.5 2.5 C9.6 2.5 10.3 3.2 10.3 4.3 V10.2 C10.8 9.8 11.4 9.6 12 9.8 C12.7 10 13.1 10.4 13.3 10.9 C13.9 10.5 14.7 10.5 15.3 10.9 C15.8 11.2 16.1 11.7 16.2 12.2 C16.9 11.9 17.8 12.2 18.2 12.9 C18.5 13.5 18.5 14.3 18.4 15.5 C18.2 17.9 17.1 20.4 15.5 21.5 H9.4 C8.2 21.5 7.2 20.8 6.6 19.7 L4.1 15.1 C3.6 14.2 3.9 13.1 4.7 12.6 C5.4 12.2 6.3 12.4 6.8 13.1 L7.2 13.7 V4.3 C7.2 3.2 7.7 2.5 8.5 2.5 Z" fill="#ffffff" stroke="#111827" stroke-width="1.6" stroke-linejoin="round"/></svg>' },
         text: { hx: 11, hy: 12, svg: '<svg viewBox="0 0 24 24"><path d="M8 4 H16 M12 4 V20 M8 20 H16" fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round"/><path d="M8 4 H16 M12 4 V20 M8 20 H16" fill="none" stroke="#111827" stroke-width="1.7" stroke-linecap="round"/></svg>' },
         crosshair: { hx: 12, hy: 12, svg: '<svg viewBox="0 0 24 24"><path d="M12 3 V21 M3 12 H21" fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round"/><path d="M12 3 V21 M3 12 H21" fill="none" stroke="#111827" stroke-width="1.6" stroke-linecap="round"/></svg>' },
@@ -72,11 +72,16 @@
     let pendingRawDy = 0;
     let pendingRawMods = {};
     let pendingMoveRaf = 0;
+    let pendingMoveNeedEffects = false;
+    let lastMoveAt = 0;
+    let lastMoveMag = 0;
     let lastClientX = 400;
     let lastClientY = 300;
     let prevNormalX = null;
     let prevNormalY = null;
-    const dpiRatioSamples = [];
+    let lastNormalMoveAt = 0;
+    let calibDpr = window.devicePixelRatio || 1;
+    let calibSamples = [];
     let movementScale = 1.0;
 
     let virtualButtons = 0;
@@ -89,16 +94,48 @@
     let hoverTooltipTimer = 0;
     let hoverTooltipSource = null;
     let activeTextSelection = false;
+    let activeInputSelection = null; // { el, anchor }
     let downInfo = null;
     let lastClickInfo = null;
     let pcCursorEl = null;
     let pcCursorLastShape = '';
     let lastEffectiveCursor = 'default';
+    let cachedCursorTarget = null;
+    let cachedCursorHandKey = '';
+    let cachedCursorShape = 'default';
+    let cachedBounds = null;
+    let cachedBoundsAt = 0;
 
     let cursorSendRaf = 0;
     let lastCursorSentKey = '';
+    let lastCursorWsAt = 0;
     let lastCursorHttpAt = 0;
     let lastOffscreenState = false;
+
+    const CALIB_STORAGE_KEY = 'reader_ext_cursor_scale_v1';
+    function getDprKey(dpr = window.devicePixelRatio || 1) {
+        return (Math.round(dpr * 100) / 100).toFixed(2);
+    }
+    function loadSavedMovementScale() {
+        try {
+            const raw = sessionStorage.getItem(CALIB_STORAGE_KEY);
+            if (!raw) return;
+            const map = JSON.parse(raw);
+            const saved = Number(map?.[getDprKey(window.devicePixelRatio || 1)]);
+            if (Number.isFinite(saved) && saved >= 0.25 && saved <= 2.5) {
+                movementScale = saved;
+            }
+        } catch (_) {}
+    }
+    function saveMovementScale(scale) {
+        try {
+            const raw = sessionStorage.getItem(CALIB_STORAGE_KEY);
+            const map = raw ? JSON.parse(raw) : {};
+            map[getDprKey(window.devicePixelRatio || 1)] = Math.round(scale * 10000) / 10000;
+            sessionStorage.setItem(CALIB_STORAGE_KEY, JSON.stringify(map));
+        } catch (_) {}
+    }
+    loadSavedMovementScale();
 
     // 缓存导图镜像所需的样式与字体（按需懒加载一次，永不重复请求）
     let mirrorCssPromise = null;
@@ -871,7 +908,128 @@
         return { node: bestNode, offset: Math.max(0, Math.min(len, lo)) };
     }
 
-    // ---------- 计算扩展虚拟空间边界 ----------
+    // ---------- 输入框内点击定位光标与拖拽选字（Pointer Lock 合成事件补偿） ----------
+    function isSelectableTextInput(el) {
+        if (!el || el.nodeType !== 1 || el.disabled) return false;
+        if (el.tagName === 'TEXTAREA') return true;
+        if (el.tagName === 'INPUT') {
+            const t = (el.type || 'text').toLowerCase();
+            return ['text', 'search', 'url', 'tel', 'password'].includes(t);
+        }
+        return false;
+    }
+
+    function textareaOffsetAtPoint(el, clientX, clientY) {
+        const value = String(el.value || '');
+        const len = value.length;
+        if (!len) return 0;
+        const rect = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        const isTextarea = el.tagName === 'TEXTAREA';
+        const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
+        const borderTop = parseFloat(cs.borderTopWidth) || 0;
+        const mirror = document.createElement('div');
+        mirror.style.cssText = [
+            'position:fixed',
+            'visibility:hidden',
+            'pointer-events:none',
+            'box-sizing:border-box',
+            'overflow:hidden',
+            'margin:0',
+            'border:0',
+            `left:${rect.left + borderLeft - el.scrollLeft}px`,
+            `top:${rect.top + borderTop - el.scrollTop}px`,
+            `width:${el.clientWidth}px`,
+            isTextarea ? 'white-space:pre-wrap;overflow-wrap:break-word;word-break:break-word;' : 'white-space:pre;'
+        ].join(';');
+        for (const prop of [
+            'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
+            'lineHeight', 'letterSpacing', 'wordSpacing', 'textIndent', 'tabSize',
+            'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'direction'
+        ]) {
+            mirror.style[prop] = cs[prop];
+        }
+        const textNode = document.createTextNode(value + '\u200b');
+        mirror.appendChild(textNode);
+        document.body.appendChild(mirror);
+        try {
+            const range = document.createRange();
+            const rectAt = i => {
+                range.setStart(textNode, i);
+                range.setEnd(textNode, Math.min(len + 1, i + 1));
+                const r = range.getBoundingClientRect();
+                if (r.height > 0 || r.width > 0) return r;
+                const rects = range.getClientRects();
+                return rects[0] || r;
+            };
+            let lo = 0, hi = len;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                const r = rectAt(mid);
+                if (r.bottom < clientY) lo = mid + 1;
+                else hi = mid;
+            }
+            const targetLineY = rectAt(Math.min(lo, len)).top;
+            let start = lo;
+            while (start > 0 && lo - start < 400) {
+                const r = rectAt(start - 1);
+                if (r.bottom < targetLineY - 2 && r.top < clientY - 2) break;
+                start--;
+            }
+            let end = lo;
+            while (end < len && end - lo < 400) {
+                const r = rectAt(end);
+                if (r.top > Math.max(clientY, targetLineY) + Math.max(16, r.height * 1.2)) break;
+                end++;
+            }
+            let bestIdx = len;
+            let bestScore = Infinity;
+            for (let i = start; i <= end; i++) {
+                const r = rectAt(i);
+                const dy = clientY < r.top ? (r.top - clientY) : (clientY > r.bottom ? (clientY - r.bottom) : 0);
+                const leftDist = Math.abs(clientX - r.left);
+                const leftScore = dy * dy * 25 + leftDist * leftDist;
+                if (leftScore < bestScore) {
+                    bestScore = leftScore;
+                    bestIdx = i;
+                }
+                if (i < len && value[i] !== '\n' && r.width > 0) {
+                    const rightDist = Math.abs(clientX - r.right);
+                    const rightScore = dy * dy * 25 + rightDist * rightDist;
+                    if (rightScore < bestScore) {
+                        bestScore = rightScore;
+                        bestIdx = i + 1;
+                    }
+                }
+            }
+            return Math.max(0, Math.min(len, bestIdx));
+        } finally {
+            mirror.remove();
+        }
+    }
+
+    function selectWordAtOffset(el, idx) {
+        const val = String(el.value || '');
+        if (!val.length) return;
+        const isWord = ch => /[\w\u4e00-\u9fff]/.test(ch);
+        let pos = Math.max(0, Math.min(idx, val.length - 1));
+        if (!isWord(val[pos]) && pos > 0 && isWord(val[pos - 1])) pos--;
+        if (!isWord(val[pos])) {
+            el.setSelectionRange(pos, Math.min(val.length, pos + 1));
+            return;
+        }
+        let s = pos, e = pos + 1;
+        while (s > 0 && isWord(val[s - 1])) s--;
+        while (e < val.length && isWord(val[e])) e++;
+        el.setSelectionRange(s, e);
+    }
+
+    // ---------- 计算扩展虚拟空间边界（带轻量缓存，避免每帧 mousemove 触发布局回流） ----------
+    function invalidateBoundsCache() {
+        cachedBounds = null;
+        cachedBoundsAt = 0;
+    }
+
     function computeVirtualBounds() {
         const vw = window.innerWidth;
         const vh = window.innerHeight;
@@ -910,8 +1068,18 @@
         return { vw, vh, minX, maxX, minY, maxY, mmRect, pdfRect, pageNum };
     }
 
-    function clampVirtualPosition(nextX, nextY) {
-        const b = computeVirtualBounds();
+    function getCachedVirtualBounds(force = false) {
+        const now = performance.now();
+        if (!force && cachedBounds && (now - cachedBoundsAt) < 120) {
+            return cachedBounds;
+        }
+        cachedBounds = computeVirtualBounds();
+        cachedBoundsAt = now;
+        return cachedBounds;
+    }
+
+    function clampVirtualPosition(nextX, nextY, useCache = false) {
+        const b = useCache ? getCachedVirtualBounds(false) : getCachedVirtualBounds(true);
         const cx = Math.max(b.minX, Math.min(b.maxX, nextX));
         let yMin = 0, yMax = b.vh;
         if (cx < 0 || cx >= b.vw) {
@@ -938,22 +1106,32 @@
         return pcCursorEl;
     }
 
-    function computeEffectiveCursor(target) {
-        if (typeof state !== 'undefined' && state.handDrag?.isDragging) return 'grabbing';
-        if (typeof state !== 'undefined' && (state.isHandToolActive || state.handDrag?.isSpaceDown)) {
-            if (target?.closest?.('#viewer-container') && !target.closest('#page-hud') && !target.closest('#mindmap-toolbar')) {
-                return 'grab';
-            }
+    function computeEffectiveCursor(target, allowCache = false) {
+        const dragging = typeof state !== 'undefined' && Boolean(state.handDrag?.isDragging);
+        if (dragging) return 'grabbing';
+        const handTool = typeof state !== 'undefined' && Boolean(state.isHandToolActive || state.handDrag?.isSpaceDown);
+        const handKey = handTool ? '1' : '0';
+        const dynamicTarget = Boolean(target?.classList?.contains?.('text-annotation') || target?.closest?.('.text-annotation'));
+        if (allowCache && !dynamicTarget && target === cachedCursorTarget && handKey === cachedCursorHandKey) {
+            return cachedCursorShape;
         }
-        if (!target || target.nodeType !== 1) return 'default';
-        const raw = getComputedStyle(target).cursor || 'default';
-        return normalizeCursorName(raw);
+        let shape = 'default';
+        if (handTool && target?.closest?.('#viewer-container') && !target.closest('#page-hud') && !target.closest('#mindmap-toolbar')) {
+            shape = 'grab';
+        } else if (target && target.nodeType === 1) {
+            const raw = getComputedStyle(target).cursor || 'default';
+            shape = normalizeCursorName(raw);
+        }
+        cachedCursorTarget = target;
+        cachedCursorHandKey = handKey;
+        cachedCursorShape = shape;
+        return shape;
     }
 
     function renderPcVirtualCursor(cursorName) {
         const el = ensurePcCursorEl();
         if (!extendedActive) {
-            el.hidden = true;
+            if (!el.hidden) el.hidden = true;
             return;
         }
         const shapeKey = normalizeCursorName(cursorName);
@@ -963,9 +1141,13 @@
             el.innerHTML = shape.svg;
         }
         const onPcScreen = (vx >= -24 && vx <= window.innerWidth + 24 && vy >= -24 && vy <= window.innerHeight + 24);
-        el.hidden = !onPcScreen;
+        if (el.hidden !== !onPcScreen) el.hidden = !onPcScreen;
         if (onPcScreen) {
-            el.style.transform = `translate3d(${(vx - shape.hx).toFixed(1)}px, ${(vy - shape.hy).toFixed(1)}px, 0)`;
+            // 对齐物理像素网格，消除 125%/150% HiDPI 缩放下的亚像素发虚与漂浮感
+            const dpr = window.devicePixelRatio || 1;
+            const px = Math.round((vx - shape.hx) * dpr) / dpr;
+            const py = Math.round((vy - shape.hy) * dpr) / dpr;
+            el.style.transform = `translate3d(${px}px, ${py}px, 0)`;
         }
     }
 
@@ -1034,7 +1216,7 @@
         if (!extendedActive || !phoneOnline) {
             return { visible: false, target: '', x: 0, y: 0, cursor: 'default', down: false, button: 0, drag: null, page: 0 };
         }
-        const b = computeVirtualBounds();
+        const b = getCachedVirtualBounds(false);
         const down = virtualButtons !== 0;
         const button = down ? lastDownButton : 0;
         const multi = isMultiDevice();
@@ -1119,7 +1301,10 @@
         if (!force && key === lastCursorSentKey) return;
         lastCursorSentKey = key;
         const msg = { type: 'pc_cursor', ...payload };
-        if (phone.sendWsJson(msg)) return;
+        if (phone.sendWsJson(msg)) {
+            lastCursorWsAt = performance.now();
+            return;
+        }
         // HTTP 兜底（限频 120ms，关键状态立即发）
         const now = performance.now();
         if (force || now - lastCursorHttpAt >= 120) {
@@ -1387,11 +1572,7 @@
         }
     }
 
-    function processVirtualMove(nextX, nextY, mods = {}, rawDx = 0, rawDy = 0) {
-        const clamped = clampVirtualPosition(nextX, nextY);
-        vx = clamped.x;
-        vy = clamped.y;
-
+    function processVirtualMoveEffects(mods = {}, rawDx = 0, rawDy = 0) {
         // 抓手拖拽零开销快路径：跳过 elementFromPoint、hover 样式重算、getComputedStyle 与草稿截帧，保证 120fps 零卡顿
         if (typeof state !== 'undefined' && state.handDrag?.isDragging) {
             hideHoverTooltip();
@@ -1404,11 +1585,13 @@
             });
             lastEffectiveCursor = 'grabbing';
             renderPcVirtualCursor('grabbing');
-            scheduleCursorSend(false);
+            sendCursorNow(false);
             return viewerEl;
         }
 
         const target = elementFromExtendedPoint(vx, vy);
+        // 在修改 .ext-hover 类名之前读取光标样式（且同目标命中缓存），避免每帧触发同步样式重算
+        const nextCursor = computeEffectiveCursor(target, true);
         updateVirtualHover(target, mods);
 
         const moveInit = {
@@ -1425,6 +1608,20 @@
         }
         dispatchSynthetic(target, MouseEvent, 'mousemove', moveInit);
 
+        // 支持在主屏/副屏的 <textarea>/<input> 编辑框内直接拖拽划选文字
+        if (activeInputSelection && (virtualButtons & 1) && activeInputSelection.el?.isConnected) {
+            const el = activeInputSelection.el;
+            const idx = textareaOffsetAtPoint(el, vx, vy);
+            const anchor = activeInputSelection.anchor;
+            try {
+                el.setSelectionRange(
+                    Math.min(anchor, idx),
+                    Math.max(anchor, idx),
+                    idx < anchor ? 'backward' : 'forward'
+                );
+            } catch (_) {}
+        }
+
         // 支持在屏幕内或副屏 PDF 文本层上直接拖拽选字高亮
         if (activeTextSelection && (virtualButtons & 1)) {
             const cp = caretPointAt(target, vx, vy);
@@ -1433,9 +1630,14 @@
             }
         }
 
-        lastEffectiveCursor = computeEffectiveCursor(target);
+        // 若是文本块缩放角等动态 cursor 元素，mousemove 触发 resize-hover 后再复核一次
+        const finalCursor = (target?.classList?.contains?.('text-annotation') || target?.closest?.('.text-annotation'))
+            ? computeEffectiveCursor(target, false)
+            : nextCursor;
+        lastEffectiveCursor = finalCursor;
         renderPcVirtualCursor(lastEffectiveCursor);
-        scheduleCursorSend(false);
+        // 直接推送当前帧副屏光标，彻底消除 rAF 套 rAF 的 +16.7ms 额外延迟
+        sendCursorNow(false);
 
         const nowOffscreen = (vx < 0 || vx >= window.innerWidth || vy < 0 || vy >= window.innerHeight);
         if (nowOffscreen !== lastOffscreenState) {
@@ -1448,22 +1650,32 @@
         return target;
     }
 
+    function processVirtualMove(nextX, nextY, mods = {}, rawDx = 0, rawDy = 0) {
+        const clamped = clampVirtualPosition(nextX, nextY, false);
+        vx = clamped.x;
+        vy = clamped.y;
+        renderPcVirtualCursor(lastEffectiveCursor);
+        return processVirtualMoveEffects(mods, rawDx, rawDy);
+    }
+
     function flushPendingRawMove() {
         if (pendingMoveRaf) {
             cancelAnimationFrame(pendingMoveRaf);
             pendingMoveRaf = 0;
         }
-        if (pendingRawDx === 0 && pendingRawDy === 0) return;
+        if (!pendingMoveNeedEffects && pendingRawDx === 0 && pendingRawDy === 0) return;
         const dx = pendingRawDx;
         const dy = pendingRawDy;
         const mods = pendingRawMods;
         pendingRawDx = 0;
         pendingRawDy = 0;
-        processVirtualMove(vx + dx, vy + dy, mods, dx, dy);
+        pendingMoveNeedEffects = false;
+        processVirtualMoveEffects(mods, dx, dy);
     }
 
     function processVirtualDown(button, buttonsMask, mods = {}) {
         flushPendingRawMove();
+        invalidateBoundsCache();
         hideHoverTooltip();
         lastDownButton = button;
         virtualButtons = buttonsMask || (virtualButtons | (button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : 0));
@@ -1474,6 +1686,7 @@
         activePointerTarget = target;
         downInfo = { button, x: vx, y: vy, target, time: performance.now(), moved: false };
         activeTextSelection = false;
+        activeInputSelection = null;
 
         const init = {
             bubbles: true, cancelable: true, view: window,
@@ -1489,21 +1702,37 @@
 
         if (button === 0 && mdEvt && !mdEvt.defaultPrevented) {
             focusEditableTarget(target);
-            // 命中 PDF 文本层且非抓手/矢量绘制模式时，开启原生文字拖选
-            const inTextLayer = Boolean(target?.closest?.('.textLayer'));
-            const handActive = Boolean(typeof state !== 'undefined' && (state.isHandToolActive || state.handDrag?.isSpaceDown));
-            if (inTextLayer && !handActive && !state.drawingArrow?.isDrawing) {
-                const cp = caretPointAt(target, vx, vy);
-                if (cp) {
-                    try {
-                        window.getSelection?.()?.collapse(cp.node, cp.offset);
-                        activeTextSelection = true;
-                    } catch (_) {}
+            // 跨屏鼠标模式下点击 <textarea>/<input> 精准落位光标并支持拖拽选字
+            if (isSelectableTextInput(target)) {
+                const idx = textareaOffsetAtPoint(target, vx, vy);
+                try {
+                    if (mods.shiftKey && typeof target.selectionStart === 'number') {
+                        const anchor = target.selectionDirection === 'backward' ? target.selectionEnd : target.selectionStart;
+                        target.setSelectionRange(Math.min(anchor, idx), Math.max(anchor, idx), idx < anchor ? 'backward' : 'forward');
+                        activeInputSelection = { el: target, anchor };
+                    } else {
+                        target.setSelectionRange(idx, idx);
+                        activeInputSelection = { el: target, anchor: idx };
+                    }
+                    target.dispatchEvent(new Event('select', { bubbles: true }));
+                } catch (_) {}
+            } else {
+                // 命中 PDF 文本层且非抓手/矢量绘制模式时，开启原生文字拖选
+                const inTextLayer = Boolean(target?.closest?.('.textLayer'));
+                const handActive = Boolean(typeof state !== 'undefined' && (state.isHandToolActive || state.handDrag?.isSpaceDown));
+                if (inTextLayer && !handActive && !state.drawingArrow?.isDrawing) {
+                    const cp = caretPointAt(target, vx, vy);
+                    if (cp) {
+                        try {
+                            window.getSelection?.()?.collapse(cp.node, cp.offset);
+                            activeTextSelection = true;
+                        } catch (_) {}
+                    }
                 }
             }
         }
 
-        lastEffectiveCursor = computeEffectiveCursor(target);
+        lastEffectiveCursor = computeEffectiveCursor(target, false);
         renderPcVirtualCursor(lastEffectiveCursor);
         scheduleCursorSend(true);
         maybeTriggerMirrorRefreshForTarget(target, false);
@@ -1512,15 +1741,18 @@
 
     function processVirtualUp(button, buttonsMask, mods = {}) {
         flushPendingRawMove();
+        invalidateBoundsCache();
         const bit = button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : 0;
         virtualButtons = typeof buttonsMask === 'number' ? buttonsMask : (virtualButtons & ~bit);
         const target = elementFromExtendedPoint(vx, vy);
         const pTarget = activePointerTarget?.isConnected ? activePointerTarget : target;
         const prevDown = downInfo;
+        const prevInputSel = activeInputSelection;
         activePointerTarget = null;
         downInfo = null;
         const wasSelecting = activeTextSelection;
         activeTextSelection = false;
+        activeInputSelection = null;
 
         const init = {
             bubbles: true, cancelable: true, view: window,
@@ -1533,6 +1765,10 @@
             });
         }
         dispatchSynthetic(target, MouseEvent, 'mouseup', init);
+
+        if (prevInputSel?.el?.isConnected) {
+            try { prevInputSel.el.dispatchEvent(new Event('select', { bubbles: true })); } catch (_) {}
+        }
 
         const movedDist = prevDown ? Math.hypot(vx - prevDown.x, vy - prevDown.y) : 999;
         if (prevDown && prevDown.button === button && movedDist < 7) {
@@ -1547,6 +1783,13 @@
                 );
                 dispatchSynthetic(target, MouseEvent, 'click', { ...init, detail: isDbl ? 2 : 1 });
                 if (isDbl) {
+                    if (isSelectableTextInput(target)) {
+                        const idx = textareaOffsetAtPoint(target, vx, vy);
+                        try {
+                            selectWordAtOffset(target, idx);
+                            target.dispatchEvent(new Event('select', { bubbles: true }));
+                        } catch (_) {}
+                    }
                     dispatchSynthetic(target, MouseEvent, 'dblclick', { ...init, detail: 2 });
                     lastClickInfo = null;
                 } else {
@@ -1558,7 +1801,7 @@
             restoreGuardedViewerScrollIfNeeded();
         }
 
-        lastEffectiveCursor = computeEffectiveCursor(target);
+        lastEffectiveCursor = computeEffectiveCursor(target, false);
         renderPcVirtualCursor(lastEffectiveCursor);
         scheduleCursorSend(true);
         if (wasSelecting || movedDist >= 2 || button === 0 || button === 2) {
@@ -1580,6 +1823,7 @@
 
     function processVirtualWheel(deltaX, deltaY, deltaZ, deltaMode, mods = {}) {
         flushPendingRawMove();
+        invalidateBoundsCache();
         hideHoverTooltip();
         offscreenScrollGuardUntil = 0;
         const target = elementFromExtendedPoint(vx, vy);
@@ -1598,31 +1842,73 @@
         return target;
     }
 
-    // ---------- Pointer Lock 接管与自动 DPI 校准 ----------
+    // ---------- Pointer Lock 接管与双轴累积自动 DPI 校准 ----------
+    function resetNormalTracking(clearSamples = false) {
+        prevNormalX = null;
+        prevNormalY = null;
+        lastNormalMoveAt = 0;
+        if (clearSamples) {
+            calibSamples = [];
+            calibDpr = window.devicePixelRatio || 1;
+            movementScale = 1.0;
+            loadSavedMovementScale();
+        }
+    }
+
     function calibrateMovementScale(e) {
-        if (prevNormalX !== null && prevNormalY !== null) {
+        const now = performance.now();
+        const dpr = window.devicePixelRatio || 1;
+        if (Math.abs(dpr - calibDpr) > 0.02) {
+            resetNormalTracking(true);
+        }
+        if (prevNormalX !== null && prevNormalY !== null && (now - lastNormalMoveAt) <= 120) {
             const dcx = e.clientX - prevNormalX;
             const dcy = e.clientY - prevNormalY;
             const mx = e.movementX || 0;
             const my = e.movementY || 0;
-            if (Math.abs(dcx) >= 4 && Math.abs(mx) >= 4 && Math.sign(dcx) === Math.sign(mx)) {
-                const ratio = Math.abs(mx / dcx);
-                if (ratio > 0.4 && ratio < 4.0) {
-                    dpiRatioSamples.push(ratio);
-                    if (dpiRatioSamples.length > 9) dpiRatioSamples.shift();
-                    const sorted = [...dpiRatioSamples].sort((a, b) => a - b);
-                    const med = sorted[sorted.length >> 1];
-                    const dpr = window.devicePixelRatio || 1;
-                    if (dpr > 1.05 && Math.abs(med - dpr) < Math.abs(med - 1)) {
-                        movementScale = 1 / dpr;
-                    } else {
-                        movementScale = 1.0;
+            // 兼容小幅慢移与纯纵向移动，按双轴累积比值精确还原 1:1 Windows 原生鼠标速度
+            if (Math.abs(dcx) <= 240 && Math.abs(dcy) <= 240 && Math.abs(mx) <= 480 && Math.abs(my) <= 480) {
+                let cDelta = 0, mDelta = 0;
+                if (dcx !== 0 && mx !== 0 && Math.sign(dcx) === Math.sign(mx)) {
+                    cDelta += Math.abs(dcx);
+                    mDelta += Math.abs(mx);
+                }
+                if (dcy !== 0 && my !== 0 && Math.sign(dcy) === Math.sign(my)) {
+                    cDelta += Math.abs(dcy);
+                    mDelta += Math.abs(my);
+                }
+                if (cDelta >= 1 && mDelta >= 1) {
+                    const instantRatio = mDelta / cDelta;
+                    if (instantRatio >= 0.35 && instantRatio <= 4.5) {
+                        calibSamples.push({ c: cDelta, m: mDelta });
+                        if (calibSamples.length > 32) calibSamples.shift();
+                        let sumC = 0, sumM = 0;
+                        for (let i = 0; i < calibSamples.length; i++) {
+                            sumC += calibSamples[i].c;
+                            sumM += calibSamples[i].m;
+                        }
+                        if (sumC >= 4) {
+                            const ratio = sumM / sumC;
+                            let nextScale = null;
+                            if (dpr > 1.05 && Math.abs(ratio - dpr) <= dpr * 0.08) {
+                                nextScale = 1 / dpr;
+                            } else if (Math.abs(ratio - 1.0) <= 0.08) {
+                                nextScale = 1.0;
+                            } else if (sumC >= 12) {
+                                nextScale = 1 / ratio;
+                            }
+                            if (nextScale !== null) {
+                                movementScale = Math.max(0.25, Math.min(2.5, nextScale));
+                                saveMovementScale(movementScale);
+                            }
+                        }
                     }
                 }
             }
         }
         prevNormalX = e.clientX;
         prevNormalY = e.clientY;
+        lastNormalMoveAt = now;
         lastClientX = e.clientX;
         lastClientY = e.clientY;
     }
@@ -1648,17 +1934,38 @@
         e.stopImmediatePropagation();
 
         if (type === 'mousemove') {
-            let dx = (e.movementX || 0) * movementScale;
-            let dy = (e.movementY || 0) * movementScale;
-            // 过滤 Windows Chromium 初次进入 Pointer Lock 时偶发的瞬移尖峰
-            if (performance.now() - lockAcquiredAt < 90 && (Math.abs(dx) > 380 || Math.abs(dy) > 380)) {
+            const now = performance.now();
+            const dx = (e.movementX || 0) * movementScale;
+            const dy = (e.movementY || 0) * movementScale;
+            // 过滤 Windows Chromium 初次进入 Pointer Lock 或偶发中心重置导致的异常瞬移尖峰
+            if (now - lockAcquiredAt < 90 && (Math.abs(dx) > 380 || Math.abs(dy) > 380)) {
+                return;
+            }
+            const mag = Math.hypot(dx, dy);
+            const spikeLimit = Math.max(680, window.innerWidth * 0.65);
+            if (mag > spikeLimit && lastMoveMag < 60 && (now - lastMoveAt) < 40) {
                 return;
             }
             if (dx === 0 && dy === 0) return;
-            // 按显示器帧率合并高回报率鼠标事件（125~1000Hz），避免单帧内反复触发布局回流与掉帧
+            lastMoveAt = now;
+            lastMoveMag = mag;
+
+            // 立即同步更新虚拟坐标与 PC 光标 GPU 图层变换（零 rAF 排队延迟，手感紧跟物理鼠标）
+            const clamped = clampVirtualPosition(vx + dx, vy + dy, true);
+            vx = clamped.x;
+            vy = clamped.y;
+            renderPcVirtualCursor(lastEffectiveCursor);
+
+            // 副屏光标直接推送（>=8ms 限频，最高 ~120Hz，消除 rAF 套 rAF 的拖影与发飘感）
+            if (phoneOnline && (now - lastCursorWsAt >= 8)) {
+                sendCursorNow(false);
+            }
+
+            // 仅将命中检测、悬停反馈与合成事件合并到帧回调，不拖慢光标位姿呈现
             pendingRawDx += dx;
             pendingRawDy += dy;
             pendingRawMods = extractMods(e);
+            pendingMoveNeedEffects = true;
             if (!pendingMoveRaf) {
                 pendingMoveRaf = requestAnimationFrame(flushPendingRawMove);
             }
@@ -1685,11 +1992,23 @@
         }
     }
 
+    document.addEventListener('mouseleave', () => resetNormalTracking(false));
+    window.addEventListener('resize', () => {
+        invalidateBoundsCache();
+        if (Math.abs((window.devicePixelRatio || 1) - calibDpr) > 0.02) {
+            resetNormalTracking(true);
+        }
+    });
+
     document.addEventListener('pointerlockchange', () => {
         const lockedNow = Boolean(document.pointerLockElement === document.documentElement || document.pointerLockElement === document.body);
         pointerLocked = lockedNow;
+        resetNormalTracking(false);
         if (lockedNow) {
             lockAcquiredAt = performance.now();
+            lastMoveAt = 0;
+            lastMoveMag = 0;
+            invalidateBoundsCache();
             if (!extendedActive) {
                 extendedActive = true;
                 activateExtendedVisuals();
@@ -1706,11 +2025,13 @@
     });
 
     window.addEventListener('blur', () => {
+        resetNormalTracking(false);
         if (extendedActive && !virtualOnlyMode) exitExtendedMode();
     });
 
     // 滚动阅读器时同步重算虚拟光标映射，并在副屏输入期间拦截浏览器原生 RevealSelection 强行跳屏
     document.getElementById('viewer-container')?.addEventListener('scroll', () => {
+        invalidateBoundsCache();
         if (extendedActive) {
             restoreGuardedViewerScrollIfNeeded();
             scheduleCursorSend(false);
@@ -1735,10 +2056,12 @@
 
     function activateExtendedVisuals() {
         document.body.classList.add('extended-cursor-active');
+        invalidateBoundsCache();
+        cachedCursorTarget = null;
         vx = Math.max(0, Math.min(window.innerWidth - 1, lastClientX || window.innerWidth / 2));
         vy = Math.max(0, Math.min(window.innerHeight - 1, lastClientY || window.innerHeight / 2));
         const target = elementFromExtendedPoint(vx, vy);
-        lastEffectiveCursor = computeEffectiveCursor(target);
+        lastEffectiveCursor = computeEffectiveCursor(target, false);
         renderPcVirtualCursor(lastEffectiveCursor);
         updateExtendedUI();
         syncAvailableToServer(true);
@@ -1804,6 +2127,10 @@
         if (pendingMoveRaf) { cancelAnimationFrame(pendingMoveRaf); pendingMoveRaf = 0; }
         pendingRawDx = 0;
         pendingRawDy = 0;
+        pendingMoveNeedEffects = false;
+        activeInputSelection = null;
+        cachedCursorTarget = null;
+        invalidateBoundsCache();
         // 清理任何按住未松开的虚拟按键，防止抓手/绘制/拖拽卡死
         if (virtualButtons & 1) processVirtualUp(0, virtualButtons & ~1, {});
         if (virtualButtons & 2) processVirtualUp(2, virtualButtons & ~2, {});
@@ -2236,10 +2563,12 @@
             if (!phoneOnline) return;
             const t = e.target;
             if (!t || t.nodeType !== 1) return;
-            if ((anyOnMindmap || serverScene === 'mindmap' || mirrorScene === 'mindmap') && t.closest?.('#mindmap-panel')) {
+            if ((anyOnMindmap || serverScene === 'mindmap' || mirrorScene === 'mindmap') && t.closest?.('#mindmap-panel, .mm-offscreen-editor-dock')) {
                 scheduleMindmapPush(65);
-            } else if ((anyOnSidecar || serverScene === 'sidecar') && extendedActive && t.closest?.('.page-wrapper')) {
-                const p = Number(t.closest('.page-wrapper')?.dataset.pageNum) || currentActivePdfPage();
+            } else if ((anyOnSidecar || serverScene === 'sidecar') && extendedActive && t.closest?.('.page-wrapper, #note-modal')) {
+                const p = Number(t.closest('.page-wrapper')?.dataset.pageNum)
+                    || (typeof state !== 'undefined' ? Number(state.activePageNum) : 0)
+                    || currentActivePdfPage();
                 scheduleSidecarLivePush(p, 85);
             }
         };
@@ -2280,6 +2609,7 @@
             vx,
             vy,
             cursor: lastEffectiveCursor,
+            movementScale,
             phoneOnline,
             serverScene,
             extendedScene,
@@ -2310,6 +2640,7 @@
 
     window.ExtendedScreen = {
         onMindmapLayoutChange: () => {
+            invalidateBoundsCache();
             updateExtendedUI();
             if (!phoneOnline) return;
             syncAvailableToServer(true);

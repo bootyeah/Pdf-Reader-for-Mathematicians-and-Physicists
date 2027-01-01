@@ -263,6 +263,9 @@
                 if (typeof closeAnnoColorPopover === 'function') closeAnnoColorPopover();
                 window.TypoChecker?.reset?.();
                 window.blurReaderFocusWithin?.(els.noteModal);
+                delete els.noteModal.dataset.offscreenDock;
+                delete els.noteModal.dataset.offscreenPreviewHeight;
+                els.noteModal.classList.remove('is-offscreen-docked');
                 els.noteModal.classList.add('hidden');
                 state.activeAnnotationId = null;
                 state.isEditingNote = false;
