@@ -1664,6 +1664,7 @@
         if (!extendedActive) return;
         const viewer = document.getElementById('viewer-container');
         if (!viewer || state.handDrag?.isDragging) return;
+        cancelVirtualSmoothScroll(viewer);
         const now = performance.now();
         if (now >= offscreenScrollGuardUntil) {
             offscreenGuardLeft = viewer.scrollLeft;
@@ -1700,22 +1701,335 @@
         }
     }
 
-    function scrollNearestScrollable(target, deltaX, deltaY) {
+    // ---------- 跨屏鼠标原生级丝滑滚轮引擎（临界阻尼弹簧，对齐 Chromium/Edge Windows Impulse 手感） ----------
+    const VIRTUAL_SCROLL_OMEGA = 36;          // 自然角频率 (rad/s)：单格 ~175ms 落定，首帧即动、连续叠加零顿挫、无过冲
+    const VIRTUAL_SCROLL_POS_EPS = 0.45;      // 位置收敛阈值 (px)
+    const VIRTUAL_SCROLL_VEL_EPS = 12;        // 速度收敛阈值 (px/s)
+    const virtualSmoothScrolls = new Map();   // Element -> 平滑滚动状态
+    let postWheelHoverTimer = 0;
+    let postWheelHoverMods = {};
+    let lastFineWheelAt = 0;
+    let fineWheelStreamUntil = 0;
+
+    function prefersReducedMotion() {
+        return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+    }
+
+    function isContinuousFineWheel(deltaMode, dx, dy, now) {
+        if (deltaMode !== 0) {
+            lastFineWheelAt = 0;
+            fineWheelStreamUntil = 0;
+            return false;
+        }
+        const maxAbs = Math.max(Math.abs(dx), Math.abs(dy));
+        if (now < fineWheelStreamUntil && (now - lastFineWheelAt) <= 45) {
+            lastFineWheelAt = now;
+            fineWheelStreamUntil = now + 80;
+            return true;
+        }
+        // 识别高精度触控板连续像素流（<32ms 高频且 <28px 细粒度）；标准鼠标滚轮（含 1 行 ≈ 33.3px 及 100/120px）恒走平滑曲线
+        if (maxAbs > 0 && maxAbs < 28) {
+            const dt = now - lastFineWheelAt;
+            lastFineWheelAt = now;
+            if (dt > 0 && dt < 32) {
+                fineWheelStreamUntil = now + 80;
+                return true;
+            }
+            return false;
+        }
+        lastFineWheelAt = 0;
+        fineWheelStreamUntil = 0;
+        return false;
+    }
+
+    function cancelVirtualSmoothScroll(el) {
+        const st = virtualSmoothScrolls.get(el);
+        if (!st) return;
+        if (st.rafId) cancelAnimationFrame(st.rafId);
+        virtualSmoothScrolls.delete(el);
+    }
+
+    function cancelAllVirtualSmoothScrolls() {
+        clearTimeout(postWheelHoverTimer);
+        postWheelHoverTimer = 0;
+        lastFineWheelAt = 0;
+        fineWheelStreamUntil = 0;
+        for (const st of virtualSmoothScrolls.values()) {
+            if (st.rafId) cancelAnimationFrame(st.rafId);
+        }
+        virtualSmoothScrolls.clear();
+    }
+
+    function refreshHoverAfterWheel(mods) {
+        clearTimeout(postWheelHoverTimer);
+        postWheelHoverTimer = 0;
+        if (!extendedActive) return;
+        invalidateBoundsCache();
+        const nextHover = elementFromExtendedPoint(vx, vy);
+        updateVirtualHover(nextHover, mods || postWheelHoverMods);
+        const nextCursor = computeEffectiveCursor(nextHover, false);
+        if (nextCursor !== lastEffectiveCursor) {
+            lastEffectiveCursor = nextCursor;
+            renderPcVirtualCursor(lastEffectiveCursor);
+        }
+        scheduleCursorSend(false);
+    }
+
+    function schedulePostWheelHoverRefresh(mods, delayMs = 95) {
+        postWheelHoverMods = mods || {};
+        clearTimeout(postWheelHoverTimer);
+        postWheelHoverTimer = setTimeout(() => {
+            postWheelHoverTimer = 0;
+            // 平滑动画尚在进行时留待落定帧统一刷新，避免动画中途触发 elementFromPoint 强制回流
+            if (virtualSmoothScrolls.size > 0) return;
+            refreshHoverAfterWheel(postWheelHoverMods);
+        }, delayMs);
+    }
+
+    function findScrollableAncestor(target, axis, delta) {
+        if (!delta) return null;
+        const isY = axis === 'y';
         let cur = target;
         while (cur && cur.nodeType === 1) {
             const cs = getComputedStyle(cur);
-            const canY = (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight + 1;
-            const canX = (cs.overflowX === 'auto' || cs.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth + 1;
-            if ((deltaY && canY) || (deltaX && canX)) {
-                const prevTop = cur.scrollTop;
-                const prevLeft = cur.scrollLeft;
-                if (deltaY && canY) cur.scrollTop += deltaY;
-                if (deltaX && canX) cur.scrollLeft += deltaX;
-                if (cur.scrollTop !== prevTop || cur.scrollLeft !== prevLeft) return true;
+            const overflow = isY ? cs.overflowY : cs.overflowX;
+            if (overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay') {
+                const maxScroll = isY
+                    ? Math.max(0, cur.scrollHeight - cur.clientHeight)
+                    : Math.max(0, cur.scrollWidth - cur.clientWidth);
+                if (maxScroll > 1) {
+                    const st = virtualSmoothScrolls.get(cur);
+                    const effPos = st && (isY ? st.activeY : st.activeX)
+                        ? (isY ? st.targetY : st.targetX)
+                        : (isY ? cur.scrollTop : cur.scrollLeft);
+                    const canMove = delta > 0 ? (effPos < maxScroll - 1) : (effPos > 0.5);
+                    if (canMove) return cur;
+                    const overscroll = isY ? cs.overscrollBehaviorY : cs.overscrollBehaviorX;
+                    if (overscroll === 'contain' || overscroll === 'none') return null;
+                }
             }
             cur = cur.parentElement;
         }
-        return false;
+        return null;
+    }
+
+    function scaleWheelDeltaForElement(el, rawDelta, deltaMode, isY) {
+        if (!rawDelta) return 0;
+        if (deltaMode === 1) return rawDelta * (100 / 3);
+        if (deltaMode === 2) {
+            const pageSpan = isY
+                ? (el?.clientHeight || window.innerHeight || 800)
+                : (el?.clientWidth || window.innerWidth || 1000);
+            return rawDelta * pageSpan * 0.85;
+        }
+        return rawDelta;
+    }
+
+    function advanceSmoothAxis(pos, target, vel, dt, maxScroll) {
+        const clampedTarget = Math.max(0, Math.min(maxScroll, target));
+        const d = pos - clampedTarget;
+        const w = VIRTUAL_SCROLL_OMEGA;
+        const decay = Math.exp(-w * dt);
+        const c2 = vel + w * d;
+        let nextPos = clampedTarget + (d + c2 * dt) * decay;
+        let nextVel = (vel - w * c2 * dt) * decay;
+        let done = false;
+
+        if (nextPos <= 0) {
+            nextPos = 0;
+            nextVel = 0;
+            if (clampedTarget <= 0) done = true;
+        } else if (nextPos >= maxScroll) {
+            nextPos = maxScroll;
+            nextVel = 0;
+            if (clampedTarget >= maxScroll) done = true;
+        }
+        if (!done && Math.abs(nextPos - clampedTarget) < VIRTUAL_SCROLL_POS_EPS && Math.abs(nextVel) < VIRTUAL_SCROLL_VEL_EPS) {
+            nextPos = clampedTarget;
+            nextVel = 0;
+            done = true;
+        }
+        return { pos: nextPos, target: clampedTarget, vel: nextVel, done };
+    }
+
+    function stepVirtualSmoothScroll(el) {
+        const st = virtualSmoothScrolls.get(el);
+        if (!st) return;
+        st.rafId = 0;
+        if (!el.isConnected || !extendedActive) {
+            virtualSmoothScrolls.delete(el);
+            return;
+        }
+        const now = performance.now();
+        const dt = Math.max(0.004, Math.min(0.05, (now - st.lastTime) / 1000));
+        st.lastTime = now;
+
+        // 集中读取当前滚动偏移与边界后再写入，杜绝读写交错强制回流
+        const actualY = el.scrollTop;
+        const actualX = el.scrollLeft;
+        const maxY = st.activeY ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
+        const maxX = st.activeX ? Math.max(0, el.scrollWidth - el.clientWidth) : 0;
+
+        // 若外部操作改变了滚动位置（缩放锚定、抓手拖拽、目录跳转、键盘翻页等），立即让出控制权绝不回弹
+        if (st.activeY && Math.abs(actualY - st.lastWrittenY) > 2.0) {
+            st.activeY = false;
+            st.velY = 0;
+        }
+        if (st.activeX && Math.abs(actualX - st.lastWrittenX) > 2.0) {
+            st.activeX = false;
+            st.velX = 0;
+        }
+
+        let writeY = null;
+        let writeX = null;
+        if (st.activeY) {
+            const r = advanceSmoothAxis(st.posY, st.targetY, st.velY, dt, maxY);
+            st.posY = r.pos;
+            st.targetY = r.target;
+            st.velY = r.vel;
+            st.lastWrittenY = r.pos;
+            writeY = r.pos;
+            if (r.done) st.activeY = false;
+        }
+        if (st.activeX) {
+            const r = advanceSmoothAxis(st.posX, st.targetX, st.velX, dt, maxX);
+            st.posX = r.pos;
+            st.targetX = r.target;
+            st.velX = r.vel;
+            st.lastWrittenX = r.pos;
+            writeX = r.pos;
+            if (r.done) st.activeX = false;
+        }
+
+        if (writeY !== null) el.scrollTop = writeY;
+        if (writeX !== null) el.scrollLeft = writeX;
+
+        if (st.activeY || st.activeX) {
+            st.rafId = requestAnimationFrame(() => stepVirtualSmoothScroll(el));
+        } else {
+            const mods = st.mods;
+            virtualSmoothScrolls.delete(el);
+            if (el.closest?.('#mindmap-panel') && phoneOnline && (anyOnMindmap || serverScene === 'mindmap' || mirrorScene === 'mindmap')) {
+                scheduleMindmapPush(35);
+            }
+            if (virtualSmoothScrolls.size === 0) {
+                refreshHoverAfterWheel(mods);
+            }
+        }
+    }
+
+    function applyAxisWheelInput(el, axis, pxDelta, direct, now, mods) {
+        if (!el || !pxDelta) return false;
+        const isY = axis === 'y';
+        const maxScroll = isY
+            ? Math.max(0, el.scrollHeight - el.clientHeight)
+            : Math.max(0, el.scrollWidth - el.clientWidth);
+        if (maxScroll <= 1) return false;
+
+        if (direct) {
+            const st = virtualSmoothScrolls.get(el);
+            let basePos = isY ? el.scrollTop : el.scrollLeft;
+            if (st && (isY ? st.activeY : st.activeX)) {
+                const pos = isY ? st.posY : st.posX;
+                const tgt = isY ? st.targetY : st.targetX;
+                basePos = Math.abs(tgt - pos) <= 28 ? tgt : pos;
+            }
+            const nextPos = Math.max(0, Math.min(maxScroll, basePos + pxDelta));
+            if (st) {
+                if (isY) { st.activeY = false; st.velY = 0; }
+                else { st.activeX = false; st.velX = 0; }
+                if (!st.activeX && !st.activeY) cancelVirtualSmoothScroll(el);
+            }
+            if (Math.abs(nextPos - basePos) < 0.01) return false;
+            if (isY) el.scrollTop = nextPos;
+            else el.scrollLeft = nextPos;
+            return true;
+        }
+
+        let st = virtualSmoothScrolls.get(el);
+        if (!st) {
+            st = {
+                posX: el.scrollLeft, targetX: el.scrollLeft, velX: 0, lastWrittenX: el.scrollLeft, activeX: false,
+                posY: el.scrollTop, targetY: el.scrollTop, velY: 0, lastWrittenY: el.scrollTop, activeY: false,
+                lastTime: now, rafId: 0, mods: mods || {}
+            };
+            virtualSmoothScrolls.set(el, st);
+        } else {
+            st.mods = mods || {};
+        }
+
+        if (isY) {
+            const curTop = el.scrollTop;
+            if (!st.activeY || Math.abs(curTop - st.lastWrittenY) > 2.0) {
+                st.posY = curTop;
+                st.targetY = curTop;
+                st.velY = 0;
+                st.lastWrittenY = curTop;
+            }
+            const remaining = st.targetY - st.posY;
+            if ((remaining !== 0 && Math.sign(pxDelta) !== Math.sign(remaining))
+                || (st.velY !== 0 && Math.sign(pxDelta) !== Math.sign(st.velY))) {
+                // 反向滚轮立即切断原方向余量，瞬时响应无拖拽感
+                st.targetY = Math.max(0, Math.min(maxScroll, st.posY + pxDelta));
+                st.velY = 0;
+            } else {
+                st.targetY = Math.max(0, Math.min(maxScroll, st.targetY + pxDelta));
+            }
+            if (Math.abs(st.targetY - st.posY) < 0.25) {
+                if (!st.activeX && !st.activeY) virtualSmoothScrolls.delete(el);
+                return false;
+            }
+            st.activeY = true;
+        } else {
+            const curLeft = el.scrollLeft;
+            if (!st.activeX || Math.abs(curLeft - st.lastWrittenX) > 2.0) {
+                st.posX = curLeft;
+                st.targetX = curLeft;
+                st.velX = 0;
+                st.lastWrittenX = curLeft;
+            }
+            const remaining = st.targetX - st.posX;
+            if ((remaining !== 0 && Math.sign(pxDelta) !== Math.sign(remaining))
+                || (st.velX !== 0 && Math.sign(pxDelta) !== Math.sign(st.velX))) {
+                st.targetX = Math.max(0, Math.min(maxScroll, st.posX + pxDelta));
+                st.velX = 0;
+            } else {
+                st.targetX = Math.max(0, Math.min(maxScroll, st.targetX + pxDelta));
+            }
+            if (Math.abs(st.targetX - st.posX) < 0.25) {
+                if (!st.activeX && !st.activeY) virtualSmoothScrolls.delete(el);
+                return false;
+            }
+            st.activeX = true;
+        }
+
+        if (!st.rafId) {
+            // 为首次启动提供自然帧前导基准，确保首个 rAF 立即平滑起动、零延迟感
+            st.lastTime = now - 8;
+            st.rafId = requestAnimationFrame(() => stepVirtualSmoothScroll(el));
+        }
+        return true;
+    }
+
+    function enqueueVirtualSmoothScroll(target, effDx, effDy, deltaMode, mods) {
+        const now = performance.now();
+        const direct = prefersReducedMotion() || isContinuousFineWheel(deltaMode, effDx, effDy, now);
+        let scrolled = false;
+        if (effDy) {
+            const elY = findScrollableAncestor(target, 'y', effDy);
+            if (elY) {
+                const pxY = scaleWheelDeltaForElement(elY, effDy, deltaMode, true);
+                if (applyAxisWheelInput(elY, 'y', pxY, direct, now, mods)) scrolled = true;
+            }
+        }
+        if (effDx) {
+            const elX = findScrollableAncestor(target, 'x', effDx);
+            if (elX) {
+                const pxX = scaleWheelDeltaForElement(elX, effDx, deltaMode, false);
+                if (applyAxisWheelInput(elX, 'x', pxX, direct, now, mods)) scrolled = true;
+            }
+        }
+        return scrolled;
     }
 
     function maybeTriggerMirrorRefreshForTarget(target, isDrag) {
@@ -1901,6 +2215,7 @@
 
     function processVirtualDown(button, buttonsMask, mods = {}) {
         flushPendingRawMove();
+        cancelAllVirtualSmoothScrolls();
         invalidateBoundsCache();
         hideHoverTooltip();
         virtualButtons = buttonsMask || (virtualButtons | (button === 0 ? 1 : button === 2 ? 2 : button === 1 ? 4 : 0));
@@ -2081,9 +2396,11 @@
 
     function processVirtualWheel(deltaX, deltaY, deltaZ, deltaMode, mods = {}) {
         flushPendingRawMove();
-        invalidateBoundsCache();
         hideHoverTooltip();
         offscreenScrollGuardUntil = 0;
+        if (mods.ctrlKey || mods.metaKey) {
+            cancelAllVirtualSmoothScrolls();
+        }
         const target = elementFromExtendedPoint(vx, vy);
         const wEvt = dispatchSynthetic(target, WheelEvent, 'wheel', {
             bubbles: true, cancelable: true, view: window,
@@ -2091,17 +2408,34 @@
             deltaX, deltaY, deltaZ: deltaZ || 0, deltaMode: deltaMode || 0,
             buttons: virtualButtons, ...mods
         });
+        let didScroll = false;
         if (wEvt && !wEvt.defaultPrevented) {
-            const scalePx = deltaMode === 1 ? 28 : (deltaMode === 2 ? window.innerHeight * 0.85 : 1);
             const effDx = (mods.shiftKey && !deltaX && deltaY) ? deltaY : deltaX;
             const effDy = (mods.shiftKey && !deltaX && deltaY) ? 0 : deltaY;
-            scrollNearestScrollable(target, effDx * scalePx, effDy * scalePx);
+            didScroll = enqueueVirtualSmoothScroll(target, effDx, effDy, deltaMode || 0, mods);
         }
-        // 滚动后刷新光标下方的悬停元素与样式，避免 .ext-hover 滞留在已滚走的元素上
-        const nextHover = elementFromExtendedPoint(vx, vy);
-        updateVirtualHover(nextHover, mods);
-        scheduleCursorSend(false);
-        maybeTriggerMirrorRefreshForTarget(target, false);
+        if (didScroll) {
+            // 平滑滚动期间避免每格滚轮重复触发 elementFromPoint 回流与 .ext-hover 抖动，待滚动落定后统一刷新
+            schedulePostWheelHoverRefresh(mods);
+        } else {
+            invalidateBoundsCache();
+            const nextHover = elementFromExtendedPoint(vx, vy);
+            updateVirtualHover(nextHover, mods);
+            scheduleCursorSend(false);
+        }
+        // 仅在真正改变副屏画面时触发镜像推帧：
+        // 1) 光标在导图内平移/缩放/滚动时刷新导图副屏；
+        // 2) 仅在 PDF/草稿处于划选文本、画矢量或拖文本块期间才刷新草稿实时帧，普通滚轮上下翻页绝不触发全页截图编码！
+        if (phoneOnline && !(typeof state !== 'undefined' && state.handDrag?.isDragging)) {
+            if (target?.closest?.('#mindmap-panel') && (anyOnMindmap || serverScene === 'mindmap' || mirrorScene === 'mindmap')) {
+                scheduleMindmapPush(55);
+            } else if (target?.closest?.('.page-wrapper, #viewer-container')
+                && (anyOnSidecar || serverScene === 'sidecar')
+                && (activeTextSelection || state.drawingArrow?.isDrawing || state.draggingText?.isPressed)) {
+                const p = Number(target.closest('.page-wrapper')?.dataset.pageNum) || currentActivePdfPage();
+                scheduleSidecarLivePush(p, 85);
+            }
+        }
         return target;
     }
 
@@ -2327,8 +2661,13 @@
         }
     });
 
-    // 全局 Ctrl+M 快捷开关跨屏鼠标（折叠工具栏或窄窗口下同样可用）
+    // 全局 Ctrl+M 快捷开关跨屏鼠标（折叠工具栏或窄窗口下同样可用），并在键盘翻页时主动让出平滑滚轮控制权
     window.addEventListener('keydown', e => {
+        if (extendedActive && virtualSmoothScrolls.size > 0 && !isEditableNode(e.target)
+            && (e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Home' || e.key === 'End'
+                || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === ' ')) {
+            cancelAllVirtualSmoothScrolls();
+        }
         if (e.repeat) return;
         if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.code === 'KeyM' || e.key === 'm' || e.key === 'M')) {
             if (!phoneOnline && !extendedActive) return;
@@ -2478,6 +2817,7 @@
         pendingLockTimer = 0;
         if (!extendedActive && !pointerLocked) return;
         if (pendingMoveRaf) { cancelAnimationFrame(pendingMoveRaf); pendingMoveRaf = 0; }
+        cancelAllVirtualSmoothScrolls();
         pendingRawDx = 0;
         pendingRawDy = 0;
         pendingMoveNeedEffects = false;
@@ -2993,18 +3333,20 @@
         _testMoveTo: (x, y, mods = {}) => processVirtualMove(x, y, mods, x - vx, y - vy),
         _testDown: (button = 0, mods = {}) => processVirtualDown(button, button === 0 ? 1 : button === 2 ? 2 : 4, mods),
         _testUp: (button = 0, mods = {}) => processVirtualUp(button, 0, mods),
-        _testWheel: (dx, dy, mods = {}) => processVirtualWheel(dx, dy, 0, 0, mods)
+        _testWheel: (dx, dy, mods = {}, deltaMode = 0) => processVirtualWheel(dx, dy, 0, deltaMode, mods)
     };
 
     window.ExtendedScreen = {
         getSceneEpoch: () => sceneEpoch,
         onZoomChanged: () => {
+            cancelAllVirtualSmoothScrolls();
             invalidateBoundsCache();
             if (extendedActive) {
                 scheduleCursorSend(false);
             }
         },
         resetForDocument: () => {
+            cancelAllVirtualSmoothScrolls();
             if (extendedActive && !virtualOnlyMode) exitExtendedMode();
             sceneEpoch++;
             cancelPendingMirrorCaptures();

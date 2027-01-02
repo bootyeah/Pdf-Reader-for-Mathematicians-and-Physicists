@@ -310,6 +310,196 @@ class CrossScreenE2EOptimizationTests(unittest.TestCase):
                 pass
             pc_ctx.close()
 
+    def test_e2e_cross_screen_smooth_wheel_scroll(self):
+        """验证跨屏鼠标滚轮上下滚动走多帧临界阻尼平滑曲线、连滚无缝叠加、反向瞬切、外控即让且不触发冗余副屏重绘。"""
+        (pc_ctx, pc_page, pc_err), (mob_ctx, mob_page, mob_err) = self._open_pc_and_mobile()
+        try:
+            # 展开无界草稿本并切到 sidecar 场景，确保覆盖最常见的边看 PDF 边用草稿副屏场景
+            pc_page.evaluate("""() => {
+                window.HandwritingWhiteboard.hide();
+                toggleSidecar(true, true);
+                window.SidecarHandwriting.activate(1);
+                updateZoom(1.2);
+            }""")
+            mob_page.wait_for_function("() => window.__airtex.scene === 'sidecar'", timeout=8000)
+            pc_page.wait_for_timeout(260)
+
+            # 统计滚轮期间是否错误触发了重型 sidecar 实时截图编码
+            pc_page.evaluate("""() => {
+                window.__captureCount = 0;
+                const origCap = window.SidecarHandwriting.captureSnapshot;
+                window.__origSidecarCapture = origCap;
+                window.SidecarHandwriting.captureSnapshot = function (...args) {
+                    window.__captureCount++;
+                    return origCap.apply(this, args);
+                };
+                const v = document.getElementById('viewer-container');
+                v.scrollTop = 0;
+                const r = document.getElementById('page-wrapper-1').getBoundingClientRect();
+                window.ExtendedCursor._testEnter(r.left + r.width / 2, r.top + 220);
+            }""")
+
+            # 1. 单格滚轮（+100px）：必须经过多个中间帧平滑过渡，绝不能单帧硬跳到 100px，且最终精确落定在 100px
+            single_trace = pc_page.evaluate("""() => new Promise(resolve => {
+                const v = document.getElementById('viewer-container');
+                const samples = [];
+                window.ExtendedCursor._testWheel(0, 100);
+                samples.push(v.scrollTop); // 同步瞬间应尚未硬跳到 100
+                const t0 = performance.now();
+                const tick = () => {
+                    samples.push(Math.round(v.scrollTop * 10) / 10);
+                    if (performance.now() - t0 < 340) requestAnimationFrame(tick);
+                    else resolve({ samples, finalTop: v.scrollTop });
+                };
+                requestAnimationFrame(tick);
+            })""")
+            self.assertLess(single_trace["samples"][0], 5.0, f"单格滚轮不应同步硬跳: {single_trace}")
+            intermediate = [s for s in single_trace["samples"] if 5.0 < s < 95.0]
+            self.assertGreaterEqual(len(intermediate), 3, f"单格滚轮应至少经过 3 个平滑过渡帧: {single_trace}")
+            for i in range(1, len(single_trace["samples"])):
+                self.assertGreaterEqual(single_trace["samples"][i], single_trace["samples"][i - 1] - 0.1,
+                                        f"单格向下滚动应单调递增无抖动: {single_trace}")
+            self.assertAlmostEqual(single_trace["finalTop"], 100.0, delta=2.0,
+                                   msg=f"单格 +100px 滚轮最终应精确落定在 100px: {single_trace}")
+
+            # 2. 连续快速 3 格滚轮（3 × 100px，间隔 40ms）：叠加不丢行程，精确落定在 +300px
+            multi_res = pc_page.evaluate("""() => new Promise(resolve => {
+                const v = document.getElementById('viewer-container');
+                const startTop = v.scrollTop;
+                const samples = [];
+                window.ExtendedCursor._testWheel(0, 100);
+                setTimeout(() => window.ExtendedCursor._testWheel(0, 100), 40);
+                setTimeout(() => window.ExtendedCursor._testWheel(0, 100), 80);
+                const t0 = performance.now();
+                const tick = () => {
+                    samples.push(Math.round((v.scrollTop - startTop) * 10) / 10);
+                    if (performance.now() - t0 < 480) requestAnimationFrame(tick);
+                    else resolve({ startTop, finalDelta: v.scrollTop - startTop, samples });
+                };
+                requestAnimationFrame(tick);
+            })""")
+            self.assertAlmostEqual(multi_res["finalDelta"], 300.0, delta=3.0,
+                                   msg=f"连续 3 格滚轮应完整累计 +300px 且不丢位移: {multi_res}")
+            self.assertLessEqual(max(multi_res["samples"]), 302.0, f"连续滚轮不应产生过冲: {multi_res}")
+
+            # 3. 中途反向滚轮（先 +240px，45ms 后反向 -120px）：立即反转方向且绝不过冲到原方向目标
+            rev_res = pc_page.evaluate("""() => new Promise(resolve => {
+                const v = document.getElementById('viewer-container');
+                const startTop = v.scrollTop;
+                let topAtReverse = 0;
+                let maxAfterReverse = -Infinity;
+                let reversed = false;
+                window.ExtendedCursor._testWheel(0, 240);
+                setTimeout(() => {
+                    topAtReverse = v.scrollTop;
+                    reversed = true;
+                    window.ExtendedCursor._testWheel(0, -120);
+                }, 45);
+                const t0 = performance.now();
+                const tick = () => {
+                    if (reversed) maxAfterReverse = Math.max(maxAfterReverse, v.scrollTop);
+                    if (performance.now() - t0 < 450) requestAnimationFrame(tick);
+                    else resolve({ startTop, topAtReverse, maxAfterReverse, finalTop: v.scrollTop });
+                };
+                requestAnimationFrame(tick);
+            })""")
+            self.assertLessEqual(rev_res["maxAfterReverse"], rev_res["topAtReverse"] + 3.0,
+                                 f"反向滚轮后应立即切断原方向余量，不得继续向下过冲: {rev_res}")
+            self.assertAlmostEqual(rev_res["finalTop"], max(0.0, rev_res["topAtReverse"] - 120.0), delta=4.0,
+                                   msg=f"反向滚轮应从反转瞬间位置精准回滚 120px: {rev_res}")
+
+            # 4. 平滑滚动中途遭遇外部直接跳滚（如目录跳转/抓手/缩放）：立即让出控制权，绝不拉回旧目标
+            ext_override = pc_page.evaluate("""() => new Promise(resolve => {
+                const v = document.getElementById('viewer-container');
+                v.scrollTop = 100;
+                window.ExtendedCursor._testWheel(0, 300);
+                setTimeout(() => {
+                    v.scrollTop = 620;
+                }, 35);
+                setTimeout(() => {
+                    resolve({ finalTop: v.scrollTop });
+                }, 360);
+            })""")
+            self.assertAlmostEqual(ext_override["finalTop"], 620.0, delta=2.0,
+                                   msg=f"外部改写 scrollTop 后平滑滚动必须立刻让权，不得拉回旧目标: {ext_override}")
+
+            # 5. 普通 PDF 上下滚轮期间绝不能触发重型 sidecar 实时截图编码
+            capture_count = pc_page.evaluate("""() => {
+                if (window.__origSidecarCapture) {
+                    window.SidecarHandwriting.captureSnapshot = window.__origSidecarCapture;
+                }
+                return window.__captureCount;
+            }""")
+            self.assertEqual(capture_count, 0,
+                             f"跨屏模式下普通滚轮上下翻看同页 PDF 不得触发重型草稿全页截图: count={capture_count}")
+
+            # 6. 滚轮中途按 Ctrl+滚轮缩放：立即中止滚动平滑并正常缩放（与普通模式一致）
+            zoom_res = pc_page.evaluate("""() => new Promise(resolve => {
+                const v = document.getElementById('viewer-container');
+                v.scrollTop = 100;
+                const scaleBefore = state.scale;
+                window.ExtendedCursor._testWheel(0, 200);
+                setTimeout(() => {
+                    window.ExtendedCursor._testWheel(0, -100, { ctrlKey: true });
+                }, 25);
+                setTimeout(() => {
+                    resolve({ scaleBefore, scaleAfter: state.scale });
+                }, 260);
+            })""")
+            self.assertGreater(zoom_res["scaleAfter"], zoom_res["scaleBefore"],
+                               f"跨屏模式下 Ctrl+滚轮应正常放大页面: {zoom_res}")
+
+            # 7. 嵌套滚动容器 overscroll-behavior: contain 隔离验证：滚到顶后不得穿透滚动底层 PDF
+            contain_res = pc_page.evaluate("""() => new Promise(resolve => {
+                const v = document.getElementById('viewer-container');
+                v.scrollTop = 260;
+                const box = document.createElement('div');
+                box.id = '__test_contain_box';
+                box.style.cssText = 'position:fixed;left:420px;top:240px;width:200px;height:140px;overflow-y:auto;overscroll-behavior-y:contain;z-index:99999;background:#fff;';
+                box.innerHTML = '<div style="height:600px"></div>';
+                document.body.appendChild(box);
+                box.scrollTop = 0;
+                window.ExtendedCursor._testMoveTo(500, 300);
+                window.ExtendedCursor._testWheel(0, -120);
+                setTimeout(() => {
+                    const viewerAfter = v.scrollTop;
+                    box.remove();
+                    resolve({ viewerAfter });
+                }, 240);
+            })""")
+            self.assertAlmostEqual(contain_res["viewerAfter"], 260.0, delta=1.5,
+                                   msg=f"overscroll-behavior: contain 容器到顶后不应穿透滚动底层 PDF: {contain_res}")
+
+            # 8. 副屏处于思维导图场景时，在 PDF 正文区滚轮翻页同样不得触发冗余导图全量截帧推流
+            pc_page.evaluate("""() => {
+                window.MindMap.toggle(true);
+                window.MindMap.setAttachedMode(true, { skipScroll: true });
+                window.ExtendedScreen.setViewPref('mindmap');
+            }""")
+            mob_page.wait_for_function("() => window.__airtex.scene === 'mindmap' && window.__airtex.mirrorLoaded", timeout=8000)
+            pc_page.wait_for_timeout(200)
+            mm_rev_before = mob_page.evaluate("() => window.__airtex.mirrorRev")
+            pc_page.evaluate("""() => {
+                const r = document.getElementById('page-wrapper-1').getBoundingClientRect();
+                window.ExtendedCursor._testMoveTo(r.left + r.width / 2, r.top + 220);
+                window.ExtendedCursor._testWheel(0, 120);
+                window.ExtendedCursor._testWheel(0, 120);
+            }""")
+            pc_page.wait_for_timeout(380)
+            mm_rev_after = mob_page.evaluate("() => window.__airtex.mirrorRev")
+            self.assertEqual(mm_rev_after, mm_rev_before,
+                             f"副屏在思维导图时滚轮翻看 PDF 不得触发冗余导图截帧: {mm_rev_before} -> {mm_rev_after}")
+
+            pc_page.evaluate("() => window.ExtendedCursor.exit()")
+            self.assertEqual(pc_err, [])
+            self.assertEqual(mob_err, [])
+        finally:
+            try:
+                mob_ctx.close()
+            except Exception:
+                pass
+            pc_ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
