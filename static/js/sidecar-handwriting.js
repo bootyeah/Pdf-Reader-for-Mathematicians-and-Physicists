@@ -357,9 +357,8 @@
         const originX = drawPdf ? 0 : pageW;
         const cssW = (drawPdf && drawSidecar) ? pageW * 2 : pageW;
 
-        const isRemote = phone?.connection === 'internet';
-        const maxSide = isRemote ? 1280 : 1600;
-        let paperW = isRemote ? ((drawPdf && drawSidecar) ? 800 : 900) : 1100;
+        const maxSide = 1600;
+        let paperW = 1100;
         if (options?.maxPaperW > 0) paperW = Math.min(paperW, options.maxPaperW);
         let snapH = Math.max(200, Math.round(paperW * (cssH / pageW)));
         if (snapH > maxSide) {
@@ -617,14 +616,10 @@
             ctx.restore();
         }
 
-        const webpQuality = options?.quality || (isRemote ? 0.72 : 0.85);
+        const webpQuality = options?.quality || 0.85;
         try {
             if (typeof canvas.toBlob === 'function') {
                 let blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', webpQuality));
-                if (isRemote && blob && blob.type === 'image/webp' && blob.size > 240 * 1024) {
-                    const smaller = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.52));
-                    if (smaller && smaller.type === 'image/webp' && smaller.size < blob.size) blob = smaller;
-                }
                 if (!blob || blob.type !== 'image/webp') {
                     blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
                 }
@@ -1202,9 +1197,7 @@
                 if (dock.isConnected) PhoneHandwriting.renderPairing(phone, pairing, {
                     qr: $('qr'),
                     link: $('url'),
-                    modes: $('modes'),
                     hint: $('hint'),
-                    retry: $('retry'),
                     placeholder: $('qr-placeholder')
                 });
 
@@ -1340,12 +1333,7 @@
                         <img id="sidecar-hw-qr" alt="无界草稿本手机配对二维码" hidden>
                         <div id="sidecar-hw-qr-placeholder" class="sidecar-hw-qr-loading"><i class="ph ph-spinner ph-spin"></i><span>生成配对码…</span></div>
                     </div>
-                    <div id="sidecar-hw-modes" class="phone-connection-modes" role="group" aria-label="手机连接方式">
-                        <button type="button" data-connection="lan" aria-pressed="true">同一 Wi-Fi</button>
-                        <button type="button" data-connection="internet" aria-pressed="false">互联网</button>
-                    </div>
                     <div id="sidecar-hw-hint" class="phone-connection-hint" role="status">手机与电脑连接同一 Wi-Fi 后扫码</div>
-                    <button type="button" id="sidecar-hw-retry" class="sidecar-hw-sub-btn" hidden>重试连接</button>
                     <div class="sidecar-hw-pair-links">
                         <a id="sidecar-hw-url" target="_blank" rel="noopener noreferrer">直接打开手写页</a>
                         <button type="button" id="sidecar-hw-reconnect" class="sidecar-hw-sub-btn"><i class="ph ph-arrows-clockwise"></i><span>重新配对</span></button>
@@ -1429,16 +1417,6 @@
             setRegionSelectMode(!regionSelectMode, { syncServer: true });
         });
         q('#sidecar-hw-exit').onclick = () => deactivate();
-        q('#sidecar-hw-modes').querySelectorAll('[data-connection]').forEach(btn => {
-            btn.onclick = async () => {
-                const prevConn = phone?.connection;
-                await ensurePhone().setConnection(btn.dataset.connection);
-                if (sidecarActive && activePage > 0 && phone?.connection !== prevConn) {
-                    syncActivePageToPhone(false);
-                }
-            };
-        });
-        q('#sidecar-hw-retry').onclick = () => ensurePhone().setConnection('internet', true);
         q('#sidecar-hw-url').onclick = e => { if (!q('#sidecar-hw-url').getAttribute('href')) e.preventDefault(); };
         q('#sidecar-hw-reconnect').onclick = async () => {
             phoneOnline = false;
@@ -1601,8 +1579,14 @@
         updateTriggersAndDock();
     }
 
-    async function syncActivePageToPhone(includeInitialDoc = false, { forceScene = false, targetClient = '', targetScope = '' } = {}) {
+    async function syncActivePageToPhone(includeInitialDoc = false, { forceScene = false, targetClient = '', targetScope = '', expectedEpoch = null } = {}) {
         if (!sidecarActive || !activePage || !currentDocLoaded()) return;
+        const isEpochStale = () => (
+            expectedEpoch !== null &&
+            typeof window.ExtendedScreen?.getSceneEpoch === 'function' &&
+            window.ExtendedScreen.getSceneEpoch() !== expectedEpoch
+        );
+        if (isEpochStale()) return;
         const isMulti = Boolean(window.ExtendedScreen?.isMultiDevice?.());
         const effScope = targetScope || (!forceScene && !targetClient && isMulti ? 'sidecar_only' : '');
         if (effScope === 'sidecar_only' && !phone?.state?.anyOnSidecar) return;
@@ -1611,7 +1595,7 @@
         const myGen = ++syncGeneration;
         const targetPage = activePage;
         await p.start();
-        if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id) return;
+        if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id || isEpochStale()) return;
         if (effScope === 'sidecar_only' && !phone?.state?.anyOnSidecar) return;
         if (!forceScene && !targetClient && effScope !== 'sidecar_only' && window.ExtendedScreen?.isNonSidecarScene?.()) return;
 
@@ -1623,7 +1607,7 @@
             const activeJob = pageRenderJobs.get(targetPage);
             if (activeJob?.promise) {
                 await Promise.race([activeJob.promise.catch(() => {}), new Promise(r => setTimeout(r, 320))]);
-                if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id) return;
+                if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id || isEpochStale()) return;
             }
         }
         let bgImage;
@@ -1633,7 +1617,7 @@
             if (myGen !== syncGeneration) return;
             console.warn('手写同步背景生成失败', error);
         }
-        if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id) return;
+        if (myGen !== syncGeneration || !sidecarActive || activePage !== targetPage || !p.id || isEpochStale()) return;
         if (effScope === 'sidecar_only' && !phone?.state?.anyOnSidecar) return;
         if (!forceScene && !targetClient && effScope !== 'sidecar_only' && window.ExtendedScreen?.isNonSidecarScene?.()) return;
         if (!bgImage && withPdf) {
@@ -1713,7 +1697,8 @@
         await syncActivePageToPhone(!wasActive || prevPage !== pageNum, {
             forceScene: !options.fromScroll,
             targetClient: options.targetClient || '',
-            targetScope: options.targetScope || ''
+            targetScope: options.targetScope || '',
+            expectedEpoch: options.expectedEpoch ?? null
         });
         updateTriggersAndDock();
     }

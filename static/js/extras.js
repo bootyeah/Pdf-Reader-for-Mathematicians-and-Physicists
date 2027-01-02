@@ -980,13 +980,13 @@ window.addEventListener('keydown', (e) => {
         // 如果当前交互发生在未折叠的副阅读器小窗、白板、导图或对话/视频悬浮窗内，不劫持主阅读器状态
         const companionPanel = document.getElementById('companion-pdf-panel');
         if (companionPanel && !companionPanel.hidden && !companionPanel.classList.contains('cp-collapsed')) {
-            if (e.target.closest?.('#companion-pdf-panel') || companionPanel.contains(document.activeElement) || companionPanel.matches?.(':hover')) {
+            if (e.target.closest?.('#companion-pdf-panel') || companionPanel.contains(document.activeElement) || companionPanel.matches?.(':hover') || window.ExtendedCursor?.isHovering?.(companionPanel)) {
                 return;
             }
         }
         const whiteboardPanel = document.getElementById('handwriting-whiteboard');
         if (whiteboardPanel && !whiteboardPanel.hidden && !whiteboardPanel.classList.contains('collapsed')) {
-            if (e.target.closest?.('#handwriting-whiteboard') || whiteboardPanel.contains(document.activeElement) || whiteboardPanel.matches?.(':hover')) {
+            if (e.target.closest?.('#handwriting-whiteboard') || whiteboardPanel.contains(document.activeElement) || whiteboardPanel.matches?.(':hover') || window.ExtendedCursor?.isHovering?.(whiteboardPanel)) {
                 return;
             }
         }

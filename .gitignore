@@ -5,8 +5,7 @@
 .latex-manager/
 airtex/config.local.json
 
-# Binary executables and mobile tunnel assets (cloudflared.exe ~55MB)
-.phone-tunnel/
+# Binary executables
 *.exe
 
 # Python byte code and caches

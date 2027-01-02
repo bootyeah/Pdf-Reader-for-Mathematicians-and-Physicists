@@ -220,78 +220,27 @@ class FormulaTest(unittest.TestCase):
             self.post('phone', {'action': 'close', 'session': data['session']})
             self.assertEqual(self.post('phone', {'action': 'state', 'session': data['session']})[0], 400)
 
-    def test_internet_pairing_switch_retry_and_revision_preserve_board(self):
-        class FakeTunnel:
-            instances = []
-            def __init__(self, port):
-                self.port, self.stopped = port, False
-                self.state = {'status': 'connecting', 'message': '正在建立互联网连接…', 'url': ''}
-                self.instances.append(self)
-            def start(self):
-                pass
-            def stop(self):
-                self.stopped = True
-            def snapshot(self):
-                return dict(self.state)
-        with patch.object(bridge, 'QuickTunnel', FakeTunnel):
-            origin, token, sid = self.phone_pair(purpose='whiteboard')
-            try:
-                self.request(origin + '/api/update?t=' + token, {'doc': self.doc})
-                _, answer = self.post('phone', {'action': 'connection', 'session': sid, 'connection': 'internet'})
-                pending = answer['pairing']
-                self.assertEqual(pending['urls'], [])
-                self.assertEqual(pending['qr'], '')
-                self.assertEqual(len(FakeTunnel.instances), 1)
-                self.assertEqual(FakeTunnel.instances[0].port, urllib.parse.urlsplit(origin).port)
-                FakeTunnel.instances[0].state.update(status='ready', message='手机可使用任意网络',
-                                                     url='https://synthetic-board.trycloudflare.com')
-                _, state = self.post('phone', {'action': 'state', 'session': sid, 'pairingRev': pending['pairingRev']})
-                ready = state['pairing']
-                self.assertGreater(ready['pairingRev'], pending['pairingRev'])
-                self.assertEqual(ready['urls'][0], 'https://synthetic-board.trycloudflare.com/?t=' + token)
-                self.assertTrue(ready['qr'].startswith('data:image/png;base64,'))
-                self.assertEqual(state['doc']['strokes'], self.doc['strokes'])
-                entry = bridge._sessions[sid]
-                entry['seen'] -= 86400
-                entry['server'].app.online_ts -= 86400
-                bridge._reap_idle()
-                self.assertFalse(FakeTunnel.instances[0].stopped)
-                self.assertIs(bridge._sessions[sid], entry)
-                _, unchanged = self.post('phone', {'action': 'state', 'session': sid, 'pairingRev': ready['pairingRev']})
-                self.assertNotIn('pairing', unchanged, 'Unchanged polls must not retransmit QR images')
-                self.post('phone', {'action': 'connection', 'session': sid, 'connection': 'internet'})
-                self.assertEqual(len(FakeTunnel.instances), 1, 'Repeated mode selection reuses the tunnel')
-                _, answer = self.post('phone', {'action': 'connection', 'session': sid, 'connection': 'internet', 'retry': True})
-                self.assertTrue(FakeTunnel.instances[0].stopped)
-                self.assertEqual(len(FakeTunnel.instances), 2)
-                self.assertEqual(answer['pairing']['urls'], [], 'Retry invalidates the old public QR')
-                _, answer = self.post('phone', {'action': 'connection', 'session': sid, 'connection': 'lan'})
-                self.assertTrue(FakeTunnel.instances[1].stopped)
-                self.assertEqual(answer['pairing']['urls'][0], origin + '/?t=' + token)
-                _, state = self.post('phone', {'action': 'state', 'session': sid})
-                self.assertEqual(state['doc']['strokes'], self.doc['strokes'])
-            finally:
-                entry = bridge._sessions[sid]
-                self.post('phone', {'action': 'close', 'session': sid})
-                with self.assertRaises(ValueError):
-                    bridge._set_connection(entry, 'internet')
-
-    def test_internet_mode_start_validation_and_cleanup(self):
-        from unittest.mock import MagicMock
-        tunnel = MagicMock()
-        tunnel.snapshot.return_value = {'status': 'error', 'message': '模拟隧道失败', 'url': ''}
-        with patch.object(bridge, 'QuickTunnel', return_value=tunnel):
-            status, data = self.post('phone', {'action': 'start', 'connection': 'internet'})
+    def test_phone_lan_pairing_caches_qr_and_lightweight_cursor(self):
+        origin, token, sid = self.phone_pair(purpose='whiteboard')
+        try:
+            _, first_state = self.post('phone', {'action': 'state', 'session': sid})
+            pairing = first_state['pairing']
+            self.assertEqual(pairing['status'], 'ready')
+            self.assertTrue(pairing['qr'].startswith('data:image/png;base64,'))
+            self.assertEqual(pairing['urls'][0], origin + '/?t=' + token)
+            _, unchanged = self.post('phone', {'action': 'state', 'session': sid, 'pairingRev': pairing['pairingRev']})
+            self.assertNotIn('pairing', unchanged, 'Unchanged polls must not retransmit QR images')
+            status, cur_res = self.post('phone', {
+                'action': 'pc_cursor',
+                'session': sid,
+                'cursor': {'visible': True, 'target': 'board', 'x': 120, 'y': 80, 'clientSeq': 1},
+            })
             self.assertEqual(status, 200)
-            self.assertEqual(data['status'], 'error')
-            self.assertEqual(data['urls'], [])
-            self.assertNotIn('test-only', json.dumps(data))
-            self.post('phone', {'action': 'close', 'session': data['session']})
-            tunnel.stop.assert_called_once()
-        count = len(bridge._sessions)
-        status, _ = self.post('phone', {'action': 'start', 'connection': 'invalid'})
-        self.assertEqual(status, 400)
-        self.assertEqual(len(bridge._sessions), count)
+            self.assertEqual(cur_res, {'ok': True})
+            status_old, _ = self.post('phone', {'action': 'connection', 'session': sid, 'connection': 'internet'})
+            self.assertEqual(status_old, 400)
+        finally:
+            self.post('phone', {'action': 'close', 'session': sid})
 
     def test_phone_colors_survive_sync_and_render(self):
         origin, token, sid = self.phone_pair()

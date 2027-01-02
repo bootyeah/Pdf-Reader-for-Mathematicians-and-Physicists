@@ -39,8 +39,8 @@
   - 公式实时预览加 AST 缓存与二分字形光标定位，移除 `document.body` 全树观察；速录引擎改用尾部切片与动态列表指纹缓存；大纲延迟至解析完成后单次排序；全文搜索设 5,000 条上限；速录侧栏改用 `DocumentFragment` + `IntersectionObserver`；DASH 切换调用 `destroy()` 释放缓冲。
 - **内置 AI 对话与 OCR**（`chat.js`、`app/server.py`、`tex/latex_ocr.py`、`dictionary.js`）：
   - 流式渲染按块增量更新保留已渲染 TikZ 节点；历史图片受预算约束；仅按需持久化 `reasoning_content`；前端停止/断连时后端取消上游请求；大于 2 MiB 的 OCR PNG 自动转高质量 JPEG(92)；词典 JSON 校验可展示字段防白板；模型协议表保持面向当前主流模型，不额外兼容已淘汰旧型号。
-- **连接手写与 AirTeX**（`airtex/web.py`、`airtex/web/index.html`、`tunnel_service.py`、`phone-handwriting.js`、`formula-input.js`）：
-  - `/api/update` 支持增量追加 `appendStrokes` 与局部置入并发新笔合并（`_partial_removals`）；移动端引入离屏静态画布缓存、rAF 合并重绘与 `PointerEvent`/`getCoalescedEvents()`；桌面端自适应视口加迟滞防缓存击穿，WS 正常时退避 HTTP 轮询；`formula-input.js` 复用 `PhoneHandwriting.draw()` 消除重复画布渲染；Tunnelmole 改用 64 KiB 分块 WS 掩码与本地 Keep-Alive 连接池。
+- **连接手写与 AirTeX**（`airtex/web.py`、`airtex/web/index.html`、`phone-handwriting.js`、`formula-input.js`）：
+  - `/api/update` 支持增量追加 `appendStrokes` 与局部置入并发新笔合并（`_partial_removals`）；移动端引入离屏静态画布缓存、rAF 合并重绘与 `PointerEvent`/`getCoalescedEvents()`；桌面端自适应视口加迟滞防缓存击穿，WS 正常时退避 HTTP 轮询；`formula-input.js` 复用 `PhoneHandwriting.draw()` 消除重复画布渲染。
 
 ---
 

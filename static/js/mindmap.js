@@ -36,6 +36,8 @@
     let _ephemeralMindmapFileName = '';
     let draggingNodeId = null;
     let draggingNodeObj = null;
+    let pendingCardDrag = null;
+    let suppressCardDragClick = false;
     let activeDockTray = null; // null | 'tag' | 'page' | 'connect' | 'move' | 'sheet'
     let dockConnectMode = 'link'; // 'link' | 'converge' | 'fuse'
     let activeSheetTargetId = null;
@@ -2688,92 +2690,35 @@
         card.tabIndex = 0;
         card.dataset.id = node.id;
         card.dataset.level = level;
-        card.draggable = true;
 
-        // 拖拽移动/跨分支重挂载/合并支持
-        card.addEventListener('dragstart', (e) => {
-            if (card.classList.contains('is-editing') || mergingSourceNodeId || reparentingSourceNodeId) {
-                e.preventDefault();
-                return;
-            }
-            draggingNodeId = node.id;
-            draggingNodeObj = node;
-            card._mmDragSubtreeIds = new Set();
-            collectSubtreeIds(node, card._mmDragSubtreeIds);
-            window._mmActiveDragSubtreeIds = card._mmDragSubtreeIds;
-            card.classList.add('dragging');
-            if (e.dataTransfer) {
-                e.dataTransfer.effectAllowed = 'move';
-                e.dataTransfer.setData('text/plain', node.id);
-            }
-        });
-        card.addEventListener('dragend', () => {
-            draggingNodeId = null;
-            draggingNodeObj = null;
-            window._mmActiveDragSubtreeIds = null;
-            card._mmDragSubtreeIds = null;
-            card.classList.remove('dragging');
-            document.querySelectorAll('.mm-card[data-drop-hint]').forEach(el => {
-                el.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
-                delete el.dataset.dropHint;
-            });
-        });
-        card.addEventListener('dragover', (e) => {
-            if (!draggingNodeId || draggingNodeId === node.id) return;
-            if (window._mmActiveDragSubtreeIds?.has(node.id)) return;
-            e.preventDefault();
-            const rect = card.getBoundingClientRect();
-            const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
-            let nextClass, nextHint;
-            if (e.shiftKey) {
-                nextClass = 'drag-over-merge';
-                nextHint = '松开连线汇入';
-            } else if (e.altKey || isRoot || (relY >= 0.28 && relY <= 0.72)) {
-                nextClass = 'drag-over-child';
-                nextHint = '移为子节点';
-            } else if (relY < 0.28) {
-                nextClass = 'drag-over-top';
-                nextHint = '插入此节点之前';
-            } else {
-                nextClass = 'drag-over-bottom';
-                nextHint = '插入此节点之后';
-            }
-            if (card.dataset.dropHint !== nextHint || !card.classList.contains(nextClass)) {
-                card.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
-                card.classList.add(nextClass);
-                card.dataset.dropHint = nextHint;
-            }
-        });
-        card.addEventListener('dragleave', () => {
-            card.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
-            delete card.dataset.dropHint;
-        });
-        card.addEventListener('drop', (e) => {
-            if (!draggingNodeId || draggingNodeId === node.id) return;
-            const dragSrcNode = draggingNodeObj || findNodeInTree(data, draggingNodeId);
-            if (dragSrcNode && isNodeInSubtree(dragSrcNode, node.id)) return;
-            e.preventDefault();
-            e.stopPropagation();
-            const srcId = draggingNodeId;
-            const isChildDrop = card.classList.contains('drag-over-child');
-            const isTopDrop = card.classList.contains('drag-over-top');
-            card.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
-            delete card.dataset.dropHint;
-            draggingNodeId = null;
-            draggingNodeObj = null;
-
-            if (e.shiftKey) {
-                // Shift+拖拽释放：直接建立自由汇合连线
-                toggleMergeLink(srcId, node.id);
-            } else if (isChildDrop) {
-                reparentNode(srcId, node.id);
-            } else {
-                moveNodeRelative(srcId, node.id, isTopDrop ? 'before' : 'after');
-            }
+        // 基于鼠标/指针事件的节点拖拽重排、跨分支重挂载与 Shift 汇合连线（完美兼容普通鼠标与跨屏 Pointer Lock）
+        card.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            if (e.target.closest('button') || e.target.closest('.mm-inline-editor')) return;
+            if (card.classList.contains('is-editing') || mergingSourceNodeId || reparentingSourceNodeId) return;
+            const handActive = Boolean(isSpaceDown || window.__readerGlobalSpaceDown || (typeof state !== 'undefined' && state.isHandToolActive));
+            if (handActive) return;
+            pendingCardDrag = {
+                node,
+                card,
+                startX: e.clientX,
+                startY: e.clientY,
+                active: false,
+                dropCard: null,
+                dropNodeId: '',
+                dropMode: '',
+                dropHint: ''
+            };
         });
 
         // 点击选中；若处于交互式合并连线态或交互式挂载态，点击目标节点即完成操作
         card.addEventListener('click', (e) => {
+            if (suppressCardDragClick) {
+                suppressCardDragClick = false;
+                e.stopPropagation();
+                e.preventDefault();
+                return;
+            }
             if (e.target.closest('button') || e.target.closest('.mm-inline-editor')) return;
             if (reparentingSourceNodeId) {
                 e.stopPropagation();
@@ -4154,7 +4099,10 @@
                     const rect = els.viewport.getBoundingClientRect();
                     const mouseX = e.clientX - rect.left;
                     const mouseY = e.clientY - rect.top;
-                    const factor = e.deltaY < 0 ? 1.1 : 0.9;
+                    const rawDelta = Math.max(-120, Math.min(120, e.deltaY));
+                    const factor = Math.abs(e.deltaY) < 40
+                        ? Math.exp(-rawDelta * 0.008)
+                        : (e.deltaY < 0 ? 1.1 : 0.9);
                     zoomAt(currentZoom * factor, mouseX, mouseY);
                 } else {
                     // 若光标悬停在横向可滚动的公式/节点正文上方，且用户正在横向滚动，优先由该节点横向滚动
@@ -4181,6 +4129,41 @@
                     applyTransform();
                 }
             }, { passive: false });
+
+            window.addEventListener('mouseup', (e) => {
+                if (pendingCardDrag) {
+                    const drag = pendingCardDrag;
+                    const srcId = drag.node?.id || draggingNodeId;
+                    const dstId = drag.dropNodeId;
+                    const mode = drag.dropMode;
+                    const wasActive = drag.active;
+                    clearPendingCardDrag(false);
+                    if (wasActive && srcId && dstId && srcId !== dstId) {
+                        const data = getMindMapData();
+                        const dragSrcNode = findNodeInTree(data, srcId);
+                        if (!(dragSrcNode && isNodeInSubtree(dragSrcNode, dstId))) {
+                            if (e.shiftKey || mode === 'merge') {
+                                toggleMergeLink(srcId, dstId);
+                            } else if (mode === 'child') {
+                                reparentNode(srcId, dstId);
+                            } else if (mode === 'before' || mode === 'after') {
+                                moveNodeRelative(srcId, dstId, mode);
+                            }
+                        }
+                    }
+                    if (wasActive) {
+                        window.ExtendedScreen?.notifyMindmapChanged?.();
+                        setTimeout(() => { suppressCardDragClick = false; }, 0);
+                    }
+                }
+            });
+            window.addEventListener('pointercancel', () => clearPendingCardDrag(true));
+            window.addEventListener('blur', () => clearPendingCardDrag(true));
+            window.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && pendingCardDrag?.active) {
+                    clearPendingCardDrag(true);
+                }
+            }, true);
 
             // 视口平移（支持空白画布直接左键拖拽、全域右键拖拽、中键拖拽与空格抓手模式）
             els.viewport.addEventListener('mousedown', (e) => {
@@ -4223,7 +4206,120 @@
                 }
             });
 
+            const clearPendingCardDrag = (notifyMirror = false) => {
+                if (!pendingCardDrag) return;
+                const wasActive = pendingCardDrag.active;
+                if (pendingCardDrag.card) {
+                    pendingCardDrag.card.classList.remove('dragging');
+                    pendingCardDrag.card._mmDragSubtreeIds = null;
+                }
+                document.querySelectorAll('.mm-card[data-drop-hint]').forEach(el => {
+                    el.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
+                    delete el.dataset.dropHint;
+                });
+                draggingNodeId = null;
+                draggingNodeObj = null;
+                window._mmActiveDragSubtreeIds = null;
+                pendingCardDrag = null;
+                if (wasActive && notifyMirror) {
+                    window.ExtendedScreen?.notifyMindmapChanged?.();
+                }
+            };
+
+            const findMindmapCardAtPoint = (clientX, clientY, targetEl) => {
+                const direct = targetEl?.closest?.('#mindmap-tree-root .mm-card');
+                if (direct) return direct;
+                const cards = document.querySelectorAll('#mindmap-tree-root .mm-card');
+                for (let i = cards.length - 1; i >= 0; i--) {
+                    const r = cards[i].getBoundingClientRect();
+                    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+                        return cards[i];
+                    }
+                }
+                return null;
+            };
+
             window.addEventListener('mousemove', (e) => {
+                if (pendingCardDrag) {
+                    if (!(e.buttons & 1)) {
+                        clearPendingCardDrag(true);
+                    } else {
+                        if (!pendingCardDrag.active) {
+                            if (Math.hypot(e.clientX - pendingCardDrag.startX, e.clientY - pendingCardDrag.startY) >= 6) {
+                                pendingCardDrag.active = true;
+                                suppressCardDragClick = true;
+                                draggingNodeId = pendingCardDrag.node.id;
+                                draggingNodeObj = pendingCardDrag.node;
+                                const subIds = new Set();
+                                collectSubtreeIds(pendingCardDrag.node, subIds);
+                                pendingCardDrag.card._mmDragSubtreeIds = subIds;
+                                window._mmActiveDragSubtreeIds = subIds;
+                                pendingCardDrag.card.classList.add('dragging');
+                                try { window.getSelection?.()?.removeAllRanges?.(); } catch (_) {}
+                                window.ExtendedScreen?.notifyMindmapChanged?.();
+                            }
+                        }
+                        if (pendingCardDrag.active) {
+                            e.preventDefault();
+                            const hitCard = findMindmapCardAtPoint(e.clientX, e.clientY, e.target);
+                            const hitId = hitCard?.dataset?.id || '';
+                            const validTarget = Boolean(
+                                hitCard && hitId && hitId !== draggingNodeId && !window._mmActiveDragSubtreeIds?.has(hitId)
+                            );
+                            let changed = false;
+                            if (!validTarget) {
+                                if (pendingCardDrag.dropCard) {
+                                    pendingCardDrag.dropCard.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
+                                    delete pendingCardDrag.dropCard.dataset.dropHint;
+                                    pendingCardDrag.dropCard = null;
+                                    pendingCardDrag.dropNodeId = '';
+                                    pendingCardDrag.dropMode = '';
+                                    pendingCardDrag.dropHint = '';
+                                    changed = true;
+                                }
+                            } else {
+                                if (pendingCardDrag.dropCard && pendingCardDrag.dropCard !== hitCard) {
+                                    pendingCardDrag.dropCard.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
+                                    delete pendingCardDrag.dropCard.dataset.dropHint;
+                                }
+                                const rect = hitCard.getBoundingClientRect();
+                                const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+                                const isTargetRoot = Number(hitCard.dataset.level) === 0;
+                                let nextClass, nextHint, nextMode;
+                                if (e.shiftKey) {
+                                    nextClass = 'drag-over-merge';
+                                    nextHint = '松开连线汇入';
+                                    nextMode = 'merge';
+                                } else if (e.altKey || isTargetRoot || (relY >= 0.28 && relY <= 0.72)) {
+                                    nextClass = 'drag-over-child';
+                                    nextHint = '移为子节点';
+                                    nextMode = 'child';
+                                } else if (relY < 0.28) {
+                                    nextClass = 'drag-over-top';
+                                    nextHint = '插入此节点之前';
+                                    nextMode = 'before';
+                                } else {
+                                    nextClass = 'drag-over-bottom';
+                                    nextHint = '插入此节点之后';
+                                    nextMode = 'after';
+                                }
+                                if (pendingCardDrag.dropCard !== hitCard || pendingCardDrag.dropMode !== nextMode || hitCard.dataset.dropHint !== nextHint) {
+                                    hitCard.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-child', 'drag-over-merge');
+                                    hitCard.classList.add(nextClass);
+                                    hitCard.dataset.dropHint = nextHint;
+                                    pendingCardDrag.dropCard = hitCard;
+                                    pendingCardDrag.dropNodeId = hitId;
+                                    pendingCardDrag.dropMode = nextMode;
+                                    pendingCardDrag.dropHint = nextHint;
+                                    changed = true;
+                                }
+                            }
+                            if (changed) window.ExtendedScreen?.notifyMindmapChanged?.();
+                            return;
+                        }
+                    }
+                }
+
                 // 交互式合并连线模式下实时跟随鼠标绘制动态预览流线
                 if (mergingSourceNodeId && isMindmapOpen) {
                     mergeMouseX = e.clientX;

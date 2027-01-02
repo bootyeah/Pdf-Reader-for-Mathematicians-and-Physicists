@@ -2989,12 +2989,7 @@ body.show-sidecars .pdf-virtual-pages .annotation-layer { width: calc(var(--anno
 #formula-phone-pairing .formula-pairing-info { min-width: 0; max-height: 100%; display: flex; flex-direction: column; }
 #formula-phone-pairing strong { font-size: 12px; font-weight: 600; color: #1e293b; }
 #formula-phone-pairing p { color: #64748b; font-size: 10.5px; line-height: 1.6; margin: 4px 0 6px; }
-.phone-connection-modes { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
-.phone-connection-modes button { padding: 3px 7px; border: 1px solid #cbd5e1; border-radius: 5px; font-size: 11px; line-height: 1.5; color: #475569; background: #f8fafc; cursor: pointer; white-space: nowrap; }
-.phone-connection-modes button[aria-pressed="true"] { color: #1d4ed8; background: #eff6ff; border-color: #93c5fd; }
-.phone-connection-modes button:disabled { opacity: .55; cursor: wait; }
 .phone-connection-hint { overflow-wrap: anywhere; }
-.phone-connection-hint[data-status="error"] { color: #b91c1c !important; }
 #formula-phone-url { display: inline-block; color: #2563eb; margin-bottom: 6px; font-size: 10.5px; text-decoration: underline; text-underline-offset: 2px; }
 #formula-phone-url:not([href]) { display: none; visibility: hidden; }
 #formula-input-panel #formula-phone-reconnect { align-self: flex-start; padding: 2px 6px; font-size: 10px; background: #f8fafc; }
@@ -7913,10 +7908,6 @@ body.eye-protection-mode .page-wrapper canvas.sidecar-ink-canvas {
     color: #94a3b8;
     font-size: 11px;
 }
-.sidecar-hw-pairing .phone-connection-modes {
-    justify-content: center;
-    margin-bottom: 6px;
-}
 .sidecar-hw-pairing .phone-connection-hint {
     text-align: center;
     font-size: 11px;
@@ -9478,7 +9469,8 @@ body.extended-cursor-active #extended-cursor-wrapper.ext-hover .extended-cursor-
     font-size: 11px;
     line-height: 1.25;
 }
-.extended-device-target-btn:hover {
+.extended-device-target-btn:hover,
+.extended-device-target-btn.ext-hover {
     color: #2563eb;
 }
 .extended-device-radio {
@@ -9529,7 +9521,9 @@ body.extended-cursor-active #extended-cursor-wrapper.ext-hover .extended-cursor-
     justify-content: center;
 }
 .extended-device-scene-btn:hover,
-.extended-device-ping-btn:hover {
+.extended-device-ping-btn:hover,
+.extended-device-scene-btn.ext-hover,
+.extended-device-ping-btn.ext-hover {
     border-color: #93c5fd;
     color: #1d4ed8;
     background: #f8fafc;

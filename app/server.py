@@ -23,7 +23,7 @@ if _PROJECT_ROOT not in sys.path:
 
 import api_settings
 from app import defaults as _defaults, routes
-from app.services import cloud_sync, tikz_compiler, video_service, tunnel_service, formula_service, window_service, web_chat_window
+from app.services import cloud_sync, tikz_compiler, video_service, formula_service, window_service, web_chat_window
 from app.utils import console, browser_close
 
 # Windows Per-Monitor V2 High DPI awareness

@@ -17,25 +17,26 @@ const vm = require('node:vm');
     const sockets = [], beacons = [];
     class TestSocket {
         constructor(url) { this.url = url; this.readyState = 1; sockets.push(this); }
+        send() {}
         close() { this.readyState = 3; this.onclose?.(); }
     }
-    let serverPairing = { connection: 'lan', status: 'ready', urls: ['test'], qr: 'test',
+    TestSocket.CONNECTING = 0;
+    TestSocket.OPEN = 1;
+    TestSocket.CLOSED = 3;
+    let serverPairing = { status: 'ready', urls: ['http://192.168.1.5:8765/?t=test'], qr: 'test',
         wsUrl: 'ws://127.0.0.1/monitor', pairingRev: 1 };
     const context = vm.createContext({ document, window, AbortController, Blob, WebSocket: TestSocket,
         navigator: { sendBeacon(url, body) { beacons.push(body); } },
         localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
         setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, due: now + delay }); return id; },
         clearTimeout(id) { timers.delete(id); },
+        setInterval() { return ++timerId; },
+        clearInterval() {},
         async fetch(url, options) {
             const body = JSON.parse(options.body); calls.push(body);
             const pairing = { ...serverPairing };
             if (body.action === 'state' && held) { const wait = held; held = null; await wait; }
             if (body.action === 'state' && fail) throw new Error('test offline');
-            if (body.action === 'connection') {
-                serverPairing = { ...serverPairing, connection: body.connection, pairingRev: serverPairing.pairingRev + 1,
-                    urls: [body.connection === 'internet' ? 'https://synthetic-board.trycloudflare.com/?t=test' : 'test'] };
-                return { ok: true, json: async () => ({ ok: true, pairing: serverPairing }) };
-            }
             return { ok: true, json: async () => body.action === 'start'
                 ? { ok: true, session: 'keep-pairing', ...serverPairing }
                 : { ok: true, pairing, rev: calls.length, result: latex ? { latex } : null } };
@@ -57,7 +58,7 @@ const vm = require('node:vm');
     const stateCalls = () => calls.filter(c => c.action === 'state').length;
     await session.start(); await flush();
     assert.equal(stateCalls(), 1);
-    await advance(2100); assert.equal(stateCalls(), 4, 'Visible panel syncs promptly');
+    await advance(7500); assert.equal(stateCalls(), 4, 'Visible panel syncs promptly when WS is open');
     active = false; session.schedule();
     const inactiveCount = stateCalls();
     await advance(29999); assert.equal(stateCalls(), inactiveCount, 'Collapsed panel does not poll rapidly');
@@ -80,25 +81,16 @@ const vm = require('node:vm');
     assert.equal(stateCalls(), beforeRace + 1, 'Overlapping refreshes share the in-flight poll');
     release(); await flush();
     assert.equal(stateCalls(), beforeRace + 2, 'At most one follow-up poll is queued');
-    await advance(700); assert.equal(stateCalls(), beforeRace + 3, 'Only one polling loop survives');
+    await advance(2500); assert.equal(stateCalls(), beforeRace + 3, 'Only one polling loop survives');
 
     fail = true; session.refresh(); await flush();
     const failedCount = stateCalls();
-    await advance(1399); assert.equal(stateCalls(), failedCount, 'Failed queries back off');
+    await advance(4999); assert.equal(stateCalls(), failedCount, 'Failed queries back off');
     await advance(1); assert.equal(stateCalls(), failedCount + 1);
     assert.equal(errors.length, 2);
     fail = false; session.refresh(); await flush();
-    const recoveredCount = stateCalls(); await advance(700);
+    const recoveredCount = stateCalls(); await advance(2500);
     assert.equal(stateCalls(), recoveredCount + 1, 'Recovery restores normal sync');
-    held = new Promise(resolve => { release = resolve; });
-    session.refresh(); await flush();
-    await session.setConnection('internet');
-    assert.match(session.pairing.urls[0], /^https:/);
-    release(); await flush();
-    assert.equal(session.pairing.connection, 'internet', 'Late LAN state cannot overwrite a newer remote pairing');
-    assert.equal(calls.filter(c => c.action === 'start').length, 1, 'Switching network preserves the phone session');
-    assert.equal(storage.get('pdf_reader_phone_connection_formula'), 'internet');
-    assert.equal(changes.at(-1).result.latex, '$while-hidden$', 'Switching preserves recognition results');
     document.hidden = true;
     events.get('visibilitychange')();
     await advance(2 * 3600 * 1000);
@@ -124,8 +116,7 @@ const vm = require('node:vm');
     assert.equal(events.size, 0, 'Disconnect releases pagehide and visibility listeners');
     console.log('PASS Phone sessions preserve pairing, slow inactive polling, resume immediately, merge refreshes, and back off failures');
     const reopened = new window.PhoneHandwriting.Session({ engine: () => '', change() {}, error() {} });
-    assert.equal(reopened.connection, 'internet', 'Reopening restores the selected connection mode');
-    await reopened.start(); assert.equal(calls.filter(c => c.action === 'start').at(-1).connection, 'internet');
+    await reopened.start();
     reopened.close(); await flush();
     const closedGeneration = reopened.generation;
     window.PhoneHandwriting.stop();
@@ -134,5 +125,5 @@ const vm = require('node:vm');
     window.PhoneHandwriting.stop();
     assert.equal(reopened.id, '', 'A restarted session is tracked again');
     assert.equal(events.size, 0, 'Reopening and closing must not leave duplicate listeners');
-    console.log('PASS Internet mode preserves sessions/results, rejects stale pairing responses, and restores the saved preference');
+    console.log('PASS LAN-only session lifecycle is clean and leak-free');
 })().catch(error => { console.error(error); process.exitCode = 1; });

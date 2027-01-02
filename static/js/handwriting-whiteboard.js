@@ -289,12 +289,10 @@
                   </div>
                   <div class="wb-pairing-info">
                     <div class="wb-pairing-title">扫码连接手机手写板</div>
-                    <div id="whiteboard-phone-modes" class="phone-connection-modes" role="group" aria-label="手机连接方式"><button type="button" data-connection="lan" aria-pressed="true">同一 Wi-Fi</button><button type="button" data-connection="internet" aria-pressed="false">互联网</button></div>
                     <div class="wb-pairing-steps">
                       <div class="wb-step-item"><span class="wb-step-badge">1</span><span id="whiteboard-connection-hint" class="phone-connection-hint" role="status">手机与电脑连接同一 Wi-Fi 后扫码</span></div>
                       <div class="wb-step-item"><span class="wb-step-badge">2</span><span>手机相机或浏览器扫码直接手写</span></div>
                     </div>
-                    <button type="button" id="whiteboard-tunnel-retry" class="wb-reconnect-btn" hidden>重试连接</button>
                     <div class="wb-pairing-actions">
                       <a id="whiteboard-url" target="_blank" rel="noopener noreferrer" class="wb-url-btn" title="在手机或新标签页中打开"><i class="ph ph-arrow-square-out"></i><span>直接打开网页</span></a>
                       <button type="button" id="whiteboard-reconnect" class="wb-reconnect-btn" title="重置配对会话"><i class="ph ph-arrows-clockwise"></i><span>重新配对</span></button>
@@ -375,8 +373,7 @@
                     return;
                 }
                 PhoneHandwriting.renderPairing(phone, info, { qr: $('qr'), link: $('url'),
-                    modes: $('phone-modes'), hint: $('connection-hint'), retry: $('tunnel-retry'),
-                    placeholder: $('qr-placeholder') });
+                    hint: $('connection-hint'), placeholder: $('qr-placeholder') });
                 const myRecognizing = data.isMyRecognizing !== undefined
                     ? data.isMyRecognizing
                     : (!!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'whiteboard'));
@@ -411,10 +408,6 @@
                 }
             }
         });
-        $('phone-modes').querySelectorAll('[data-connection]').forEach(button => {
-            button.onclick = () => phone.setConnection(button.dataset.connection);
-        });
-        $('tunnel-retry').onclick = () => phone.setConnection('internet', true);
         $('close').onclick = hide;
         $('pure').onclick = () => setPureMode(!pureMode);
         window.FloatingWindowLayers?.bindCollapseDirectionControl(
@@ -583,7 +576,8 @@
             const isGrip = !!e.target.closest('.whiteboard-resize-grip');
             if (e.button !== 0 || (!edge && !isGrip && (!e.target.closest('#whiteboard-header') || e.target.closest('button, .window-collapse-dir-btn')))) return;
             gesture = { edge: edge || (isGrip ? 'se' : null), x: e.clientX, y: e.clientY, r: panel.getBoundingClientRect(), pointer: e.pointerId };
-            panel.setPointerCapture(e.pointerId); e.preventDefault();
+            try { panel.setPointerCapture(e.pointerId); } catch (_) {}
+            e.preventDefault();
         });
         panel.addEventListener('pointermove', e => {
             if (!gesture || gesture.pointer !== e.pointerId) return;

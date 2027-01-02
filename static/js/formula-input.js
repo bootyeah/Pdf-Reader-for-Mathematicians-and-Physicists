@@ -25,7 +25,7 @@
         <div class="formula-phone-header"><span id="formula-phone-status" role="status">正在连接…</span><button type="button" id="formula-phone-view" aria-pressed="false" title="查看整张手机画板"><i class="ph ph-corners-out text-xs"></i><span>整张画板</span></button><button type="button" id="formula-phone-pair" aria-expanded="true" aria-controls="formula-phone-pairing"><i class="ph ph-qr-code text-xs"></i><span>二维码</span></button></div>
         <div class="formula-phone-stage">
           <canvas id="formula-phone-pad" aria-label="手机笔迹实时预览"></canvas>
-          <div id="formula-phone-pairing"><img id="formula-qr" alt="手机手写配对二维码" hidden><div class="formula-pairing-info"><strong>扫码连接手机</strong><div id="formula-phone-modes" class="phone-connection-modes" role="group" aria-label="手机连接方式"><button type="button" data-connection="lan" aria-pressed="true">同一 Wi-Fi</button><button type="button" data-connection="internet" aria-pressed="false">互联网</button></div><p id="formula-phone-connection-hint" class="phone-connection-hint" role="status">手机与电脑连接同一 Wi-Fi 后扫码</p><button type="button" id="formula-phone-tunnel-retry" hidden>重试连接</button><a id="formula-phone-url" target="_blank" rel="noopener noreferrer">打开手写页</a><button type="button" id="formula-phone-reconnect"><i class="ph ph-arrows-clockwise text-xs"></i><span>重新配对</span></button></div></div>
+          <div id="formula-phone-pairing"><img id="formula-qr" alt="手机手写配对二维码" hidden><div class="formula-pairing-info"><strong>扫码连接手机</strong><p id="formula-phone-connection-hint" class="phone-connection-hint" role="status">手机与电脑连接同一 Wi-Fi 后扫码</p><a id="formula-phone-url" target="_blank" rel="noopener noreferrer">打开手写页</a><button type="button" id="formula-phone-reconnect"><i class="ph ph-arrows-clockwise text-xs"></i><span>重新配对</span></button></div></div>
         </div>
         <div class="formula-actions"><span id="formula-phone-view-hint">笔迹自动放大</span><button type="button" id="formula-phone-clear"><i class="ph ph-trash text-xs"></i><span>清空</span></button><button type="button" id="formula-phone-recognize" class="formula-primary"><i class="ph ph-sparkle text-xs"></i><span>识别手写</span></button></div>
       </div>
@@ -276,7 +276,9 @@
         pad.focus({ preventScroll: true });
         if (!doc.strokes.length) { const r = pad.getBoundingClientRect(); doc.w = Math.max(1, r.width * 2); doc.h = Math.max(1, r.height * 2); }
         stroke = { k: eraser ? 'eraser' : 'pen', w: eraser ? 28 : 5, p: [point(e)], pointer: e.pointerId };
-        doc.strokes.push(stroke); pad.setPointerCapture(e.pointerId); flushPadDraw();
+        doc.strokes.push(stroke);
+        try { pad.setPointerCapture(e.pointerId); } catch (_) {}
+        flushPadDraw();
     });
     pad.addEventListener('pointermove', e => {
         if (!stroke || stroke.pointer !== e.pointerId) return;
@@ -419,7 +421,7 @@
             if (data.online) phoneHasConnected = true;
             if (!editing() || activeMode !== 'phone') return;
             PhoneHandwriting.renderPairing(phone, pairing, { qr: $('qr'), link: $('phone-url'),
-                modes: $('phone-modes'), hint: $('phone-connection-hint'), retry: $('phone-tunnel-retry') });
+                hint: $('phone-connection-hint') });
             const myRecognizing = data.isMyRecognizing !== undefined
                 ? data.isMyRecognizing
                 : (!!data.recognizing && (!data.recognizingTarget || data.recognizingTarget === 'formula'));
@@ -444,10 +446,6 @@
             else if ($('status').classList.contains('formula-error')) status();
         }
     });
-    $('phone-modes').querySelectorAll('[data-connection]').forEach(button => {
-        button.onclick = () => phone.setConnection(button.dataset.connection);
-    });
-    $('phone-tunnel-retry').onclick = () => phone.setConnection('internet', true);
     $('phone-reconnect').onclick = startPhone;
     $('phone-recognize').onclick = () => {
         if (phoneRecognizing) {

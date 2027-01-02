@@ -15,14 +15,6 @@
 
 - `node tests/reader-mindmap-tikz.cjs`：真实 Edge 与本地 LaTeX 引擎验证节点内文字、公式、多图混排，中文 TikZ / tikzcd、与文本块共享编译缓存、异步图形完成后的连线更新、源码编辑、撤销重做、刷新恢复、编辑及文档切换时的迟到结果隔离和编译失败提示。只使用临时后端与生成的 PDF；`READER_TEST_ARTIFACTS=1` 保存截图。
 
-## 手机互联网隧道
-
-- `python tests/test_phone_tunnel.py`：真实模拟子进程的就绪、退出、超时、关闭与配置清理；下载 SHA-256 校验与取消；禁止转发主服务 8080。不调用外网。
-- `python tests/test_formula_backend.py`：同时覆盖互联网方式创建、二维码状态与增量版本、模式切换与重试保留笔迹、关闭清理、迟到操作拒绝，隧道使用模拟对象。
-- `node tests/phone-session.cjs`：覆盖网络切换保留会话和结果、过期二维码响应丢弃、连接方式偏好恢复。
-- `node tests/reader-formula.cjs`：真实 Edge 检查两个面板的互联网入口、建立中隐藏二维码、失败重试、HTTPS 配对和切回 Wi-Fi；`READER_TEST_ARTIFACTS=1` 保存界面截图。
-- `python tests/phone-tunnel-live.py --live`：显式真实外网烟测，只公开模拟手写板，不使用用户教材与密钥，不调用真实模型；加 `--browser` 验证真实公网手机网页、WSS 推送及鼠标绘制笔迹上传。结束时关闭测试隧道。
-
 ## 数据完整性与异步竞争
 
 - `node tests/reader-data-integrity.cjs`：无操作不产生脏状态；刷新恢复本地草稿；外部 PDF 更新与本地修改三方恢复；保存中的新编辑和文档切换隔离；IndexedDB 快照串行写入与合并待写任务；目录父子解析顺序及整数目标；缓存的 TikZ 失败及时结束；缩放期间换文档；恢复期间超过 50 次编辑；空 MIME 类型与打开失败后的资源释放。

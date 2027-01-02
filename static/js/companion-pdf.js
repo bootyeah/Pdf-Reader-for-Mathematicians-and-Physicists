@@ -691,7 +691,7 @@
             }
             const isSpaceKey = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar';
             if (e.target.closest('button') && (isSpaceKey || e.key === 'Enter')) {
-                if (isSpaceKey && !isCollapsed && viewportEl?.matches?.(':hover')) {
+                if (isSpaceKey && !isCollapsed && (viewportEl?.matches?.(':hover') || window.ExtendedCursor?.isHovering?.(viewportEl))) {
                     e.target.blur();
                     panel.focus({ preventScroll: true });
                 } else {
@@ -808,9 +808,10 @@
                 if (isInput) return;
                 const isOverPanel = panel.contains(document.activeElement) ||
                                     panel.contains(e.target) ||
-                                    panel.matches(':hover');
+                                    panel.matches(':hover') ||
+                                    Boolean(window.ExtendedCursor?.isHovering?.(panel));
                 if (!isOverPanel) return;
-                if (e.target.closest?.('button') && !viewportEl?.matches?.(':hover')) return;
+                if (e.target.closest?.('button') && !viewportEl?.matches?.(':hover') && !window.ExtendedCursor?.isHovering?.(viewportEl)) return;
                 e.preventDefault();
                 if (!isCollapsed && companionDoc && !isSpaceDown) {
                     isSpaceDown = true;
@@ -890,7 +891,7 @@
                 pointer: e.pointerId,
                 userSelect: document.body.style.userSelect
             };
-            panel.setPointerCapture(e.pointerId);
+            try { panel.setPointerCapture(e.pointerId); } catch (_) {}
             document.body.style.userSelect = 'none';
             e.preventDefault();
         });

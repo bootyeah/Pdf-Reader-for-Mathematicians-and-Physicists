@@ -1602,6 +1602,7 @@
             lastPdfScrollTop = scrollTop;
             lastPdfViewportHeight = viewportHeight;
             refreshPdfRenderWindow(false, { scrollTop, offsetTop: pagesOffsetTop, clientHeight: viewportHeight });
+            window.ExtendedScreen?.onZoomChanged?.();
 
             // 从最后一帧结束计时，仅收尾时调度一次可见页重绘。
             zoomSettleAt = performance.now() + ZOOM_END_SETTLE_MS;

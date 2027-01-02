@@ -814,7 +814,7 @@
             ? (video.clientWidth / video.clientHeight) / (video.videoWidth / video.videoHeight)
             : 1;
         cropGesture = { id: e.pointerId, point: point, rect: surfaceRect, aspectK: aspectK, region: cropRegion && Object.assign({}, cropRegion) };
-        cropSurface.setPointerCapture(e.pointerId);
+        try { cropSurface.setPointerCapture(e.pointerId); } catch (_) {}
     }
 
     function moveCropGesture(e) {

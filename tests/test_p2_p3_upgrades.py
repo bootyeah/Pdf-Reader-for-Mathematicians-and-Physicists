@@ -1,7 +1,7 @@
 """P2 / P3 upgrade regression tests:
 - AirTeX incremental appendStrokes, needFull mismatch, merge-safe partial removal,
   HttpOnly cookie auth, out-of-order live commit suppression, sidecar LRU & bg memory
-- Tunnelmole chunked WebSocket masking on >64 KiB frames
+- Sidecar handwriting alignment and live stroke reliability
 - LaTeX OCR >2 MiB PNG->JPEG auto-compression & non-JSON HTTP error preservation + redaction
 - Web Chat warm helper HWND exclusion from window_service.list_windows()
 - Frontend Dictionary JSON validation & MindMap model version-gating / cycle rejection
@@ -227,43 +227,6 @@ class TestAirTeXProtocolUpgrades(unittest.TestCase):
             self.assertIn("rev", state_body)
         finally:
             srv.stop()
-
-
-class TestTunnelChunkedMasking(unittest.TestCase):
-    def test_ws_client_send_large_payload_unmasks_exact(self):
-        from app.services import tunnel_service
-
-        c_sock, s_sock = socket.socketpair()
-        try:
-            payload = bytes((i * 73 + 19) & 0xFF for i in range(150_000))
-            lock = threading.Lock()
-            t = threading.Thread(target=tunnel_service._ws_client_send, args=(c_sock, lock, payload, 0x2))
-            t.start()
-            s_sock.settimeout(5)
-
-            def read_exact(n):
-                buf = bytearray()
-                while len(buf) < n:
-                    chunk = s_sock.recv(n - len(buf))
-                    self.assertTrue(chunk)
-                    buf.extend(chunk)
-                return bytes(buf)
-
-            hdr = read_exact(2)
-            self.assertEqual(hdr[0], 0x82)
-            self.assertTrue(hdr[1] & 0x80)
-            ln = hdr[1] & 0x7F
-            self.assertEqual(ln, 127)
-            (ext_len,) = struct.unpack("!Q", read_exact(8))
-            self.assertEqual(ext_len, len(payload))
-            mask = read_exact(4)
-            masked = read_exact(ext_len)
-            t.join(timeout=5)
-            unmasked = bytes(masked[i] ^ mask[i & 3] for i in range(ext_len))
-            self.assertEqual(unmasked, payload)
-        finally:
-            c_sock.close()
-            s_sock.close()
 
 
 class TestOcrAndWindowHardening(unittest.TestCase):

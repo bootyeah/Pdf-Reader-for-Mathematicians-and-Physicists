@@ -236,8 +236,10 @@ class AppCore:
         self.mirror_view_req_client = ""
         self.pc_cursor = {
             "visible": False, "target": "", "x": 0.0, "y": 0.0,
-            "cursor": "default", "down": False, "page": 0, "seq": 0,
+            "cursor": "default", "down": False, "button": 0, "drag": None, "page": 0, "seq": 0,
         }
+        self._pc_cursor_client_seq = 0
+        self._last_cursor_notify_mono = 0.0
         self.recognized_batches = {}       # recog_id -> {"page_id": str, "scope": str, "strokes": list}
         self._partial_removals = {}        # (page_id, from_cleared_seq) -> (to_cleared_seq, Counter)
         self.active_purpose = "whiteboard" if cfg.get("output_kind") == "paragraph" else "formula"
@@ -273,7 +275,7 @@ class AppCore:
         self._recent_closed_live = {}      # (client_id, stroke_id) -> expire_mono，防止乱序 HTTP start/pts 复活已收笔
         self._last_live_touch = 0.0
         self.ws_clients = {}               # wid -> (sock, client_id)
-        self._ws_send_locks = {}           # wid -> threading.Lock
+        self._ws_writers = {}              # wid -> 非阻塞写队列状态（单连接独立写线程，最新覆盖光标与镜像帧）
         self.ws_lock = threading.Lock()
         self._ws_id = 0
         self.on_change = None              # GUI 注册的回调（在 HTTP 线程里调用）
@@ -299,11 +301,13 @@ class AppCore:
     def _is_client_online_locked(self, entry, now=None, timeout=20.0):
         if not entry or entry.get("explicitOffline"):
             return False
-        cid = entry.get("id", "")
-        if cid and self._ws_cid_counts.get(cid, 0) > 0:
-            return True
         now = time.time() if now is None else now
-        return (now - float(entry.get("lastSeen", 0.0))) < timeout
+        cid = entry.get("id", "")
+        age = now - float(entry.get("lastSeen", 0.0))
+        if cid and self._ws_cid_counts.get(cid, 0) > 0:
+            # 服务端每 15s 主动发 PING 保活；超过 45s 无任何回包视为半开僵尸，避免永久占线
+            return age < max(45.0, float(timeout))
+        return age < timeout
 
     def _online_clients_locked(self, timeout=20.0):
         now = time.time()
@@ -458,7 +462,12 @@ class AppCore:
             eff_purpose = self._client_purpose_locked(client_id) if is_mobile_client else self.active_purpose
             eff_sc_page = self._client_sidecar_page_locked(client_id) if is_mobile_client else self.sidecar_page
             eff_with_pdf = (eff_scene == "sidecar" and self._client_with_pdf_locked(client_id)) if is_mobile_client else (self.scene == "sidecar" and self.sidecar_with_pdf)
-            is_ext_client = bool(is_mobile_client and (not ext_target or client_id == ext_target))
+            is_ext_client = bool(
+                is_mobile_client and (
+                    (ext_target and client_id == ext_target)
+                    or (not ext_target and not self.extended_active and len(online) <= 1)
+                )
+            )
 
             if is_mobile_client:
                 target_doc, target_pid = self._doc_for_scene_locked(eff_scene, eff_sc_page)
@@ -599,6 +608,12 @@ class AppCore:
         with self.lock:
             self._stopped = True
             self._state_cond.notify_all()
+        with self.ws_lock:
+            writers = list(self._ws_writers.values())
+        for st in writers:
+            with st["cond"]:
+                st["closed"] = True
+                st["cond"].notify_all()
 
     def _has_visible_seq_after_locked(self, since_seq, client_id=""):
         if since_seq is None or self.seq == since_seq:
@@ -609,7 +624,7 @@ class AppCore:
             return True
         return any(ex != client_id for s, ex in self._seq_log if s > since_seq)
 
-    def wait_for_change(self, since_seq=None, since_rev=None, since_bg_rev=None, since_mirror_rev=None, timeout=12.0, client_id=""):
+    def wait_for_change(self, since_seq=None, since_rev=None, since_bg_rev=None, since_mirror_rev=None, since_cursor_seq=None, timeout=12.0, client_id=""):
         """HTTP 长轮询等待状态变更（无 WebSocket 通道时实现近实时 PC->手机推送）。"""
         timeout = max(0.0, min(15.0, float(timeout or 0.0)))
         if timeout <= 0.0:
@@ -633,6 +648,10 @@ class AppCore:
                     return
                 if since_mirror_rev is not None and eff_sc in ("mindmap", "pdf") and self.mirror_rev != since_mirror_rev:
                     return
+                if since_cursor_seq is not None and int(self.pc_cursor.get("seq", 0)) != since_cursor_seq:
+                    ext_target = self._effective_extended_target_locked()
+                    if not client_id or client_id == ext_target:
+                        return
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     return
@@ -647,7 +666,33 @@ class AppCore:
             except Exception as exc:
                 log("on_change 回调异常：" + repr(exc))
 
-    # ---------- WebSocket 广播 ----------
+    # ---------- WebSocket 广播（每连接独立非阻塞写队列 + 光标/镜像最新覆盖） ----------
+
+    def _ws_writer_loop(self, wid, sock, st):
+        try:
+            while True:
+                frame = None
+                with st["cond"]:
+                    while not st["closed"] and st["latest_cursor"] is None and not st["queue"] and st["latest_binary"] is None:
+                        st["cond"].wait(1.0)
+                    if st["closed"]:
+                        return
+                    if st["latest_cursor"] is not None:
+                        frame = st["latest_cursor"]
+                        st["latest_cursor"] = None
+                    elif st["queue"]:
+                        frame = st["queue"].popleft()
+                    elif st["latest_binary"] is not None:
+                        frame = st["latest_binary"]
+                        st["latest_binary"] = None
+                if frame is None:
+                    continue
+                _, writable, _ = select.select([], [sock], [], 3.0)
+                if not writable:
+                    raise TimeoutError("WebSocket 写入超时")
+                sock.sendall(frame)
+        except Exception:
+            self.unregister_ws(wid)
 
     def register_ws(self, sock, client_id=""):
         try:
@@ -655,28 +700,54 @@ class AppCore:
         except OSError:
             pass
         try:
-            sndtimeo = struct.pack("I", 10000) if sys.platform == "win32" else struct.pack("ll", 10, 0)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        try:
+            sndtimeo = struct.pack("I", 3000) if sys.platform == "win32" else struct.pack("ll", 3, 0)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, sndtimeo)
         except OSError:
             pass
         cid = client_id or ""
+        writer_state = {
+            "cond": threading.Condition(),
+            "queue": deque(),
+            "latest_cursor": None,
+            "latest_binary": None,
+            "closed": False,
+        }
         with self.ws_lock:
             self._ws_id += 1
             wid = self._ws_id
             self.ws_clients[wid] = (sock, cid)
-            self._ws_send_locks[wid] = threading.Lock()
+            self._ws_writers[wid] = writer_state
         if cid:
             with self.lock:
                 self._ws_cid_counts[cid] += 1
+        threading.Thread(
+            target=self._ws_writer_loop, args=(wid, sock, writer_state),
+            daemon=True, name=f"airtex-ws-tx-{wid}",
+        ).start()
         return wid
 
     def unregister_ws(self, wid):
         with self.ws_lock:
             item = self.ws_clients.pop(wid, None)
-            self._ws_send_locks.pop(wid, None)
+            writer_state = self._ws_writers.pop(wid, None)
+        if writer_state is not None:
+            with writer_state["cond"]:
+                writer_state["closed"] = True
+                writer_state["queue"].clear()
+                writer_state["latest_cursor"] = None
+                writer_state["latest_binary"] = None
+                writer_state["cond"].notify_all()
         old_cid = item[1] if item else ""
         was_pc = bool(old_cid == "__pc_monitor__")
         if item:
+            try:
+                item[0].shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
             try:
                 item[0].close()
             except Exception:
@@ -690,8 +761,19 @@ class AppCore:
         if was_pc:
             with self.ws_lock:
                 has_other_pc = any(cid == "__pc_monitor__" for _s, cid in self.ws_clients.values())
-            if not has_other_pc and self.pc_cursor.get("visible"):
-                self.update_pc_cursor({"visible": False})
+            if not has_other_pc:
+                need_notify = False
+                with self.lock:
+                    if self.extended_active:
+                        self.extended_active = False
+                        self.seq += 1
+                        need_notify = True
+                    if self.pc_cursor.get("visible"):
+                        need_notify = True
+                if self.pc_cursor.get("visible"):
+                    self.update_pc_cursor({"visible": False})
+                if need_notify:
+                    self._notify()
         dropped = []
         with self.lock:
             for key, entry in list(self._live_strokes.items()):
@@ -1020,45 +1102,41 @@ class AppCore:
                 if new_cid:
                     self._ws_cid_counts[new_cid] += 1
 
-    def send_frame(self, wid, frame):
-        """线程安全地向指定 WebSocket 发送已编码帧（带写就绪超时，避免失联客户端卡死广播）。"""
+    def send_frame(self, wid, frame, *, kind="normal"):
+        """非阻塞投递已编码 WebSocket 帧至独立写线程队列（永不卡死请求线程或广播循环）。"""
         with self.ws_lock:
-            item = self.ws_clients.get(wid)
-            send_lock = self._ws_send_locks.get(wid)
-        if not item:
+            st = self._ws_writers.get(wid)
+        if st is None:
             return False
-        sock = item[0]
-        try:
-            if send_lock:
-                with send_lock:
-                    _, writable, _ = select.select([], [sock], [], 10.0)
-                    if not writable:
-                        raise TimeoutError("WebSocket 写入超时")
-                    sock.sendall(frame)
+        with st["cond"]:
+            if st["closed"]:
+                return False
+            if kind == "cursor":
+                st["latest_cursor"] = frame
+            elif kind == "binary":
+                st["latest_binary"] = frame
             else:
-                _, writable, _ = select.select([], [sock], [], 10.0)
-                if not writable:
-                    raise TimeoutError("WebSocket 写入超时")
-                sock.sendall(frame)
-            return True
-        except Exception:
-            self.unregister_ws(wid)
-            return False
+                if len(st["queue"]) >= 256:
+                    # 慢消费者保护：丢弃最旧的非关键积压帧，避免内存膨胀
+                    st["queue"].popleft()
+                st["queue"].append(frame)
+            st["cond"].notify()
+        return True
 
     def send_to(self, wid, payload):
         """只发给某一条 WebSocket 连接。"""
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         return self.send_frame(wid, ws_encode(data, OP_TEXT))
 
-    def broadcast(self, payload, exclude_wid=None, exclude_client=None):
+    def broadcast(self, payload, exclude_wid=None, exclude_client=None, kind="normal"):
         """给手机端 WebSocket 推消息；失败/被排除的连接跳过。
 
         exclude_client：不要把消息推给这个客户端（避免客户端收到自己的
         旧帧而覆盖本地内容）。exclude_wid 用于排除当前这条连接。
         """
-        self.broadcast_filtered(payload, None, exclude_wid=exclude_wid, exclude_client=exclude_client)
+        self.broadcast_filtered(payload, None, exclude_wid=exclude_wid, exclude_client=exclude_client, kind=kind)
 
-    def broadcast_filtered(self, payload, predicate, exclude_wid=None, exclude_client=None):
+    def broadcast_filtered(self, payload, predicate, exclude_wid=None, exclude_client=None, kind="normal"):
         """按客户端过滤条件推送 JSON 消息。"""
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         frame = ws_encode(data.encode("utf-8"), OP_TEXT)
@@ -1071,9 +1149,9 @@ class AppCore:
                 continue
             if predicate is not None and not predicate(cid):
                 continue
-            self.send_frame(wid, frame)
+            self.send_frame(wid, frame, kind=kind)
 
-    def send_to_client(self, client_id, payload, exclude_wid=None):
+    def send_to_client(self, client_id, payload, exclude_wid=None, kind="normal"):
         """向指定 client_id 对应的全部活跃 WebSocket 连接发送消息。"""
         if not client_id:
             return False
@@ -1083,41 +1161,26 @@ class AppCore:
             targets = [wid for wid, (_sock, cid) in self.ws_clients.items() if cid == client_id and wid != exclude_wid]
         ok = False
         for wid in targets:
-            if self.send_frame(wid, frame):
+            if self.send_frame(wid, frame, kind=kind):
                 ok = True
         return ok
 
     def broadcast_binary(self, raw_bytes, exclude_wid=None, exclude_client=None, predicate=None):
-        """向移动客户端直发二进制帧（用于实时副屏镜像）；忙碌连接跳过该帧避免积压延迟。"""
+        """向移动客户端直发二进制帧（最新覆盖槽位，忙碌连接自动丢弃中间旧帧，零阻塞）。"""
         frame = ws_encode(raw_bytes, OP_BINARY)
         with self.ws_lock:
-            clients = [
-                (wid, cid, sock, self._ws_send_locks.get(wid))
-                for wid, (sock, cid) in self.ws_clients.items()
-            ]
-        for wid, cid, sock, send_lock in clients:
+            clients = [(wid, cid) for wid, (_sock, cid) in self.ws_clients.items()]
+        for wid, cid in clients:
             if wid == exclude_wid:
                 continue
             if exclude_client and cid and cid == exclude_client:
                 continue
             if predicate is not None and not predicate(cid):
                 continue
-            if send_lock is not None:
-                if not send_lock.acquire(blocking=False):
-                    continue
-                try:
-                    _, writable, _ = select.select([], [sock], [], 0.35)
-                    if writable:
-                        sock.sendall(frame)
-                except Exception:
-                    self.unregister_ws(wid)
-                finally:
-                    send_lock.release()
-            else:
-                self.send_frame(wid, frame)
+            self.send_frame(wid, frame, kind="binary")
 
     def update_pc_cursor(self, msg, exclude_wid=None):
-        """同步电脑跨屏鼠标状态至唯一绑定的目标移动副屏（毫秒级 WS 单播直推 + 状态快照兜底）。"""
+        """同步电脑跨屏鼠标状态至唯一绑定的目标移动副屏（非阻塞最新覆盖 WS 单播 + HTTP 兜底唤醒）。"""
         if not isinstance(msg, dict):
             return False
         visible = bool(msg.get("visible"))
@@ -1139,9 +1202,15 @@ class AppCore:
                 button = 0
         except (TypeError, ValueError):
             button = 0
+        try:
+            client_seq = int(msg.get("clientSeq", 0) or 0)
+        except (TypeError, ValueError):
+            client_seq = 0
         raw_drag = msg.get("drag")
         drag = None
-        if isinstance(raw_drag, dict) and raw_drag.get("kind") in ("arrow", "box", "select", "pan", "generic"):
+        if isinstance(raw_drag, dict) and raw_drag.get("kind") in (
+            "arrow", "line", "rect", "brace", "highlight", "box", "select", "pan", "generic"
+        ):
             try:
                 drag = {
                     "kind": str(raw_drag.get("kind")),
@@ -1155,7 +1224,16 @@ class AppCore:
                     drag["box"] = [round(float(v), 2) for v in raw_box]
             except (TypeError, ValueError):
                 drag = None
+        now_mono = time.monotonic()
         with self.lock:
+            if client_seq > 0:
+                if client_seq < self._pc_cursor_client_seq:
+                    return False
+                self._pc_cursor_client_seq = client_seq
+            elif not visible:
+                self._pc_cursor_client_seq = 0
+            prev_vis = bool(self.pc_cursor.get("visible"))
+            prev_down = bool(self.pc_cursor.get("down"))
             self.pc_cursor = {
                 "visible": visible,
                 "target": target,
@@ -1171,14 +1249,17 @@ class AppCore:
             payload = dict({"type": "pc_cursor"}, **self.pc_cursor)
             has_named_clients = bool(self.clients)
             target_cid = self._effective_extended_target_locked() if has_named_clients else ""
+            if (visible != prev_vis) or (down != prev_down) or (now_mono - self._last_cursor_notify_mono >= 0.05):
+                self._last_cursor_notify_mono = now_mono
+                self._state_cond.notify_all()
         if has_named_clients:
             if target_cid:
-                self.send_to_client(target_cid, payload, exclude_wid=exclude_wid)
+                self.send_to_client(target_cid, payload, exclude_wid=exclude_wid, kind="cursor")
             elif not visible:
                 # 关闭光标时兜底隐藏，确保不会残留光标
-                self.broadcast(payload, exclude_wid=exclude_wid, exclude_client="__pc_monitor__")
+                self.broadcast(payload, exclude_wid=exclude_wid, exclude_client="__pc_monitor__", kind="cursor")
         else:
-            self.broadcast(payload, exclude_wid=exclude_wid, exclude_client="__pc_monitor__")
+            self.broadcast(payload, exclude_wid=exclude_wid, exclude_client="__pc_monitor__", kind="cursor")
         return True
 
     def set_extended_target(self, client_id):
@@ -1196,14 +1277,16 @@ class AppCore:
                 return True
             self.extended_target_client = cid
             self.extended_target_device_id = entry.get("deviceId") or cid
+            next_seq = int(self.pc_cursor.get("seq", 0)) + 1
+            self.pc_cursor["seq"] = next_seq
             hide_cursor = {
                 "type": "pc_cursor", "visible": False, "target": "",
                 "x": 0.0, "y": 0.0, "cursor": "default", "down": False,
                 "button": 0, "drag": None, "page": 0,
-                "seq": int(self.pc_cursor.get("seq", 0)) + 1,
+                "seq": next_seq,
             }
         if prev_target and prev_target != cid:
-            self.send_to_client(prev_target, hide_cursor)
+            self.send_to_client(prev_target, hide_cursor, kind="cursor")
         self._notify()
         self.push_state({"extendedChanged": True, "devicesChanged": True})
         return True
@@ -1282,17 +1365,22 @@ class AppCore:
                     changed = True
             if active is False:
                 hide_cursor_payload = dict({"type": "pc_cursor"}, **self.pc_cursor)
-        if prev_target:
-            self.send_to_client(prev_target, {
-                "type": "pc_cursor", "visible": False, "target": "",
-                "x": 0.0, "y": 0.0, "cursor": "default", "down": False,
-                "button": 0, "drag": None, "page": 0, "seq": int(self.pc_cursor.get("seq", 0)) + 1,
-            })
+            prev_hide_payload = None
+            if prev_target:
+                next_seq = int(self.pc_cursor.get("seq", 0)) + 1
+                self.pc_cursor["seq"] = next_seq
+                prev_hide_payload = {
+                    "type": "pc_cursor", "visible": False, "target": "",
+                    "x": 0.0, "y": 0.0, "cursor": "default", "down": False,
+                    "button": 0, "drag": None, "page": 0, "seq": next_seq,
+                }
+        if prev_target and prev_hide_payload is not None:
+            self.send_to_client(prev_target, prev_hide_payload, kind="cursor")
         if changed:
             self._notify()
             self.push_state({"extendedChanged": True})
             if hide_cursor_payload is not None:
-                self.broadcast(hide_cursor_payload, exclude_client="__pc_monitor__")
+                self.broadcast(hide_cursor_payload, exclude_client="__pc_monitor__", kind="cursor")
         return changed
 
     def set_mirror_state(self, active, kind="mindmap", w=600, h=900, frame_image=None,
@@ -1350,6 +1438,9 @@ class AppCore:
                             self._store_sidecar_doc_locked(self.sidecar_page, self.doc)
                         self.scene = "board"
                         self.mirror_kind = ""
+                        self.mirror_bytes = b""
+                        self.mirror_ctype = ""
+                        self.mirror_hash = ""
                         self.sidecar_select_mode = False
                         self.sidecar_select_page = 0
                         self.doc = _clone_doc_shallow(self.board_doc)
@@ -1494,6 +1585,9 @@ class AppCore:
                 if self.scene != "sidecar" and not self._any_client_on_scene_locked("sidecar"):
                     return False
                 if page > 0 and self.sidecar_page > 0 and page != self.sidecar_page:
+                    return False
+                frame_with_pdf = bool(flags & 1)
+                if frame_with_pdf != bool(self.sidecar_with_pdf):
                     return False
                 target_scene = "sidecar"
                 self.sidecar_bg_bytes = img_bytes
@@ -2130,6 +2224,8 @@ class AppCore:
                 dq = self._deleted_ids.setdefault(f"sidecar:{p}", deque(maxlen=512))
                 for rid in removed_stroke_ids:
                     dq.append(rid)
+                while len(self._deleted_ids) > 64:
+                    self._deleted_ids.pop(next(iter(self._deleted_ids)), None)
 
             changed = (len(remaining) != len(cur_strokes))
             updated_doc = dict(cur_doc, strokes=remaining)
@@ -2505,6 +2601,11 @@ class AppCore:
 
             canvas_key = f"{canvas_scene}:{canvas_pid or 'default'}"
             tombstones = self._deleted_ids.setdefault(canvas_key, deque(maxlen=512))
+            while len(self._deleted_ids) > 64:
+                oldest_k = next(iter(self._deleted_ids))
+                if oldest_k == canvas_key:
+                    break
+                self._deleted_ids.pop(oldest_k, None)
             strokes = list(target_doc.get("strokes") or [])
             doc_w = int(target_doc.get("w") or (self.sidecar_size[0] if canvas_scene == "sidecar" else 1000))
             doc_h = int(target_doc.get("h") or (self.sidecar_size[1] if canvas_scene == "sidecar" else 700))
@@ -3251,13 +3352,15 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return
+        self._http_slot_acquired = acquired
         try:
             BaseHTTPRequestHandler.handle(self)
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
                 TimeoutError, OSError):
             self.close_connection = True
         finally:
-            if acquired:
+            if getattr(self, "_http_slot_acquired", False):
+                self._http_slot_acquired = False
                 slots.release()
 
     def finish(self):
@@ -3333,8 +3436,6 @@ class Handler(BaseHTTPRequestHandler):
         return cookie
 
     def _authed(self, query):
-        if not getattr(self.app, "lan_allowed", True) and self._client_ip() not in ("127.0.0.1", "::1"):
-            return False
         token = str(self.app.cfg.get("token", "") or "").strip()
         if not token:
             return True
@@ -3463,6 +3564,11 @@ class Handler(BaseHTTPRequestHandler):
                 mirror_rev = int(mirror_rev) if mirror_rev is not None else None
             except ValueError:
                 mirror_rev = None
+            cursor_seq = query.get("cursorSeq", [None])[0]
+            try:
+                cursor_seq = int(cursor_seq) if cursor_seq is not None else None
+            except ValueError:
+                cursor_seq = None
             wait_s = query.get("wait", [None])[0]
             try:
                 wait_s = max(0.0, min(15.0, float(wait_s))) if wait_s is not None else 0.0
@@ -3477,7 +3583,8 @@ class Handler(BaseHTTPRequestHandler):
                 if wait_s > 0.0 and (since_seq is not None or since is not None):
                     self.app.wait_for_change(
                         since_seq=since_seq, since_rev=since, since_bg_rev=bg_rev,
-                        since_mirror_rev=mirror_rev, timeout=wait_s, client_id=req_cid,
+                        since_mirror_rev=mirror_rev, since_cursor_seq=cursor_seq,
+                        timeout=wait_s, client_id=req_cid,
                     )
                     self.app.touch_client(client_id=req_cid, device=core.guess_device_name(self._ua()),
                                           ip=self._client_ip())
@@ -3664,7 +3771,13 @@ class Handler(BaseHTTPRequestHandler):
             req_host = (self.headers.get("Host") or "").strip().lower()
             o_host = (o_parsed.netloc or "").lower()
             o_hostname = (o_parsed.hostname or "").lower()
-            allowed_origin = (o_host == req_host) or (is_pc_monitor and o_hostname in ("127.0.0.1", "localhost"))
+            def _norm_host(h, default_port):
+                if h.endswith(f":{default_port}"):
+                    return h[:-(len(default_port) + 1)]
+                return h
+            o_norm = _norm_host(o_host, "443" if o_parsed.scheme == "https" else "80")
+            r_norm = _norm_host(req_host, "443" if o_parsed.scheme == "https" else "80")
+            allowed_origin = (o_host == req_host) or (o_norm == r_norm) or (is_pc_monitor and o_hostname in ("127.0.0.1", "localhost"))
             if not allowed_origin:
                 self.close_connection = True
                 return self._json(403, {"error": "不允许的 WebSocket 来源"})
@@ -3688,10 +3801,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", accept)
         self.end_headers()
 
+        # 长连接 WebSocket 升级完成后立即释放 http_slots，避免占满普通 HTTP 并发池
+        if getattr(self, "_http_slot_acquired", False):
+            self._http_slot_acquired = False
+            http_slots = getattr(self.server, "http_slots", None)
+            if http_slots is not None:
+                http_slots.release()
+
         sock = self.connection
-        sock.settimeout(None)
+        sock.settimeout(15.0)
         app = self.app
         qs_cid = "" if is_pc_monitor else str((query.get("_c") or [""])[0] or "").strip()[:64]
+        if qs_cid == "__pc_monitor__":
+            qs_cid = ""
         client_id = "__pc_monitor__" if is_pc_monitor else qs_cid
         wid = app.register_ws(sock, client_id=client_id)
         if not is_pc_monitor:
@@ -3714,18 +3836,39 @@ class Handler(BaseHTTPRequestHandler):
             frag_opcode = None
             frag_chunks = []
             frag_bytes = 0
-            while True:
+            last_rx = time.monotonic()
+            while not app._stopped:
+                try:
+                    readable, _, errored = select.select([sock], [], [sock], 15.0)
+                except (OSError, ValueError):
+                    break
+                if errored:
+                    break
+                if not readable:
+                    if time.monotonic() - last_rx > 40.0:
+                        log(f"WebSocket 心跳超时，主动清理半开连接（#{wid}）")
+                        break
+                    if not app.send_frame(wid, ws_encode(b"ka", OP_PING)):
+                        break
+                    continue
                 frame = _ws_read_raw_frame(sock)
                 if frame is None:
                     break
+                last_rx = time.monotonic()
                 fin, opcode, payload = frame
                 if opcode == OP_CLOSE:
                     break
                 if opcode == OP_PING:
+                    if not is_pc_monitor:
+                        app.touch_client(client_id=client_id, device=core.guess_device_name(self._ua()),
+                                         ip=self._client_ip())
                     if not app.send_frame(wid, ws_encode(payload, OP_PONG)):
                         break
                     continue
                 if opcode == OP_PONG:
+                    if not is_pc_monitor:
+                        app.touch_client(client_id=client_id, device=core.guess_device_name(self._ua()),
+                                         ip=self._client_ip())
                     continue
                 if opcode == OP_CONT:
                     if frag_opcode is None:
@@ -3758,9 +3901,11 @@ class Handler(BaseHTTPRequestHandler):
                     msg = json.loads(payload.decode("utf-8"))
                 except Exception:
                     continue
-                if msg.get("client"):
-                    client_id = str(msg["client"])
-                    app.set_ws_client(wid, client_id)
+                if not is_pc_monitor and msg.get("client"):
+                    cand_cid = str(msg["client"]).strip()[:64]
+                    if cand_cid and cand_cid != "__pc_monitor__":
+                        client_id = cand_cid
+                        app.set_ws_client(wid, client_id)
                 self.ws_dispatch(msg, wid=wid, client_id=client_id)
         except Exception as exc:
             log(f"WebSocket 异常（#{wid}）：{exc!r}")
@@ -3885,7 +4030,6 @@ class AirtexServer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.app = AppCore(cfg)
-        self.app.lan_allowed = True
         host = str(cfg.get("host", "0.0.0.0"))
         token = str(cfg.get("token", "") or "").strip()
         if not token and host not in ("127.0.0.1", "localhost", "::1") and not cfg.get("allow_unauth_lan"):

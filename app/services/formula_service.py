@@ -15,7 +15,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 import api_settings
-from app.services.tunnel_service import QuickTunnel
 
 MAX_BODY = 24 * 1024 * 1024
 ENGINE_DEEPSEEK = 'deepseek'
@@ -242,8 +241,6 @@ def _close(sid, *, idle_unpaired_only=False):
             return
         _sessions.pop(sid)
         entry['closed'] = True
-    if entry.get('tunnel'):
-        entry['tunnel'].stop()
     app = entry['server'].app
     app.cancel_recognize()
     with app.ws_lock:
@@ -267,48 +264,10 @@ def close_all():
 atexit.register(close_all)
 
 
-def _connection(body):
-    connection = body.get('connection', 'lan')
-    if connection not in ('lan', 'internet'):
-        raise ValueError('请选择同一 Wi-Fi 或互联网连接')
-    return connection
-
-
-def _set_connection(entry, connection, retry=False):
-    old = None
-    with _lock:
-        if entry.get('closed'):
-            raise ValueError('手机连接已结束，请重新扫码')
-        entry['connection'] = connection
-        entry['server'].app.lan_allowed = (connection == 'lan')
-        tunnel = entry.get('tunnel')
-        if connection == 'lan':
-            old, entry['tunnel'] = tunnel, None
-        elif not tunnel or retry:
-            old = tunnel
-            new_tunnel = QuickTunnel(entry['server'].port)
-            if hasattr(new_tunnel, 'configure_probe'):
-                new_tunnel.configure_probe(
-                    token=entry['base'].get('token', ''),
-                    session=entry['server'].app.session,
-                )
-            entry['tunnel'] = new_tunnel
-            entry['tunnel'].start()
-    if old:
-        old.stop()
-
-
 def _pairing(entry):
     with _lock:
-        connection = entry['connection']
-        tunnel = entry.get('tunnel')
-        if connection == 'internet':
-            state = tunnel.snapshot() if tunnel else {'status': 'starting', 'message': '正在建立互联网连接…', 'url': ''}
-            urls = [state['url'] + '/?t=' + urllib.parse.quote(entry['base']['token'])] if state['url'] else []
-        else:
-            state = {'status': 'ready', 'message': '手机与电脑连接同一 Wi-Fi 后扫码'}
-            urls = entry['lan_urls']
-        key = (connection, state['status'], state['message'], tuple(urls))
+        urls = entry['lan_urls']
+        key = tuple(urls)
         if entry.get('pairing_key') != key:
             qr_image = ''
             if urls:
@@ -319,9 +278,14 @@ def _pairing(entry):
             entry['pairing_key'] = key
             ws_url = 'ws://127.0.0.1:%d/ws?role=pc&t=%s' % (
                 entry['server'].port, urllib.parse.quote(entry['base']['token']))
-            entry['pairing'] = {'connection': connection, 'status': state['status'],
-                'message': state['message'], 'urls': urls, 'qr': qr_image, 'wsUrl': ws_url,
-                'pairingRev': entry.get('pairing', {}).get('pairingRev', 0) + 1}
+            entry['pairing'] = {
+                'status': 'ready',
+                'message': '手机与电脑连接同一 Wi-Fi 后扫码',
+                'urls': urls,
+                'qr': qr_image,
+                'wsUrl': ws_url,
+                'pairingRev': entry.get('pairing', {}).get('pairingRev', 0) + 1,
+            }
         return entry['pairing']
 
 
@@ -375,7 +339,6 @@ def phone(body, deepseek=None):
     action = body.get('action')
     engine = _engine(body)
     if action == 'start':
-        connection = _connection(body)
         raw_purpose = str(body.get('purpose') or '').strip()
         unified = raw_purpose == 'unified' or body.get('pagesEnabled') is True
         purpose = 'whiteboard' if raw_purpose == 'whiteboard' else 'formula'
@@ -384,10 +347,6 @@ def phone(body, deepseek=None):
         active_target = str(body.get('activeTarget') or active_purpose)
         start_purpose = active_purpose if unified else purpose
         base = _purpose_base_config('handwriting', start_purpose)
-        if engine != ENGINE_DEEPSEEK and not str(base.get('api_key', '')).strip():
-            alt_base = _purpose_base_config('handwriting', 'formula' if start_purpose == 'whiteboard' else 'whiteboard') if unified else {}
-            if not str(alt_base.get('api_key', '')).strip():
-                raise ValueError('请通过 API-Manager.bat 或 airtex/config.json 填写 api_key')
         base.update(host='0.0.0.0', port=0, token=secrets.token_urlsafe(24),
                     input_mode='phone', auto_recognize=False,
                     require_page_token=True)
@@ -396,7 +355,7 @@ def phone(body, deepseek=None):
         try:
             cfg = _purpose_config(_apply_engine(base, engine, deepseek), start_purpose)
         except RuntimeError:
-            # 第二模型未配置 Key 时不阻断手机扫码手写配对；点击识别时由 _phone_config 正常校验提示。
+            # 未配置第二模型或识别 Key 时不阻断同一 Wi-Fi 扫码手写与跨屏副屏配对；识别时再校验提示。
             cfg = _purpose_config(dict(base), start_purpose)
         evict_sid = None
         with _lock:
@@ -428,8 +387,7 @@ def phone(body, deepseek=None):
             _sessions[sid] = {'server': server, 'seen': time.monotonic(),
                               'base': base, 'engine': engine, 'deepseek': deepseek,
                               'purpose': purpose, 'active_purpose': active_purpose,
-                              'active_target': active_target, 'unified': unified,
-                              'connection': 'lan', 'tunnel': None}
+                              'active_target': active_target, 'unified': unified}
             entry = _sessions[sid]
             server.app.config_provider = lambda p=None: _phone_config(entry, req_purpose=p)
             if not _reaper_started:
@@ -440,7 +398,6 @@ def phone(body, deepseek=None):
             if not urls:
                 urls = [web.build_url(cfg, core.primary_ip(), server.port)]
             entry['lan_urls'] = urls
-            _set_connection(entry, connection)
             return {'ok': True, 'session': sid, **_pairing(entry)}
         except Exception:
             _close(sid)
@@ -466,14 +423,26 @@ def phone(body, deepseek=None):
         if isinstance(active_target, str) and active_target and entry.get('active_target') != active_target:
             entry['active_target'] = active_target
             context_changed = True
-        need_set = (action != 'state' or entry.get('engine') != engine or entry.get('deepseek') != deepseek or context_changed)
+        need_set = (
+            action in ('recognize', 'context')
+            or entry.get('engine') != engine
+            or entry.get('deepseek') != deepseek
+            or context_changed
+        )
     if context_changed:
         app.set_active_context(active_purpose, active_target)
     if need_set:
-        _set_engine(entry, engine, deepseek)
-    if action == 'connection':
-        _set_connection(entry, _connection(body), retry=body.get('retry') is True)
-        return {'ok': True, 'pairing': _pairing(entry)}
+        try:
+            _set_engine(entry, engine, deepseek)
+        except RuntimeError:
+            if action == 'recognize':
+                raise
+    if action == 'pc_cursor':
+        app.update_pc_cursor(body.get('cursor') if isinstance(body.get('cursor'), dict) else body)
+        return {'ok': True}
+    if action == 'identify_device':
+        app.identify_client(str(body.get('targetClient') or ''))
+        return {'ok': True}
     if action == 'context':
         pass
     elif action == 'recognize':
@@ -481,6 +450,8 @@ def phone(body, deepseek=None):
             entry.get('active_purpose') or entry.get('purpose') or 'formula')
         req_target = str(body.get('target') or req_purpose)
         cfg_override = _phone_config(entry, req_purpose=req_purpose, req_engine=engine)
+        if not str(cfg_override.get('api_key', '')).strip():
+            raise ValueError('请通过 API-Manager.bat 或 airtex/config.json 填写 api_key')
         region_doc = body.get('regionDoc') if isinstance(body.get('regionDoc'), dict) else None
         app.start_recognize(cfg_override=cfg_override, purpose=req_purpose,
                             target=req_target, region_doc=region_doc)
@@ -542,10 +513,6 @@ def phone(body, deepseek=None):
         app.set_extended_target(str(body.get('targetClient') or ''))
     elif action == 'set_client_view':
         app.set_client_scene(str(body.get('targetClient') or ''), str(body.get('view') or ''))
-    elif action == 'identify_device':
-        app.identify_client(str(body.get('targetClient') or ''))
-    elif action == 'pc_cursor':
-        app.update_pc_cursor(body.get('cursor') if isinstance(body.get('cursor'), dict) else body)
     elif action != 'state':
         raise ValueError('未知的手机操作')
     result = {'ok': True, **app.snapshot(

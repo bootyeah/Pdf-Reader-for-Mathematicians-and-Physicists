@@ -13,18 +13,15 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
     page.on('pageerror', e => errors.push(String(e)));
     const png = await sharp(Buffer.from('<svg width="200" height="80"><rect width="200" height="80" fill="white"/><text x="20" y="50" font-size="32">x + y = 2</text></svg>')).png().toBuffer();
     const dataUrl = 'data:image/png;base64,' + png.toString('base64');
-    const connections = new Map(); let tunnelStatus = 'connecting';
-    function pairingFor(sid) {
-        const entry = connections.get(sid);
-        const remote = entry.connection === 'internet';
-        const status = remote ? tunnelStatus : 'ready';
-        const signature = entry.connection + ':' + status;
-        if (entry.signature !== signature) { entry.signature = signature; entry.rev++; }
-        const ready = status === 'ready';
-        return { connection: entry.connection, status, pairingRev: entry.rev,
-            urls: ready ? [remote ? 'https://synthetic-board.trycloudflare.com/?t=test' : 'http://127.0.0.1:8765/?t=test'] : [],
-            qr: ready ? dataUrl : '', message: status === 'error' ? '模拟互联网连接失败' : remote
-                ? ready ? '手机可使用移动数据或任意 Wi-Fi 扫码' : '正在生成远程二维码…' : '手机与电脑连接同一 Wi-Fi 后扫码' };
+    const pairingRev = 1;
+    function pairingFor() {
+        return {
+            status: 'ready',
+            pairingRev,
+            urls: ['http://127.0.0.1:8765/?t=test'],
+            qr: dataUrl,
+            message: '手机与电脑连接同一 Wi-Fi 后扫码'
+        };
     }
     await page.route('**/api/formula/**', async route => {
         const body = route.request().postDataJSON(); calls.push(body);
@@ -37,18 +34,13 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
             answer = { ok: true, cancelled: true };
         } else if (body.action === 'start') {
             const sid = 'unified-session';
-            connections.set(sid, { connection: body.connection || 'lan', rev: 0 });
-            answer = { ok: true, session: sid, ...pairingFor(sid) };
-        } else if (body.action === 'connection') {
-            connections.get(body.session).connection = body.connection;
-            if (body.retry) tunnelStatus = 'connecting';
-            answer = { ok: true, pairing: pairingFor(body.session) };
+            answer = { ok: true, session: sid, ...pairingFor() };
         } else if (body.action === 'recognize') {
             phoneRecog = true; phoneRecogTarget = body.target || body.activeTarget || 'formula';
-            answer = { ok: true, pairing: pairingFor(body.session), online: phoneOnline, recognizing: true, recognizingTarget: phoneRecogTarget, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: null };
+            answer = { ok: true, pairing: pairingFor(), online: phoneOnline, recognizing: true, recognizingTarget: phoneRecogTarget, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: null };
         } else if (body.action === 'cancel_recognize') {
             phoneRecog = false; phoneRecogTarget = '';
-            answer = { ok: true, pairing: pairingFor(body.session), online: phoneOnline, recognizing: false, recognizingTarget: '', recognizeCancelled: true, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: null };
+            answer = { ok: true, pairing: pairingFor(), online: phoneOnline, recognizing: false, recognizingTarget: '', recognizeCancelled: true, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: null };
         }
         else if (body.action === 'close') { closes++; answer = { ok: true }; }
         else {
@@ -56,7 +48,7 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
             const useWb = activeTarget === 'whiteboard' && !!whiteboardLatex;
             const latex = useWb ? whiteboardLatex : phoneLatex;
             const target = useWb ? 'whiteboard' : 'formula';
-            answer = { ok: true, pairing: pairingFor(body.session), online: phoneOnline, recognizing: phoneRecog, recognizingTarget: phoneRecogTarget, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: (!phoneRecog && latex) ? { latex, cost: 1, target } : null };
+            answer = { ok: true, pairing: pairingFor(), online: phoneOnline, recognizing: phoneRecog, recognizingTarget: phoneRecogTarget, doc: { w: 1000, h: 2000, strokes: [{ k: 'pen', w: 4, p: [[700, 1700], [900, 1760]] }] }, result: (!phoneRecog && latex) ? { latex, cost: 1, target } : null };
         }
         await route.fulfill({ json: answer }).catch(() => {});
     });
@@ -219,26 +211,10 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
 
         await mode('phone'); await page.locator('#formula-qr').waitFor({ state: 'visible' });
         const waiting = await page.locator('#note-modal').boundingBox();
-        const phoneMode = name => page.locator(`#formula-phone-modes [data-connection="${name}"]`);
-        await phoneMode('internet').click();
-        await page.waitForFunction(() => document.getElementById('formula-phone-connection-hint').textContent.includes('正在生成远程'));
-        assert.equal(await page.locator('#formula-qr').isVisible(), false);
-        assert.equal(await page.locator('#formula-phone-url').getAttribute('href'), null);
-        tunnelStatus = 'error';
-        await page.locator('#formula-phone-tunnel-retry').waitFor({ state: 'visible' });
-        await page.locator('#formula-phone-tunnel-retry').click();
-        await page.waitForFunction(() => document.getElementById('formula-phone-connection-hint').textContent.includes('正在生成远程'));
-        tunnelStatus = 'ready';
-        await page.locator('#formula-qr').waitFor({ state: 'visible' });
-        assert.match(await page.locator('#formula-phone-url').getAttribute('href'), /^https:\/\//);
-        assert.equal(await phoneMode('internet').getAttribute('aria-pressed'), 'true');
-        assert.equal(await page.evaluate(() => localStorage.getItem('pdf_reader_phone_connection_formula')), 'internet');
-        assert.deepEqual(await page.locator('#note-modal').boundingBox(), waiting);
-        if (saveArtifacts) await page.screenshot({ path: path.join(resultsDir, 'formula-phone-internet.png') });
-        await phoneMode('lan').click();
-        await page.waitForFunction(() => document.getElementById('formula-phone-url').href.startsWith('http://127.0.0.1:8765'));
+        assert.equal(await page.locator('#formula-phone-modes').count(), 0, '远程互联网模式入口应已彻底移除');
+        assert.ok((await page.locator('#formula-phone-url').getAttribute('href')).startsWith('http://127.0.0.1:8765'));
         assert.equal(calls.filter(c => c.action === 'start').length, 1);
-        pass('手机公式互联网连接：等待时隐藏旧二维码，错误可重试，HTTPS 就绪后扫码，切换 Wi-Fi 保留原会话');
+        pass('手机公式仅保留同一 Wi-Fi 配对入口并正常展示二维码');
         if (saveArtifacts) await page.screenshot({ path: path.join(resultsDir, 'formula-phone-pairing.png') });
         phoneOnline = true;
         await page.locator('#formula-phone-pairing').waitFor({ state: 'hidden' });
@@ -322,11 +298,8 @@ const saveArtifacts = process.env.READER_TEST_ARTIFACTS === '1';
         const whiteboard = page.locator('#handwriting-whiteboard');
         await whiteboard.waitFor({ state: 'visible' });
         await page.locator('#whiteboard-qr').waitFor({ state: 'visible' });
-        await page.locator('#whiteboard-phone-modes [data-connection="internet"]').click();
-        await page.waitForFunction(() => document.getElementById('whiteboard-url').href.startsWith('https://synthetic-board'));
-        if (saveArtifacts) await page.screenshot({ path: path.join(resultsDir, 'whiteboard-phone-internet.png') });
-        assert.equal(await page.evaluate(() => localStorage.getItem('pdf_reader_phone_connection_whiteboard')), 'internet');
-        pass('草稿白板共享互联网入口与统一手机连接，无需重复扫码');
+        assert.equal(await page.locator('#whiteboard-phone-modes').count(), 0, '白板远程互联网模式入口应已彻底移除');
+        pass('草稿白板共享统一同一 Wi-Fi 手机连接，无需重复扫码');
         assert.equal(calls.filter(c => c.action === 'start').length, 1, '白板复用公式框已建立的统一手机连接');
         await page.mouse.click(1350, 900); assert.equal(await whiteboard.isVisible(), true);
         phoneOnline = true; await page.locator('#whiteboard-pairing').waitFor({ state: 'hidden' });

@@ -1522,6 +1522,7 @@
             window.TikzRender?.clearFailedCache?.();
             window.MindMap?.resetForDocument?.();
             window.SidecarHandwriting?.resetForDocument?.();
+            window.ExtendedScreen?.resetForDocument?.();
             state.pageDimensions = [];
             state.outlineMap = [];
             lastRestoreScrollTop = null;

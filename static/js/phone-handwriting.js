@@ -26,14 +26,7 @@
             this.liveStrokes = new Map();
             this.clientCommittedUpdates = new Map();
             this.ws = null; this.wsUrl = ''; this.wsRetryTimer = null;
-            this.connection = 'lan'; this.switching = false;
-            this.connectionKey = 'pdf_reader_phone_connection_' + purpose;
-            try {
-                const keys = purpose === 'unified'
-                    ? [this.connectionKey, 'pdf_reader_phone_connection_whiteboard', 'pdf_reader_phone_connection_formula']
-                    : [this.connectionKey];
-                if (keys.some(k => localStorage.getItem(k) === 'internet')) this.connection = 'internet';
-            } catch (_) {}
+            this.wsPingTimer = null; this.wsConnectTimer = null; this.wsRetryAttempt = 0;
             this.pollGeneration = null; this.refreshPending = false; this.failures = 0;
             this._lifecycleBound = false;
             this._onResume = () => {
@@ -74,9 +67,11 @@
         }
         closeWs() {
             clearTimeout(this.wsRetryTimer); this.wsRetryTimer = null;
+            clearInterval(this.wsPingTimer); this.wsPingTimer = null;
+            clearTimeout(this.wsConnectTimer); this.wsConnectTimer = null;
             if (this.ws) {
                 const old = this.ws; this.ws = null;
-                try { old.onclose = old.onmessage = old.onerror = null; old.close(); } catch (_) {}
+                try { old.onopen = old.onclose = old.onmessage = old.onerror = null; old.close(); } catch (_) {}
             }
             this.wsUrl = '';
             if (this.liveStrokes.size > 0) {
@@ -261,10 +256,27 @@
             let sock;
             try { sock = new WebSocket(wsUrl); } catch (_) { return; }
             this.ws = sock;
+            this.wsConnectTimer = setTimeout(() => {
+                this.wsConnectTimer = null;
+                if (this.ws === sock && sock.readyState === WebSocket.CONNECTING) {
+                    try { sock.close(); } catch (_) {}
+                }
+            }, 6000);
+            sock.onopen = () => {
+                if (this.ws !== sock || generation !== this.generation || !this.id) return;
+                clearTimeout(this.wsConnectTimer); this.wsConnectTimer = null;
+                this.wsRetryAttempt = 0;
+                clearInterval(this.wsPingTimer);
+                this.wsPingTimer = setInterval(() => {
+                    if (this.ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+                    try { sock.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch (_) {}
+                }, 10000);
+            };
             sock.onmessage = ev => {
                 if (this.ws !== sock || generation !== this.generation || !this.id) return;
                 let msg;
                 try { msg = JSON.parse(ev.data); } catch (_) { return; }
+                if (msg?.type === 'pong') return;
                 if (msg?.type === 'live') {
                     this.applyLive(msg);
                     return;
@@ -275,13 +287,17 @@
             };
             sock.onclose = () => {
                 if (this.ws !== sock) return;
+                clearTimeout(this.wsConnectTimer); this.wsConnectTimer = null;
+                clearInterval(this.wsPingTimer); this.wsPingTimer = null;
                 this.ws = null;
                 if (this.liveStrokes.size > 0) {
                     this.liveStrokes.clear();
                     this._emitLive({ all: true });
                 }
                 if (generation === this.generation && this.id && wsUrl) {
-                    this.wsRetryTimer = setTimeout(() => this.connectWs(wsUrl, generation), 2500);
+                    const delay = Math.min(12000, 1200 * (2 ** Math.min(this.wsRetryAttempt, 4)));
+                    this.wsRetryAttempt++;
+                    this.wsRetryTimer = setTimeout(() => this.connectWs(wsUrl, generation), delay);
                 }
             };
             sock.onerror = () => {};
@@ -412,12 +428,10 @@
             this.liveStrokes.clear();
             this.clientCommittedUpdates.clear();
             this.pollGeneration = null; this.refreshPending = false; this.failures = 0;
-            this.switching = false;
         }
         acceptPairing(info) {
             if (!info || (info.pairingRev ?? 0) < (this.pairing?.pairingRev ?? 0)) return;
             this.pairing = info;
-            if (info.connection) this.connection = info.connection;
             if (info.wsUrl) this.connectWs(info.wsUrl, this.generation);
         }
         extraContext() {
@@ -437,7 +451,7 @@
             this.starting = (async () => {
                 try {
                     const data = await api({ action: 'start', engine: this.engine(), purpose: this.purpose,
-                        connection: this.connection, ...this.extraContext() });
+                        ...this.extraContext() });
                     if (generation !== this.generation) { api({ action: 'close', session: data.session }).catch(() => {}); return; }
                     this.id = data.session; this.acceptPairing(data);
                     this.change(this.state, this.pairing);
@@ -447,40 +461,13 @@
             })();
             return this.starting;
         }
-        async setConnection(connection, retry = false) {
-            if (this.switching || !['lan', 'internet'].includes(connection)) return;
-            const generation = this.generation;
-            this.connection = connection; this.switching = true;
-            try {
-                localStorage.setItem(this.connectionKey, connection);
-                if (this.purpose === 'unified') {
-                    localStorage.setItem('pdf_reader_phone_connection_formula', connection);
-                    localStorage.setItem('pdf_reader_phone_connection_whiteboard', connection);
-                }
-            } catch (_) {}
-            this.change(this.state, { connection, status: 'starting', qr: '', urls: [], message: '正在切换连接方式…' });
-            try {
-                await this.start();
-                if (generation !== this.generation || !this.id) return;
-                const data = await api({ action: 'connection', session: this.id, engine: this.engine(), connection, retry });
-                if (generation !== this.generation) return;
-                this.acceptPairing(data.pairing);
-            } catch (error) {
-                if (generation === this.generation) this.error(error.message);
-            } finally {
-                if (generation === this.generation) {
-                    this.switching = false;
-                    this.change(this.state, this.pairing);
-                    this.refresh();
-                }
-            }
-        }
         schedule(generation = this.generation) {
             clearTimeout(this.timer); this.timer = null;
             if (generation !== this.generation || !this.id || this.pollGeneration === generation) return;
-            const wsHealthy = this.ws && this.ws.readyState === WebSocket.OPEN && this.pairing?.status === 'ready';
+            const pairingPending = !this.pairing || this.pairing.status !== 'ready';
+            const wsHealthy = this.ws && this.ws.readyState === WebSocket.OPEN && !pairingPending;
             const baseDelay = wsHealthy ? 2500 : 700;
-            const delay = document.hidden || !this.active() ? 30000 : Math.min(30000, baseDelay * 2 ** Math.min(this.failures, 6));
+            const delay = (!pairingPending && (document.hidden || !this.active())) ? 30000 : Math.min(30000, baseDelay * 2 ** Math.min(this.failures, 6));
             this.timer = setTimeout(() => this.poll(generation), delay);
         }
         refresh() {
@@ -509,13 +496,25 @@
                     }
                     return;
                 }
-                if (!this.switching) {
-                    if (data.pairing) this.acceptPairing(data.pairing);
-                    else if (!this.ws && !this.wsRetryTimer) this.connectWs(this.pairing?.wsUrl, generation);
-                }
+                if (data.pairing) this.acceptPairing(data.pairing);
+                else if (!this.ws && !this.wsRetryTimer) this.connectWs(this.pairing?.wsUrl, generation);
                 this.applyState(data, false);
             } catch (error) {
-                if (generation === this.generation) { this.failures++; this.error(error.message); }
+                if (generation === this.generation) {
+                    const msg = String(error?.message || '');
+                    if (msg.includes('手机连接已结束')) {
+                        this.closeWs();
+                        clearTimeout(this.timer); this.timer = null;
+                        this.id = '';
+                        this.state = { ...this.state, online: false, onlineCount: 0, devices: [] };
+                        this.pairing = null;
+                        this.change(this.state, this.pairing);
+                        this.error(msg);
+                        return;
+                    }
+                    this.failures++;
+                    this.error(msg);
+                }
             } finally {
                 if (generation === this.generation) {
                     this.pollGeneration = null;
@@ -530,7 +529,8 @@
         sendWsJson(payload) {
             if (!this.isWsOpen()) return false;
             try {
-                if (this.ws.bufferedAmount > 65536) return false;
+                // 允许小体积光标/控制 JSON 在单帧二进制图像排队（≤512KB）期间继续走本地 WS，避免误溢出到 HTTP POST
+                if (this.ws.bufferedAmount > 786432) return false;
                 this.ws.send(JSON.stringify(payload));
                 return true;
             } catch (_) {
@@ -551,10 +551,15 @@
             if (!this.id) return this.error('请先扫码连接手机');
             const generation = this.generation;
             try {
+                const lightweight = (action === 'pc_cursor' || action === 'identify_device');
                 const body = { action, session: this.id, engine: extra.engine ?? this.engine(), ...extra };
-                if (this.sidecarTrack) body.sidecarDocSeq = this.sidecarDocSeq;
+                if (!lightweight) {
+                    if (this.state.rev !== undefined && body.rev === undefined) body.rev = this.state.rev;
+                    if (this.pairing?.pairingRev !== undefined && body.pairingRev === undefined) body.pairingRev = this.pairing.pairingRev;
+                    if (this.sidecarTrack) body.sidecarDocSeq = this.sidecarDocSeq;
+                }
                 const data = await api(body);
-                if (generation !== this.generation) return;
+                if (generation !== this.generation || lightweight) return data;
                 if (Number.isFinite(data.seq) && data.seq < (this.state.seq ?? -1)) {
                     if (this.sidecarTrack && Number.isFinite(data.sidecarDocSeq) && data.sidecarDocSeq > this.sidecarDocSeq) {
                         this.refresh();
@@ -564,7 +569,7 @@
                 this.acceptPairing(data.pairing);
                 this.applyState(data, false);
                 return data;
-            } catch (error) { if (generation === this.generation) this.error(error.message); }
+            } catch (error) { if (generation === this.generation && action !== 'pc_cursor') this.error(error.message); }
         }
     }
 
@@ -647,8 +652,6 @@
             get id() { return s().id; },
             get state() { return s().state; },
             get pairing() { return s().pairing; },
-            get connection() { return s().connection; },
-            get switching() { return s().switching; },
             getLiveStrokes(filter) { return s().getLiveStrokes(filter); },
             clearLocalLiveStrokes(filter) { return s().clearLocalLiveStrokes(filter); },
             isWsOpen() { return s().isWsOpen(); },
@@ -666,11 +669,6 @@
             },
             schedule() { s().schedule(); },
             refresh() { lastActiveConsumerId = id; s().refresh(); },
-            setConnection(conn, retry = false) {
-                lastActiveConsumerId = id;
-                try { localStorage.setItem('pdf_reader_phone_connection_' + purpose, conn); } catch (_) {}
-                return s().setConnection(conn, retry);
-            },
             action(act, extra = {}) {
                 lastActiveConsumerId = id;
                 const inst = s();
@@ -682,49 +680,38 @@
         };
     }
     const pairingRenderCache = new WeakMap();
-    function renderPairing(session, info, { qr, link, modes, hint, retry, placeholder }) {
-        info ||= { connection: session.connection, status: 'starting', urls: [], qr: '', message: '正在生成配对码…' };
+    function renderPairing(session, info, { qr, link, hint, placeholder }) {
+        info ||= { status: 'starting', urls: [], qr: '', message: '正在生成配对码…' };
         const qrSrc = info.qr || '';
         const url = info.urls?.[0] || '';
-        const conn = info.connection || session.connection;
-        const switching = !!session.switching;
         const status = info.status || 'ready';
         const message = info.message || '手机与电脑连接同一 Wi-Fi 后扫码';
         const prev = qr ? pairingRenderCache.get(qr) : null;
-        if (prev && prev.qrSrc === qrSrc && prev.url === url && prev.conn === conn
-            && prev.switching === switching && prev.status === status && prev.message === message) {
+        if (prev && prev.qrSrc === qrSrc && prev.url === url && prev.status === status && prev.message === message) {
             return;
         }
-        if (qr) pairingRenderCache.set(qr, { qrSrc, url, conn, switching, status, message });
-        if (qr.hidden !== !qrSrc) qr.hidden = !qrSrc;
-        if (qrSrc && qr.getAttribute('src') !== qrSrc) qr.src = qrSrc;
-        if (url) {
-            if (link.getAttribute('href') !== url) link.href = url;
-        } else if (link.hasAttribute('href')) {
-            link.removeAttribute('href');
+        if (qr) pairingRenderCache.set(qr, { qrSrc, url, status, message });
+        if (qr && qr.hidden !== !qrSrc) qr.hidden = !qrSrc;
+        if (qr && qrSrc && qr.getAttribute('src') !== qrSrc) qr.src = qrSrc;
+        if (link) {
+            if (url) {
+                if (link.getAttribute('href') !== url) link.href = url;
+            } else if (link.hasAttribute('href')) {
+                link.removeAttribute('href');
+            }
+            const disabledStr = String(!url);
+            if (link.getAttribute('aria-disabled') !== disabledStr) link.setAttribute('aria-disabled', disabledStr);
         }
-        const disabledStr = String(!url);
-        if (link.getAttribute('aria-disabled') !== disabledStr) link.setAttribute('aria-disabled', disabledStr);
-        modes.querySelectorAll('[data-connection]').forEach(button => {
-            const pressedStr = String(button.dataset.connection === conn);
-            if (button.getAttribute('aria-pressed') !== pressedStr) button.setAttribute('aria-pressed', pressedStr);
-            if (button.disabled !== switching) button.disabled = switching;
-        });
-        if (hint.textContent !== message) hint.textContent = message;
-        if (hint.dataset.status !== status) hint.dataset.status = status;
-        const retryHidden = status !== 'error';
-        if (retry.hidden !== retryHidden) retry.hidden = retryHidden;
-        if (retry.disabled !== switching) retry.disabled = switching;
+        if (hint) {
+            if (hint.textContent !== message) hint.textContent = message;
+            if (hint.dataset.status !== status) hint.dataset.status = status;
+        }
         if (placeholder) {
             const phHidden = !!qrSrc;
             if (placeholder.hidden !== phHidden) placeholder.hidden = phHidden;
             const label = placeholder.querySelector('span');
             if (label) {
-                const nextText = status === 'error'
-                    ? '连接未就绪'
-                    : status === 'verifying'
-                        ? '校验连通性…'
-                        : '生成配对码…';
+                const nextText = status === 'error' ? '连接未就绪' : '生成配对码…';
                 if (label.textContent !== nextText) label.textContent = nextText;
             }
         }
@@ -971,6 +958,27 @@
 
     const liveFitFrameCache = new WeakMap();
     const strokeArrayHashCache = new WeakMap();
+    const boardViewportMap = new WeakMap();
+
+    function clientToBoardPoint(canvas, clientX, clientY) {
+        if (!canvas || !canvas.isConnected) return null;
+        const r = canvas.getBoundingClientRect();
+        if (!r.width || !r.height) return null;
+        if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) return null;
+        const vp = boardViewportMap.get(canvas);
+        if (!vp || !(vp.scale > 0)) {
+            return {
+                x: Math.round(((clientX - r.left) / r.width) * 900 * 10) / 10,
+                y: Math.round(((clientY - r.top) / r.height) * 400 * 10) / 10
+            };
+        }
+        const lx = clientX - r.left;
+        const ly = clientY - r.top;
+        return {
+            x: Math.round((((lx - vp.tx) / vp.scale) + vp.frameX) * 10) / 10,
+            y: Math.round((((ly - vp.ty) / vp.scale) + vp.frameY) * 10) / 10
+        };
+    }
 
     function computeStrokeArrayHashes(strokes, completedCount) {
         if (completedCount <= 0) return { prevHash: 2166136261, fullHash: 2166136261 };
@@ -1078,6 +1086,7 @@
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         const tx = (r.width - frame.w * scale) / 2;
         const ty = (r.height - frame.h * scale) / 2;
+        boardViewportMap.set(canvas, { tx, ty, scale, frameX: frame.x, frameY: frame.y, cssW: r.width, cssH: r.height });
         const bgOuter = whole && !board.infinite ? '#f1f5f9' : 'white';
 
         const applyBoardTransform = (targetCtx) => {
@@ -1483,5 +1492,5 @@
         for (const s of sessions) s.close();
         invalidateAllCaches();
     }
-    window.PhoneHandwriting = { Session, connect, drawStroke, draw, drawMapped, renderPairing, getStrokeBBox, getContentBounds, renderCroppedCanvas, copyBoardImage, releaseCanvasCache, invalidateAllCaches, stop };
+    window.PhoneHandwriting = { Session, connect, drawStroke, draw, drawMapped, clientToBoardPoint, renderPairing, getStrokeBBox, getContentBounds, renderCroppedCanvas, copyBoardImage, releaseCanvasCache, invalidateAllCaches, stop };
 })();
