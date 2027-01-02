@@ -670,16 +670,119 @@ body.eye-protection-mode {
         }
 
         /* 👇 新增：当前目录激活状态的高亮特效 👇 */
-        .outline-item.active-outline {
+        .outline-item.active-outline,
+        .outline-branch.is-collapsed.has-active-descendant > .outline-item {
             background-color: #f0fdf4 !important; /* 浅绿色背景 bg-green-50 */
             border-left: 3px solid #22c55e !important; /* 绿色左侧指示条 */
         }
-        .outline-item.active-outline span.truncate {
+        .outline-item.active-outline span.truncate,
+        .outline-branch.is-collapsed.has-active-descendant > .outline-item span.truncate {
             color: #16a34a !important; /* 深绿色文字 text-green-600 */
             font-weight: 700 !important;
         }
         .outline-item.active-outline .bg-gray-300 {
             background-color: #22c55e !important; /* 子节点的小圆点也变绿 */
+        }
+        .outline-item.active-outline .outline-branch-toggle,
+        .outline-branch.is-collapsed.has-active-descendant > .outline-item .outline-branch-toggle {
+            color: #16a34a;
+        }
+
+        /* 目录标题栏「全部展开 / 全部收起」简洁图标按钮 */
+        .outline-toggle-all-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 22px;
+            height: 22px;
+            padding: 0;
+            border: 1px solid transparent;
+            border-radius: 5px;
+            background: transparent;
+            color: #64748b;
+            cursor: pointer;
+            transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+        }
+        .outline-toggle-all-btn.hidden {
+            display: none;
+        }
+        .outline-toggle-all-btn:hover {
+            color: #2563eb;
+            background-color: #eff6ff;
+            border-color: rgba(59, 130, 246, 0.22);
+        }
+        .outline-toggle-all-btn[data-state="expanded"] {
+            color: #2563eb;
+            background-color: rgba(239, 246, 255, 0.85);
+            border-color: rgba(59, 130, 246, 0.2);
+        }
+        .outline-toggle-all-btn:focus-visible {
+            outline: 2px solid #3b82f6;
+            outline-offset: 1px;
+        }
+        .outline-toggle-all-btn i {
+            font-size: 13px;
+            line-height: 1;
+        }
+
+        /* 最高级目录折叠/展开控件与子树容器 */
+        .outline-branch-toggle {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 24px;
+            height: 24px;
+            margin-left: -3px;
+            margin-right: 5px;
+            padding: 0;
+            border: none;
+            border-radius: 6px;
+            background: transparent;
+            color: #64748b;
+            flex-shrink: 0;
+            cursor: pointer;
+            transition: background-color 0.15s ease, color 0.15s ease;
+        }
+        .outline-branch-toggle:hover {
+            background-color: rgba(59, 130, 246, 0.12);
+            color: #2563eb;
+        }
+        .outline-branch-toggle:focus-visible {
+            outline: 2px solid #3b82f6;
+            outline-offset: 1px;
+        }
+        .outline-branch-caret {
+            font-size: 13px;
+            line-height: 1;
+            transition: transform 0.16s ease;
+        }
+        .outline-branch:not(.is-collapsed) > .outline-item .outline-branch-caret {
+            transform: rotate(90deg);
+        }
+        .outline-branch-spacer {
+            display: inline-block;
+            width: 24px;
+            height: 24px;
+            margin-left: -3px;
+            margin-right: 5px;
+            flex-shrink: 0;
+        }
+        .outline-branch-children {
+            margin-left: 16.5px !important;
+            padding-left: 10px !important;
+        }
+        .outline-branch-children[hidden] {
+            display: none !important;
+        }
+        body.eye-protection-mode .outline-toggle-all-btn:hover,
+        body.eye-protection-mode .outline-branch-toggle:hover {
+            background-color: var(--reader-bg-surface-hover);
+            color: #2563eb;
+        }
+        body.eye-protection-mode .outline-toggle-all-btn[data-state="expanded"] {
+            background-color: var(--reader-bg-surface-active);
+            border-color: var(--reader-border-subtle);
+            color: #1d4ed8;
         }
 
         /* =========================================================================

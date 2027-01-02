@@ -5,10 +5,80 @@
         let outlineMapSortFrame = 0;
         let outlineMapNeedsSort = false;
         let activeOutlineElement = null;
+        let activeOutlineBranch = null;
+        let outlineRootBranches = [];
+        let outlineBranchByLi = new WeakMap();
         let outlineDestQueue = [];
         let outlineDestPumping = false;
         let currentTimeIntervalId = null;
         const OUTLINE_DEST_BATCH_SIZE = 12;
+
+        function getOutlineToggleAllButton() {
+            return document.getElementById('outline-toggle-all-btn');
+        }
+
+        function syncOutlineToggleAllButton() {
+            const btn = getOutlineToggleAllButton();
+            if (!btn) return;
+            const hasBranches = outlineRootBranches.length > 0;
+            btn.classList.toggle('hidden', !hasBranches);
+            if (!hasBranches) {
+                btn.dataset.state = 'collapsed';
+                btn.setAttribute('aria-expanded', 'false');
+                btn.title = '全部展开';
+                btn.setAttribute('aria-label', '全部展开');
+                const icon = btn.querySelector('i');
+                if (icon) icon.className = 'ph ph-caret-double-down';
+                return;
+            }
+            const allExpanded = outlineRootBranches.every(branch => branch.expanded);
+            const label = allExpanded ? '全部收起' : '全部展开';
+            btn.dataset.state = allExpanded ? 'expanded' : 'collapsed';
+            btn.setAttribute('aria-expanded', String(allExpanded));
+            btn.title = label;
+            btn.setAttribute('aria-label', label);
+            const icon = btn.querySelector('i');
+            if (icon) {
+                icon.className = allExpanded ? 'ph ph-caret-double-up' : 'ph ph-caret-double-down';
+            }
+        }
+
+        function resetOutlineBranches() {
+            outlineRootBranches = [];
+            outlineBranchByLi = new WeakMap();
+            activeOutlineBranch = null;
+            syncOutlineToggleAllButton();
+        }
+
+        function setOutlineBranchExpanded(branch, expanded, syncToggleAll = true) {
+            if (!branch) return;
+            const nextExpanded = Boolean(expanded);
+            branch.expanded = nextExpanded;
+            branch.li.classList.toggle('is-collapsed', !nextExpanded);
+            if (branch.subList) branch.subList.hidden = !nextExpanded;
+            if (branch.toggleBtn) {
+                branch.toggleBtn.setAttribute('aria-expanded', String(nextExpanded));
+                const actionLabel = nextExpanded ? '收起子目录' : '展开子目录';
+                branch.toggleBtn.title = actionLabel;
+                branch.toggleBtn.setAttribute('aria-label', `${nextExpanded ? '收起' : '展开'}「${branch.title}」子目录`);
+            }
+            if (syncToggleAll) syncOutlineToggleAllButton();
+        }
+
+        function setAllOutlineBranchesExpanded(expanded) {
+            if (outlineRootBranches.length === 0) return;
+            const nextExpanded = Boolean(expanded);
+            for (const branch of outlineRootBranches) {
+                setOutlineBranchExpanded(branch, nextExpanded, false);
+            }
+            syncOutlineToggleAllButton();
+        }
+
+        function findOutlineBranchForElement(element) {
+            if (!element) return null;
+            const branchLi = element.closest('.outline-branch');
+            return branchLi ? (outlineBranchByLi.get(branchLi) || null) : null;
+        }
 
         function pumpOutlineDestQueue() {
             if (outlineDestPumping || outlineDestQueue.length === 0) return;
@@ -62,7 +132,7 @@
         // 1. 递归渲染多层级目录，并自动挂载跳跃引擎
         async function renderOutline(outlineData, container = els.outlineContent, level = 0, pdfDoc = state.pdfDoc, loadToken = state.loadToken) {
             const isStale = () => state.loadToken !== loadToken || state.pdfDoc !== pdfDoc;
-            if (isStale()) return;
+            if (isStale()) return null;
             if (level === 0) {
                 container.innerHTML = '';
                 state.outlineMap = []; // 清空旧地图
@@ -72,13 +142,16 @@
                 outlineMapSortFrame = 0;
                 outlineMapNeedsSort = false;
                 activeOutlineElement = null;
+                resetOutlineBranches();
             }
 
             const ul = document.createElement('ul');
             ul.className = level === 0 ? 'space-y-0.5' : 'ml-3 mt-0.5 space-y-0.5 border-l border-gray-200 pl-2';
+            const hasCollapsibleRoots = level === 0 && outlineData.some(entry => Array.isArray(entry.items) && entry.items.length > 0);
 
             for (const item of outlineData) {
-                if (isStale()) return;
+                if (isStale()) return null;
+                const hasChildren = Array.isArray(item.items) && item.items.length > 0;
                 const li = document.createElement('li');
                 const titleDiv = document.createElement('div');
                 titleDiv.className = 'outline-item py-1 px-2 hover:bg-blue-50 hover:text-blue-600 rounded cursor-pointer transition-colors flex items-center justify-between group';
@@ -99,32 +172,76 @@
                     pumpOutlineDestQueue();
                 }
 
+                let branch = null;
                 titleDiv.addEventListener('click', (e) => {
                     e.stopPropagation();
                     if (item.dest) {
                         navigateToDestination(item.dest);
                         toggleOutline(false);
+                    } else if (branch) {
+                        setOutlineBranchExpanded(branch, !branch.expanded);
                     }
                 });
 
                 li.appendChild(titleDiv);
 
-                if (item.items && item.items.length > 0) {
+                if (hasChildren && level === 0) {
+                    li.classList.add('outline-branch', 'is-collapsed');
+                    const toggleBtn = document.createElement('button');
+                    toggleBtn.type = 'button';
+                    toggleBtn.className = 'outline-branch-toggle';
+                    toggleBtn.setAttribute('aria-expanded', 'false');
+                    toggleBtn.setAttribute('aria-label', `展开「${item.title}」子目录`);
+                    toggleBtn.title = '展开子目录';
+                    const caret = document.createElement('i');
+                    caret.className = 'ph ph-caret-right outline-branch-caret';
+                    caret.setAttribute('aria-hidden', 'true');
+                    toggleBtn.appendChild(caret);
+                    titleDiv.insertBefore(toggleBtn, textSpan);
+
+                    const subList = await renderOutline(item.items, li, level + 1, pdfDoc, loadToken); // 递归
+                    if (isStale()) return null;
+                    if (subList) {
+                        subList.classList.add('outline-branch-children');
+                        subList.hidden = true;
+                    }
+
+                    branch = { li, titleDiv, toggleBtn, subList, title: item.title, expanded: false };
+                    outlineRootBranches.push(branch);
+                    outlineBranchByLi.set(li, branch);
+
+                    toggleBtn.addEventListener('keydown', (e) => {
+                        if (e.code === 'Space') e.stopPropagation();
+                    });
+                    toggleBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        setOutlineBranchExpanded(branch, !branch.expanded);
+                    });
+                } else if (hasChildren) {
                     const indicator = document.createElement('div');
                     indicator.className = 'w-1.5 h-1.5 bg-gray-300 rounded-full mr-2 shrink-0 group-hover:bg-blue-400 transition-colors';
                     titleDiv.insertBefore(indicator, textSpan);
                     
                     await renderOutline(item.items, li, level + 1, pdfDoc, loadToken); // 递归
-                } else if (level === 0) {
-                    textSpan.classList.add('ml-3.5');
+                    if (isStale()) return null;
+                } else if (level === 0 && hasCollapsibleRoots) {
+                    const spacer = document.createElement('span');
+                    spacer.className = 'outline-branch-spacer';
+                    spacer.setAttribute('aria-hidden', 'true');
+                    titleDiv.insertBefore(spacer, textSpan);
                 }
                 ul.appendChild(li);
             }
-            if (!isStale()) container.appendChild(ul);
+            if (!isStale()) {
+                container.appendChild(ul);
+                if (level === 0) syncOutlineToggleAllButton();
+                return ul;
+            }
+            return null;
         }
 
         // 当前页属于起始页不晚于它的最后一个目录条目，兼容没有独立目录项的页。
-        function updateCurrentOutline(scroll = false, block = 'nearest') {
+        function updateCurrentOutline(scroll = false, block = 'nearest', expandActiveBranch = false) {
             flushOutlineMapSort();
             let activeItem = null;
             let low = 0, high = state.outlineMap.length;
@@ -136,14 +253,32 @@
             if (low) activeItem = state.outlineMap[low - 1].element;
             if (activeOutlineElement !== activeItem) activeOutlineElement?.classList.remove('active-outline');
             activeOutlineElement = activeItem;
+
+            const nextBranch = activeItem ? findOutlineBranchForElement(activeItem) : null;
+            const nextAncestorBranch = (nextBranch && nextBranch.titleDiv !== activeItem) ? nextBranch : null;
+            if (activeOutlineBranch !== nextAncestorBranch) {
+                activeOutlineBranch?.li.classList.remove('has-active-descendant');
+                activeOutlineBranch = nextAncestorBranch;
+            }
+
             if (!activeItem) return;
             activeItem.classList.add('active-outline');
+            if (activeOutlineBranch) activeOutlineBranch.li.classList.add('has-active-descendant');
+
+            if (expandActiveBranch && nextAncestorBranch && !nextAncestorBranch.expanded) {
+                setOutlineBranchExpanded(nextAncestorBranch, true);
+            }
             if (!scroll || !state.isOutlineOpen) return;
+
+            // 激活项位于折叠的最高级目录下时，滚动到可见的最高级标题，避免隐藏节点返回 0 矩形。
+            const scrollTarget = (nextAncestorBranch && !nextAncestorBranch.expanded)
+                ? nextAncestorBranch.titleDiv
+                : activeItem;
 
             // 只滚动目录列表，避免影响正文阅读位置或目录标题栏。
             const content = els.outlineContent;
             const contentRect = content.getBoundingClientRect();
-            const itemRect = activeItem.getBoundingClientRect();
+            const itemRect = scrollTarget.getBoundingClientRect();
             let delta = 0;
             if (block === 'center') {
                 delta = itemRect.top + itemRect.height / 2 - contentRect.top - content.clientHeight / 2;
@@ -165,7 +300,7 @@
             event.stopPropagation();
             if (!state.pdfDoc) return;
             updateHUDAndOutline();
-            updateCurrentOutline(true, 'center');
+            updateCurrentOutline(true, 'center', true);
         });
 
         // 2. 状态开关与丝滑面板动画
@@ -202,6 +337,16 @@
         els.closeOutlineBtn.addEventListener('click', (e) => { 
             e.stopPropagation(); 
             toggleOutline(false); 
+        });
+        const outlineToggleAllButton = getOutlineToggleAllButton();
+        outlineToggleAllButton?.addEventListener('keydown', (event) => {
+            if (event.code === 'Space') event.stopPropagation();
+        });
+        outlineToggleAllButton?.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (outlineRootBranches.length === 0) return;
+            const allExpanded = outlineRootBranches.every(branch => branch.expanded);
+            setAllOutlineBranchesExpanded(!allExpanded);
         });
 
         // 4. 时间与倒计时下拉面板

@@ -1531,6 +1531,7 @@
             els.backJumpBtn.classList.remove('translate-y-0', 'opacity-100', 'pointer-events-auto');
             initHistory();
             els.outlineContent.replaceChildren();
+            if (typeof resetOutlineBranches === 'function') resetOutlineBranches();
             els.outlineTriggerBtn.classList.add('hidden');
             toggleOutline(false);
             updateSaveStatus(false);
